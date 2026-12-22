@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
+from open_hde.demo import create_demo_project
+from open_hde.io.hxms_export import HxmsExportOptions, export_hxms_file
 from open_hde.io.peptide_list import PeptideColumnMapping, preview_peptide_list
 from open_hde.models import AnalysisConfig
 from open_hde.pipeline import InputFileEntry, build_project
 from open_hde.storage.project_db import ProjectDB
+from open_hde.storage.slice_store import SliceStore
 
 
 def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
@@ -69,6 +73,22 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_demo(args: argparse.Namespace) -> int:
+    summary = create_demo_project(args.output)
+    print(
+        json.dumps(
+            {
+                "project_dir": summary.project_dir,
+                "peptides_count": summary.peptides_count,
+                "files_count": summary.files_count,
+                "confidence_counts": summary.confidence_counts,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_export_csv(args: argparse.Namespace) -> int:
     with ProjectDB(args.project) as db:
         out = db.export_uptake_csv(args.output)
@@ -76,10 +96,40 @@ def _cmd_export_csv(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_hxms(args: argparse.Namespace) -> int:
+    confs = tuple(
+        c.strip().lower()
+        for c in args.include_confidences.split(",")
+        if c.strip().lower() in {"high", "medium", "low"}
+    ) or ("high", "medium")
+    opts = HxmsExportOptions(
+        protein_name=args.protein_name,
+        protein_state=args.protein_state,
+        temperature_k=args.temperature,
+        ph_read=args.ph,
+        d2o_saturation=args.d2o,
+        include_confidences=confs,  # type: ignore[arg-type]
+        respect_peptide_qc=not args.ignore_peptide_qc,
+        envelope_source=args.envelope_source,
+    )
+    store = SliceStore(args.project)
+    with ProjectDB(args.project) as db:
+        out, stats = export_hxms_file(db, store, args.output, options=opts)
+    print(f"Exported HXMS to {out} ({json.dumps(stats)})")
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
-    uvicorn.run("open_hde.api.app:app", host=args.host, port=args.port, reload=args.reload)
+    if args.project:
+        os.environ["OPEN_HDE_PROJECT"] = str(Path(args.project).resolve())
+    uvicorn.run(
+        "open_hde.api.app:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+    )
     return 0
 
 
@@ -87,7 +137,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="open-hde", description="OpenHDE CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_insp = sub.add_parser("inspect-peptides", help="Preview an arbitrary peptide list and suggested column mapping")
+    p_insp = sub.add_parser(
+        "inspect-peptides",
+        help="Preview an arbitrary peptide list and suggested column mapping",
+    )
     p_insp.add_argument("path", help="Path to CSV/TSV/TXT/XLSX peptide list")
     p_insp.add_argument("--rows", type=int, default=10)
     p_insp.set_defaults(func=_cmd_inspect_peptides)
@@ -97,12 +150,32 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("-o", "--output", required=True, help="Output .hdxproj directory")
     p_build.set_defaults(func=_cmd_build)
 
+    p_demo = sub.add_parser(
+        "demo", help="Generate a realistic synthetic demo .hdxproj for immediate UI exploration"
+    )
+    p_demo.add_argument("-o", "--output", default="demo_protein.hdxproj", help="Output .hdxproj directory")
+    p_demo.set_defaults(func=_cmd_demo)
+
     p_exp = sub.add_parser("export-csv", help="Export measurements from a .hdxproj to CSV")
     p_exp.add_argument("project", help="Path to .hdxproj directory")
     p_exp.add_argument("-o", "--output", required=True, help="Output CSV path")
     p_exp.set_defaults(func=_cmd_export_csv)
 
-    p_srv = sub.add_parser("serve", help="Run the FastAPI backend server")
+    p_hxms = sub.add_parser("export-hxms", help="Export curated envelopes from a .hdxproj to HXMS v1.0")
+    p_hxms.add_argument("project", help="Path to .hdxproj directory")
+    p_hxms.add_argument("-o", "--output", required=True, help="Output .hxms path")
+    p_hxms.add_argument("--protein-name", default=None)
+    p_hxms.add_argument("--protein-state", default="APO")
+    p_hxms.add_argument("--temperature", type=float, default=293.15)
+    p_hxms.add_argument("--ph", type=float, default=6.17)
+    p_hxms.add_argument("--d2o", type=float, default=None)
+    p_hxms.add_argument("--include-confidences", default="high,medium")
+    p_hxms.add_argument("--envelope-source", choices=["observed", "fitted"], default="observed")
+    p_hxms.add_argument("--ignore-peptide-qc", action="store_true")
+    p_hxms.set_defaults(func=_cmd_export_hxms)
+
+    p_srv = sub.add_parser("serve", help="Run the FastAPI backend (and built UI if available)")
+    p_srv.add_argument("--project", default=None, help="Optional .hdxproj directory to open on startup")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--reload", action="store_true")

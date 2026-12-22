@@ -1,0 +1,179 @@
+import React from 'react';
+import { Lock, RotateCcw } from 'lucide-react';
+import type { ConfidenceLevel, FitMode, TimepointRowData } from '../types';
+import { EnvelopeCanvas } from './EnvelopeCanvas';
+import { XicCanvas } from './XicCanvas';
+
+interface TimepointRowCardProps {
+  row: TimepointRowData;
+  isActive: boolean;
+  rtRange: [number, number];
+  mzRange: [number, number];
+  refCentroidMz: number;
+  refApexRt: number | null;
+  inputRtMin: number | null;
+  theme: 'light' | 'dark';
+  onFocus: () => void;
+  onDragRt: (rtStart: number, rtEnd: number, commit: boolean) => void;
+  onToggleMask: (channelIdx: number) => void;
+  onChangeFitMode: (mode: FitMode) => void;
+  onSetConfidence: (conf: ConfidenceLevel) => void;
+  onResetRow: () => void;
+}
+
+export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
+  row,
+  isActive,
+  rtRange,
+  mzRange,
+  refCentroidMz,
+  refApexRt,
+  inputRtMin,
+  theme,
+  onFocus,
+  onDragRt,
+  onToggleMask,
+  onChangeFitMode,
+  onSetConfidence,
+  onResetRow,
+}) => {
+  const m = row.measurement;
+  const isRef = row.file.role === 'reference';
+  const uptakeText = isRef
+    ? '0.00 D (Ref)'
+    : m.uptake_da !== null
+      ? `${m.uptake_da.toFixed(2)} D${m.uptake_pct !== null ? ` (${m.uptake_pct.toFixed(0)}%)` : ''}`
+      : 'N/A';
+  const maskText = m.masked_channels.length
+    ? m.masked_channels.map((k) => `M${k}`).join(',')
+    : 'None';
+
+  return (
+    <div className={`tp-card${isActive ? ' active' : ''}`} onClick={onFocus}>
+      {/* Column 1: Chromatogram (XIC) */}
+      <div className="tp-plot-col">
+        <XicCanvas
+          xic={row.xic}
+          rtRange={rtRange}
+          rtStart={m.rt_start_min}
+          rtEnd={m.rt_end_min}
+          refApexRt={refApexRt}
+          inputRtMin={inputRtMin}
+          isReference={isRef}
+          theme={theme}
+          onDragChange={onDragRt}
+          onFocusRow={onFocus}
+        />
+      </div>
+
+      {/* Column 2: MS1 Envelope & Fit */}
+      <div className="tp-plot-col">
+        <EnvelopeCanvas
+          envelope={row.envelope}
+          mzRange={mzRange}
+          refCentroidMz={refCentroidMz}
+          theme={theme}
+          onToggleMaskChannel={onToggleMask}
+          onFocusRow={onFocus}
+        />
+      </div>
+
+      {/* Column 3: Per-Timepoint Status & Controls */}
+      <div className="tp-status-col">
+        <div className="st-top">
+          <span className="tp-label" title={row.file.name}>
+            {row.label}
+          </span>
+          <span className={`status-badge st-${m.confidence}`} title={m.status_note}>
+            <span className="bdot" />
+            <span>{m.confidence.toUpperCase()}</span>
+            {m.is_manual && <Lock size={9} strokeWidth={2.5} />}
+          </span>
+        </div>
+
+        <div className="st-metrics">
+          <div className="kv">
+            <span className="kv-k">RT</span>
+            <span className="kv-v">
+              {m.rt_start_min.toFixed(2)}–{m.rt_end_min.toFixed(2)}m
+            </span>
+          </div>
+          <div className="kv">
+            <span className="kv-k">Fit R²</span>
+            <span className="kv-v">{m.r2.toFixed(3)}</span>
+          </div>
+          <div className="kv">
+            <span className="kv-k">Uptake</span>
+            <span className="kv-v">{uptakeText}</span>
+          </div>
+          <div className="kv">
+            <span className="kv-k">Mask</span>
+            <span className="kv-v">{maskText}</span>
+          </div>
+          {m.fit_mode === 'bimodal' &&
+            row.envelope.bimodal_low_d !== null &&
+            row.envelope.bimodal_high_d !== null && (
+              <div className="kv">
+                <span className="kv-k">EX1</span>
+                <span className="kv-v">
+                  {row.envelope.bimodal_low_d.toFixed(1)}/{row.envelope.bimodal_high_d.toFixed(1)}D (
+                  {Math.round((row.envelope.bimodal_high_fraction ?? 0.5) * 100)}%)
+                </span>
+              </div>
+            )}
+          {m.confidence !== 'high' && m.status_note && !m.status_note.startsWith('OK') && (
+            <div className="status-diag" title={m.status_note}>
+              {m.status_note}
+            </div>
+          )}
+        </div>
+
+        <div className="st-controls" onClick={(e) => e.stopPropagation()}>
+          {isRef ? (
+            <span className="kv-k" style={{ flex: 1, fontSize: 10.5 }}>
+              Natural P0
+            </span>
+          ) : (
+            <select
+              className="mode-select"
+              value={m.fit_mode}
+              onChange={(e) => onChangeFitMode(e.target.value as FitMode)}
+            >
+              <option value="unimodal">Unimodal</option>
+              <option value="nnls">NNLS</option>
+              <option value="bimodal">Bimodal</option>
+              <option value="centroid">Centroid</option>
+            </select>
+          )}
+          <button
+            className="mini-reset"
+            onClick={onResetRow}
+            title="Reset row to automated result"
+          >
+            <RotateCcw size={11} />
+            <span>Reset</span>
+          </button>
+        </div>
+
+        <div className="conf-bar" onClick={(e) => e.stopPropagation()}>
+          {(
+            [
+              ['high', 'High'],
+              ['medium', 'Med'],
+              ['low', 'Low'],
+              ['excluded', 'Rej'],
+            ] as const
+          ).map(([conf, label]) => (
+            <button
+              key={conf}
+              className={`cbtn cbtn-${conf}${m.confidence === conf ? ' active' : ''}`}
+              onClick={() => onSetConfidence(conf)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

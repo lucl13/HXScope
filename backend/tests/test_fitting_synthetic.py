@@ -117,3 +117,40 @@ def test_natural_reference_fit():
     fit = fit_natural_envelope(obs, mzs, p0)
     assert fit.r2 == pytest.approx(1.0, abs=1e-6)
     assert fit.cosine == pytest.approx(1.0, abs=1e-6)
+
+
+def test_overdispersed_broadened_unimodal_and_baseline_snr():
+    from open_hde.core.xic import estimate_xic_baseline_and_noise
+
+    # Broadened long-peptide envelope (mixture of 2 close rates) should fit cleanly with Beta-Binomial unimodal
+    seq = "GSHMTQVHVDGVTYTFSNPEEAKKFADE"
+    charge = 4
+    n_exch = max_exchangeable_amides(seq)
+    p0 = natural_isotope_distribution(seq, charge)
+    mono = monoisotopic_mz(seq, charge)
+    k_len = n_exch + len(p0) + 2
+    mzs = np.asarray(isotope_channel_mzs(mono, charge, k_len, use_deuterium_spacing=True))
+
+    obs = 1e5 * (
+        0.5 * _convolve_template(p0, _binomial_pmf(n_exch, 0.30), k_len)
+        + 0.5 * _convolve_template(p0, _binomial_pmf(n_exch, 0.55), k_len)
+    )
+    # Compare against pure binomial at the mean p=0.425
+    pure_pred = _convolve_template(p0, _binomial_pmf(n_exch, 0.425), k_len)
+    pure_scale = float(np.dot(obs, pure_pred) / np.dot(pure_pred, pure_pred))
+    ss_res_pure = float(np.sum((obs - pure_scale * pure_pred) ** 2))
+    ss_tot = float(np.sum((obs - obs.mean()) ** 2))
+    r2_pure = 1.0 - ss_res_pure / ss_tot
+
+    fit = fit_deuterated_envelope(obs, mzs, p0, n_exch, fit_mode="unimodal")
+    assert fit.r2 > 0.97
+    assert fit.r2 > r2_pure + 0.05
+
+    # Profile XIC with high DC baseline (40k) + small noise (500) + peak (80k) -> high net SNR
+    rng = np.random.default_rng(42)
+    rts = np.linspace(0, 6, 200)
+    xic = 40000.0 + rng.normal(0.0, 500.0, size=200) + 40000.0 * np.exp(-0.5 * ((rts - 3.0) / 0.12) ** 2)
+    base, sigma = estimate_xic_baseline_and_noise(xic)
+    snr = (float(xic.max()) - base) / sigma
+    assert 38000.0 < base < 42000.0
+    assert snr > 20.0

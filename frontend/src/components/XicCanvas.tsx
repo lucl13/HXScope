@@ -1,0 +1,456 @@
+import React, { useEffect, useRef, useState } from 'react';
+import type { XicTrace } from '../types';
+
+interface XicCanvasProps {
+  xic: XicTrace;
+  rtRange: [number, number];
+  rtStart: number;
+  rtEnd: number;
+  refApexRt: number | null;
+  inputRtMin?: number | null;
+  isReference?: boolean;
+  theme: 'light' | 'dark';
+  onDragChange: (rtStart: number, rtEnd: number, commit: boolean) => void;
+  onFocusRow: () => void;
+}
+
+function formatSci(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v < 100 && v >= 1) return v.toFixed(0);
+  return v.toExponential(1).replace('e+', 'e');
+}
+
+export const XicCanvas: React.FC<XicCanvasProps> = ({
+  xic,
+  rtRange,
+  rtStart,
+  rtEnd,
+  refApexRt,
+  inputRtMin = null,
+  isReference = false,
+  theme,
+  onDragChange,
+  onFocusRow,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [viewRange, setViewRange] = useState<[number, number]>(rtRange);
+  const [hoverInfo, setHoverInfo] = useState<{ x: number; rt: number; inten: number } | null>(null);
+
+  // Sync local zoom range whenever peptide/shared rtRange changes
+  useEffect(() => {
+    setViewRange(rtRange);
+  }, [rtRange[0], rtRange[1]]);
+
+  const isZoomed =
+    Math.abs(viewRange[0] - rtRange[0]) > 0.01 || Math.abs(viewRange[1] - rtRange[1]) > 0.01;
+
+  const geomRef = useRef<{
+    rtMin: number;
+    rtMax: number;
+    padL: number;
+    pw: number;
+    xOf: (rt: number) => number;
+    rtOf: (x: number) => number;
+  } | null>(null);
+
+  const dragRef = useRef<{
+    handle: 'left' | 'right' | 'window';
+    offsetRt: number;
+    latestStart: number;
+    latestEnd: number;
+  } | null>(null);
+
+  const latestPropsRef = useRef({ rtStart, rtEnd, onDragChange, rtRange, viewRange });
+  latestPropsRef.current = { rtStart, rtEnd, onDragChange, rtRange, viewRange };
+
+  // Non-passive wheel listener for smooth horizontal zoom around cursor RT
+  useEffect(() => {
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const onWheel = (evt: WheelEvent) => {
+      const g = geomRef.current;
+      if (!g) return;
+      evt.preventDefault();
+      const x = evt.clientX - cv.getBoundingClientRect().left;
+      const anchorRt = g.rtOf(x);
+      const [fullLo, fullHi] = latestPropsRef.current.rtRange;
+      const [curLo, curHi] = latestPropsRef.current.viewRange;
+      const fullSpan = Math.max(0.2, fullHi - fullLo);
+      const curSpan = Math.max(0.15, curHi - curLo);
+      const factor = evt.deltaY < 0 ? 0.78 : 1.28;
+      const nextSpan = Math.max(0.15, Math.min(fullSpan, curSpan * factor));
+      const ratio = (anchorRt - curLo) / curSpan;
+      let nextLo = anchorRt - ratio * nextSpan;
+      let nextHi = nextLo + nextSpan;
+      if (nextLo < fullLo) {
+        nextLo = fullLo;
+        nextHi = Math.min(fullHi, fullLo + nextSpan);
+      }
+      if (nextHi > fullHi) {
+        nextHi = fullHi;
+        nextLo = Math.max(fullLo, fullHi - nextSpan);
+      }
+      setViewRange([nextLo, nextHi]);
+    };
+    cv.addEventListener('wheel', onWheel, { passive: false });
+    return () => cv.removeEventListener('wheel', onWheel);
+  }, []);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const canvas = canvasRef.current;
+    if (!host || !canvas) return;
+
+    const draw = () => {
+      const rect = host.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(120, Math.floor(rect.width));
+      const h = Math.max(90, Math.floor(rect.height));
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const style = getComputedStyle(document.documentElement);
+      const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
+      const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
+      const border = style.getPropertyValue('--border').trim() || '#3c424e';
+      const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
+      const green = style.getPropertyValue('--green').trim() || '#a1c181';
+      const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.28)';
+      const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.03)';
+      const bandFill = style.getPropertyValue('--accent-band').trim() || 'rgba(116, 173, 232, 0.08)';
+
+      const pad = { l: 48, r: 14, t: 12, b: 24 };
+      const pw = w - pad.l - pad.r;
+      const ph = h - pad.t - pad.b;
+
+      const [rtMin, rtMax] = viewRange;
+      const span = Math.max(0.05, rtMax - rtMin);
+      const xOf = (rt: number) => pad.l + ((rt - rtMin) / span) * pw;
+      const rtOf = (x: number) => rtMin + Math.max(0, Math.min(1, (x - pad.l) / pw)) * span;
+      geomRef.current = { rtMin, rtMax, padL: pad.l, pw, xOf, rtOf };
+
+      const visInt: number[] = [];
+      for (let i = 0; i < xic.rts.length; i++) {
+        if (xic.rts[i] >= rtMin && xic.rts[i] <= rtMax) {
+          visInt.push(xic.intensities[i]);
+        }
+      }
+      const maxSample = visInt.length ? Math.max(...visInt) : 1.0;
+      const yMax = Math.max(maxSample, 1e-6) * 1.14;
+      const yOf = (v: number) => pad.t + ph - (Math.max(0, v) / yMax) * ph;
+
+      // Subtle dotted horizontal gridlines
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([2, 4]);
+      for (const f of [0.5, 1.0]) {
+        const gy = yOf(maxSample * f);
+        ctx.beginPath();
+        ctx.moveTo(pad.l, gy);
+        ctx.lineTo(pad.l + pw, gy);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Baseline
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, pad.t + ph);
+      ctx.lineTo(pad.l + pw, pad.t + ph);
+      ctx.stroke();
+
+      const xsRaw = xOf(rtStart);
+      const xeRaw = xOf(rtEnd);
+      const xs = Math.max(pad.l, Math.min(pad.l + pw, xsRaw));
+      const xe = Math.max(pad.l, Math.min(pad.l + pw, xeRaw));
+
+      // Soft gradient area fill inside active RT window
+      if (xic.rts.length > 1 && xe > xs) {
+        const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ph);
+        grad.addColorStop(0, fillTop);
+        grad.addColorStop(1, fillBot);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(xs, pad.t, Math.max(1, xe - xs), ph);
+        ctx.clip();
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(xOf(xic.rts[0]), pad.t + ph);
+        for (let i = 0; i < xic.rts.length; i++) {
+          ctx.lineTo(xOf(xic.rts[i]), yOf(xic.intensities[i]));
+        }
+        ctx.lineTo(xOf(xic.rts[xic.rts.length - 1]), pad.t + ph);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (xe > xs) {
+        ctx.fillStyle = bandFill;
+        ctx.fillRect(xs, pad.t, Math.max(1, xe - xs), ph);
+      }
+
+      // Clipped XIC curves
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.l, pad.t, pw, ph);
+      ctx.clip();
+
+      if (xic.ref_rts.length > 1) {
+        const maxRef = Math.max(...xic.ref_intensities, 1e-6);
+        const refScale = maxSample / maxRef;
+        ctx.strokeStyle = 'rgba(139, 148, 158, 0.50)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < xic.ref_rts.length; i++) {
+          const rt = xic.ref_rts[i];
+          if (rt < rtMin - 0.1 || rt > rtMax + 0.1) continue;
+          const x = xOf(rt);
+          const y = yOf(xic.ref_intensities[i] * refScale);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      if (xic.rts.length > 1) {
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = 1.8;
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < xic.rts.length; i++) {
+          const rt = xic.rts[i];
+          if (rt < rtMin - 0.1 || rt > rtMax + 0.1) continue;
+          const x = xOf(rt);
+          const y = yOf(xic.intensities[i]);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Shared 0s Ref Apex vertical hairline
+      if (refApexRt !== null && refApexRt >= rtMin && refApexRt <= rtMax) {
+        ctx.strokeStyle = 'rgba(139, 148, 158, 0.42)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xOf(refApexRt), pad.t);
+        ctx.lineTo(xOf(refApexRt), pad.t + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Input MS/MS RT marker on reference row (shows original peptide-list RT anchor)
+      if (isReference && inputRtMin !== null && inputRtMin >= rtMin && inputRtMin <= rtMax) {
+        const xi = xOf(inputRtMin);
+        ctx.strokeStyle = green;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xi, pad.t);
+        ctx.lineTo(xi, pad.t + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Hover crosshair
+      if (hoverInfo && hoverInfo.x >= pad.l && hoverInfo.x <= pad.l + pw) {
+        ctx.strokeStyle = 'rgba(135, 138, 152, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hoverInfo.x, pad.t);
+        ctx.lineTo(hoverInfo.x, pad.t + ph);
+        ctx.stroke();
+      }
+
+      // Draggable Pill RT Handles (only draw when inside visible zoomed window)
+      [xsRaw, xeRaw].forEach((xh) => {
+        if (xh < pad.l - 2 || xh > pad.l + pw + 2) return;
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.85;
+        ctx.beginPath();
+        ctx.moveTo(xh, pad.t);
+        ctx.lineTo(xh, pad.t + ph);
+        ctx.stroke();
+
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.roundRect(xh - 4, pad.t + ph * 0.36, 8, 20, 4);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.fillRect(xh - 0.8, pad.t + ph * 0.36 + 5.5, 1.6, 9);
+      });
+
+      // Adaptive edge-aligned X ticks
+      ctx.fillStyle = muted;
+      ctx.font = '10px ui-monospace, monospace';
+      const nTicks = pw < 210 ? 2 : 4;
+      for (let i = 0; i <= nTicks; i++) {
+        const rt = rtMin + (i / nTicks) * span;
+        ctx.textAlign = i === 0 ? 'left' : i === nTicks ? 'right' : 'center';
+        ctx.fillText(rt.toFixed(2), xOf(rt), pad.t + ph + 16);
+      }
+
+      ctx.textAlign = 'right';
+      ctx.fillText(formatSci(maxSample), pad.l - 6, yOf(maxSample) + 3);
+      ctx.fillText(formatSci(maxSample * 0.5), pad.l - 6, yOf(maxSample * 0.5) + 3);
+      ctx.fillText('0', pad.l - 6, pad.t + ph + 3);
+    };
+
+    draw();
+    const ro = new ResizeObserver(draw);
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, [xic, viewRange, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, theme]);
+
+  useEffect(() => {
+    const onMove = (evt: MouseEvent) => {
+      const d = dragRef.current;
+      const g = geomRef.current;
+      const cv = canvasRef.current;
+      if (!d || !g || !cv) return;
+      const x = evt.clientX - cv.getBoundingClientRect().left;
+      const rt = g.rtOf(x);
+      const [fullLo, fullHi] = latestPropsRef.current.rtRange;
+      let ns = d.latestStart;
+      let ne = d.latestEnd;
+      if (d.handle === 'left') {
+        ns = Math.max(fullLo, Math.min(ne - 0.04, rt));
+      } else if (d.handle === 'right') {
+        ne = Math.min(fullHi, Math.max(ns + 0.04, rt));
+      } else {
+        const width = ne - ns;
+        ns = Math.max(fullLo, Math.min(fullHi - width, rt - d.offsetRt));
+        ne = ns + width;
+      }
+      d.latestStart = ns;
+      d.latestEnd = ne;
+      latestPropsRef.current.onDragChange(ns, ne, false);
+    };
+
+    const onUp = () => {
+      const d = dragRef.current;
+      if (!d) return;
+      dragRef.current = null;
+      latestPropsRef.current.onDragChange(d.latestStart, d.latestEnd, true);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    const g = geomRef.current;
+    const cv = canvasRef.current;
+    if (!g || !cv) return;
+    onFocusRow();
+    const x = evt.clientX - cv.getBoundingClientRect().left;
+    const xs = g.xOf(rtStart);
+    const xe = g.xOf(rtEnd);
+    let handle: 'left' | 'right' | 'window' | null = null;
+    if (Math.abs(x - xs) <= 12) handle = 'left';
+    else if (Math.abs(x - xe) <= 12) handle = 'right';
+    else if (x > xs && x < xe) handle = 'window';
+
+    if (handle) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      dragRef.current = {
+        handle,
+        offsetRt: g.rtOf(x) - rtStart,
+        latestStart: rtStart,
+        latestEnd: rtEnd,
+      };
+    }
+  };
+
+  const handleMouseMoveHover = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    const g = geomRef.current;
+    const cv = canvasRef.current;
+    if (!g || !cv) return;
+    const x = evt.clientX - cv.getBoundingClientRect().left;
+    if (!dragRef.current) {
+      const xs = g.xOf(rtStart);
+      const xe = g.xOf(rtEnd);
+      cv.style.cursor =
+        Math.abs(x - xs) <= 12 || Math.abs(x - xe) <= 12
+          ? 'ew-resize'
+          : x > xs && x < xe
+            ? 'grab'
+            : 'crosshair';
+    }
+    if (x >= g.padL && x <= g.padL + g.pw && xic.rts.length > 0) {
+      const rt = g.rtOf(x);
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < xic.rts.length; i++) {
+        const dist = Math.abs(xic.rts[i] - rt);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      setHoverInfo({ x, rt: xic.rts[bestIdx], inten: xic.intensities[bestIdx] });
+    } else {
+      setHoverInfo(null);
+    }
+  };
+
+  return (
+    <div ref={hostRef} className="canvas-host">
+      <canvas
+        ref={canvasRef}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMoveHover}
+        onMouseLeave={() => setHoverInfo(null)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          setViewRange(rtRange);
+        }}
+      />
+      {hoverInfo && (
+        <div className="canvas-tooltip">
+          RT {hoverInfo.rt.toFixed(2)}m · {formatSci(hoverInfo.inten)}
+        </div>
+      )}
+      {isZoomed && (
+        <button
+          type="button"
+          className="zoom-reset-pill"
+          onClick={(e) => {
+            e.stopPropagation();
+            setViewRange(rtRange);
+          }}
+        >
+          Reset Zoom
+        </button>
+      )}
+    </div>
+  );
+};

@@ -1,13 +1,29 @@
-"""Unified streaming reader for .mzXML and .mzML mass spectrometry files."""
+"""Unified streaming & indexed fast-path reader for .mzXML and .mzML mass spectrometry files."""
 
 from __future__ import annotations
 
+import base64
+import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
 import numpy as np
 from pyteomics import mzml, mzxml
+
+_INDEX_OFFSET_RE = re.compile(rb"<indexOffset>(\d+)</indexOffset>")
+_OFFSET_ENTRY_RE = re.compile(rb'<offset\s+id="(\d+)">(\d+)</offset>')
+_SCAN_NUM_RE = re.compile(rb'num="(\d+)"')
+_MS_LEVEL_RE = re.compile(rb'msLevel="(\d+)"')
+_CENTROIDED_RE = re.compile(rb'centroided="(\d+)"')
+_RT_PT_RE = re.compile(rb'retentionTime="PT([0-9.eE+-]+)([SMHsmh])"')
+_PREC_TAG_RE = re.compile(rb"<precursorMz([^>]*)>([0-9.eE+-]+)</precursorMz>")
+_PREC_CHG_RE = re.compile(rb'precursorCharge="(\d+)"')
+_PEAKS_RE = re.compile(rb"<peaks([^>]*)>([^<]*)</peaks>")
+_PRECISION_RE = re.compile(rb'precision="(\d+)"')
+_COMP_RE = re.compile(rb'compressionType="([^"]+)"')
+_BYTEORDER_RE = re.compile(rb'byteOrder="([^"]+)"')
 
 
 @dataclass
@@ -51,12 +67,10 @@ def _extract_rt_minutes_mzxml(spec: dict) -> float:
     rt = spec.get("retentionTime")
     if rt is None:
         return 0.0
-    # pyteomics mzxml returns unitfloat in minutes (or seconds depending on attribute)
     unit = getattr(rt, "unit_info", None)
     val = float(rt)
     if unit and "second" in str(unit).lower():
         return val / 60.0
-    # pyteomics mzxml converts PT...S to minutes by default
     return val
 
 
@@ -111,18 +125,171 @@ def _infer_centroided(mz: np.ndarray, meta_flag: Optional[bool]) -> bool:
     pos = diffs[diffs > 0]
     if len(pos) == 0:
         return True
-    # Profile spectra typically have dense uniform m/z spacing (< 0.015 Da median)
     return float(np.median(pos)) > 0.015
+
+
+def _parse_rt_pt_bytes(chunk: bytes) -> float:
+    m = _RT_PT_RE.search(chunk)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    if unit == b"S":
+        return val / 60.0
+    if unit == b"H":
+        return val * 60.0
+    return val
+
+
+def _read_mzxml_scan_index(path: Path) -> Optional[list[tuple[int, int]]]:
+    """Read ProteoWizard `<indexOffset>` scan byte-offset table if present."""
+    size = path.stat().st_size
+    if size < 256:
+        return None
+    with open(path, "rb") as fh:
+        fh.seek(max(0, size - 4096))
+        tail = fh.read()
+        m = _INDEX_OFFSET_RE.search(tail)
+        if not m:
+            return None
+        idx_offset = int(m.group(1))
+        if idx_offset <= 0 or idx_offset >= size:
+            return None
+        fh.seek(idx_offset)
+        idx_blob = fh.read()
+
+    offsets = [(int(em.group(1)), int(em.group(2))) for em in _OFFSET_ENTRY_RE.finditer(idx_blob)]
+    return offsets if offsets else None
+
+
+def _decode_peaks_bytes(attrs: bytes, b64_payload: bytes) -> tuple[np.ndarray, np.ndarray]:
+    if not b64_payload:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+
+    raw = base64.b64decode(b64_payload)
+    cm = _COMP_RE.search(attrs)
+    comp = cm.group(1).lower() if cm else b"none"
+    if comp == b"zlib":
+        raw = zlib.decompress(raw)
+
+    pm = _PRECISION_RE.search(attrs)
+    prec = int(pm.group(1)) if pm else 32
+    bm = _BYTEORDER_RE.search(attrs)
+    endian = ">" if (not bm or bm.group(1).lower() == b"network") else "<"
+    dtype = np.dtype(f"{endian}f8" if prec == 64 else f"{endian}f4")
+
+    arr = np.frombuffer(raw, dtype=dtype)
+    if len(arr) < 2:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+
+    mz = np.asarray(arr[0::2], dtype=np.float64)
+    inten = np.asarray(arr[1::2], dtype=np.float32)
+
+    if len(inten) > 0:
+        pos = inten > 0
+        if not np.all(pos):
+            mz = mz[pos]
+            inten = inten[pos]
+    if len(mz) > 1 and not np.all(mz[:-1] <= mz[1:]):
+        order = np.argsort(mz)
+        mz = mz[order]
+        inten = inten[order]
+    return mz, inten
+
+
+def _iter_mzxml_indexed(
+    path: Path,
+    offsets: list[tuple[int, int]],
+    ms_levels: tuple[int, ...],
+    load_arrays_for_ms2: bool,
+    rt_bounds: Optional[tuple[float, float]],
+) -> Iterator[ScanRecord]:
+    """Ultra-fast indexed mzXML scan iterator skipping out-of-window & MS2 peak payloads."""
+    level_set = set(ms_levels)
+    file_size = path.stat().st_size
+    n_scans = len(offsets)
+
+    with open(path, "rb") as fh:
+        for i, (scan_id, start_off) in enumerate(offsets):
+            next_off = offsets[i + 1][1] if (i + 1 < n_scans) else file_size
+            fh.seek(start_off)
+            header = fh.read(min(1024, max(0, next_off - start_off)))
+
+            lm = _MS_LEVEL_RE.search(header)
+            ms_level = int(lm.group(1)) if lm else 1
+            if ms_level not in level_set:
+                continue
+
+            rt_min = _parse_rt_pt_bytes(header)
+            # Fast early break / skip when RT bounds are provided!
+            if rt_bounds is not None:
+                lo_rt, hi_rt = rt_bounds
+                if rt_min < lo_rt:
+                    continue
+                if rt_min > hi_rt:
+                    # Acquisitions are monotonically ordered by RT; stop reading rest of file
+                    break
+
+            nm = _SCAN_NUM_RE.search(header)
+            scan_num = int(nm.group(1)) if nm else scan_id
+            cm = _CENTROIDED_RE.search(header)
+            meta_centroid = bool(int(cm.group(1))) if cm else None
+
+            prec_mz: Optional[float] = None
+            prec_z: Optional[int] = None
+            if ms_level >= 2:
+                pm = _PREC_TAG_RE.search(header)
+                if pm:
+                    prec_mz = float(pm.group(2))
+                    zm = _PREC_CHG_RE.search(pm.group(1))
+                    if zm:
+                        prec_z = int(zm.group(1))
+                if not load_arrays_for_ms2:
+                    yield ScanRecord(
+                        scan_num=scan_num,
+                        ms_level=ms_level,
+                        rt_min=rt_min,
+                        mz=np.empty(0, dtype=np.float64),
+                        intensity=np.empty(0, dtype=np.float32),
+                        is_centroided=True if meta_centroid is None else meta_centroid,
+                        precursor_mz=prec_mz,
+                        precursor_charge=prec_z,
+                    )
+                    continue
+
+            # Read full scan element bytes and decode peaks
+            span_len = max(0, next_off - start_off)
+            fh.seek(start_off)
+            scan_bytes = fh.read(span_len)
+            pk_m = _PEAKS_RE.search(scan_bytes)
+            if pk_m:
+                mz_arr, int_arr = _decode_peaks_bytes(pk_m.group(1), pk_m.group(2))
+            else:
+                mz_arr = np.empty(0, dtype=np.float64)
+                int_arr = np.empty(0, dtype=np.float32)
+
+            yield ScanRecord(
+                scan_num=scan_num,
+                ms_level=ms_level,
+                rt_min=rt_min,
+                mz=mz_arr,
+                intensity=int_arr,
+                is_centroided=_infer_centroided(mz_arr, meta_centroid),
+                precursor_mz=prec_mz,
+                precursor_charge=prec_z,
+            )
 
 
 def iter_scans(
     path: str | Path,
     ms_levels: tuple[int, ...] = (1, 2),
     load_arrays_for_ms2: bool = False,
+    rt_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Stream scans from a .mzXML or .mzML file in acquisition order.
 
-    All retention times are normalized to minutes and m/z arrays are guaranteed sorted.
+    Uses an O(1) indexed fast-path for ProteoWizard `.mzXML` files with `<indexOffset>`,
+    skipping MS2 peak payloads and out-of-window scans with zero disk decompression.
     """
     p = Path(path)
     if not p.exists():
@@ -130,6 +297,16 @@ def iter_scans(
 
     suffix = p.suffix.lower()
     if suffix == ".mzxml":
+        offsets = _read_mzxml_scan_index(p)
+        if offsets is not None:
+            yield from _iter_mzxml_indexed(
+                p,
+                offsets=offsets,
+                ms_levels=ms_levels,
+                load_arrays_for_ms2=load_arrays_for_ms2,
+                rt_bounds=rt_bounds,
+            )
+            return
         reader_cm = mzxml.read(str(p), use_index=False)
         is_mzml = False
     elif suffix == ".mzml":
@@ -151,6 +328,11 @@ def iter_scans(
                 if ms_level not in level_set:
                     continue
                 rt_min = _extract_rt_minutes_mzml(spec)
+                if rt_bounds is not None:
+                    if rt_min < rt_bounds[0]:
+                        continue
+                    if rt_min > rt_bounds[1]:
+                        break
                 meta_centroid: Optional[bool] = None
                 if "centroid spectrum" in spec:
                     meta_centroid = True
@@ -165,6 +347,11 @@ def iter_scans(
                 if ms_level not in level_set:
                     continue
                 rt_min = _extract_rt_minutes_mzxml(spec)
+                if rt_bounds is not None:
+                    if rt_min < rt_bounds[0]:
+                        continue
+                    if rt_min > rt_bounds[1]:
+                        break
                 raw_cent = spec.get("centroided")
                 meta_centroid = bool(int(raw_cent)) if raw_cent is not None else None
                 raw_num = spec.get("num")
@@ -180,7 +367,6 @@ def iter_scans(
                     order = np.argsort(mz_arr)
                     mz_arr = mz_arr[order]
                     int_arr = int_arr[order]
-                # Drop non-positive intensities to save memory and speed up search
                 if len(int_arr) > 0:
                     pos = int_arr > 0
                     if not np.all(pos):

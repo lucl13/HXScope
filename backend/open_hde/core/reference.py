@@ -11,7 +11,7 @@ from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio
 from open_hde.core.xic import (
     PeptideSlice,
     XicPeakCandidate,
-    estimate_xic_baseline_noise,
+    estimate_xic_baseline_and_noise,
     find_xic_peaks,
     slice_xic_trace,
     sum_slice_in_rt_window,
@@ -61,14 +61,18 @@ def _select_best_reference_candidate(
         fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0)
         alias = compute_aliasing_ratio(ch_sum, al_sum)
 
-        # Composite heuristic score favoring clean natural envelope & expected RT
-        env_score = 0.55 * max(0.0, fit.r2) + 0.35 * fit.cosine
+        # Composite score favoring clean natural envelope & tight proximity to MS/MS input RT
+        env_score = 0.55 * max(0.0, fit.r2) + 0.30 * fit.cosine
         area_bonus = 0.10 * (cand.area / max(max_area, 1e-12))
-        rt_penalty = 0.0
+        rt_bonus = 0.0
         if expected_rt is not None:
-            rt_penalty = 0.25 * min(abs(cand.apex_rt_min - expected_rt) / max(config.ref_rt_search_half_width_min, 0.1), 2.0)
+            dt = abs(cand.apex_rt_min - expected_rt)
+            # Strong Gaussian preference (sigma=0.45 min) + linear penalty prevents distant peaks from stealing match
+            rt_bonus = 0.45 * float(np.exp(-0.5 * (dt / 0.45) ** 2)) - 0.35 * min(
+                dt / max(config.ref_rt_search_half_width_min, 0.1), 2.0
+            )
         alias_penalty = 0.25 * min(alias, 1.0)
-        score = env_score + area_bonus - rt_penalty - alias_penalty
+        score = env_score + area_bonus + rt_bonus - alias_penalty
 
         if score > best_score:
             best_score = score
@@ -162,9 +166,9 @@ def analyze_reference_peptide(
         ch_sum, al_sum, _ = sum_slice_in_rt_window(slc, rt_s, rt_e)
         fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0)
         alias = compute_aliasing_ratio(ch_sum, al_sum)
-        noise = estimate_xic_baseline_noise(xic)
+        baseline, noise = estimate_xic_baseline_and_noise(xic)
         in_win = (rts >= rt_s) & (rts <= rt_e)
-        snr = float(xic[in_win].max()) / noise if np.any(in_win) else 0.0
+        snr = max(0.0, (float(xic[in_win].max()) - baseline) / noise) if np.any(in_win) else 0.0
         rt_delta = (center - expected_rt) if expected_rt is not None else None
         conf, note = assign_confidence(
             fit.r2, snr, fit.total_intensity, alias, rt_delta, config, is_reference=True

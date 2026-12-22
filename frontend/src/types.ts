@@ -1,0 +1,244 @@
+export type FileRole = 'reference' | 'deuterated' | 'fully_deuterated';
+export type FitMode = 'unimodal' | 'nnls' | 'bimodal' | 'centroid';
+export type ConfidenceLevel = 'high' | 'medium' | 'low' | 'excluded';
+
+export interface PeptideStatusDot {
+  file_id: number;
+  label: string;
+  role: FileRole;
+  timepoint_sec: number;
+  confidence: ConfidenceLevel;
+  is_manual: boolean;
+  r2: number;
+  uptake_da: number | null;
+}
+
+export interface PeptideSummaryItem {
+  peptide_id: number;
+  sequence: string;
+  charge: number;
+  start: number | null;
+  end: number | null;
+  max_exchangeable: number;
+  monoisotopic_mz: number;
+  peptide_qc: ConfidenceLevel;
+  peptide_qc_manual: boolean;
+  statuses: PeptideStatusDot[];
+}
+
+export interface MSFileSpec {
+  file_id: number;
+  path: string;
+  name: string;
+  label: string;
+  role: FileRole;
+  state: string;
+  timepoint_sec: number;
+  replicate: number;
+  reference_group: string;
+  rt_min_start: number;
+  rt_min_end: number;
+  ms1_count: number;
+  ms2_count: number;
+  is_centroided: boolean;
+}
+
+export interface ProjectSummary {
+  loaded: boolean;
+  name?: string;
+  project_dir: string | null;
+  protein_name?: string | null;
+  config?: {
+    ppm_tolerance: number;
+    d2o_fraction: number;
+    nterm_fast_exchange: number;
+    default_fit_mode: FitMode;
+  };
+  confidence_counts?: Record<string, number>;
+  files?: MSFileSpec[];
+  peptides?: PeptideSummaryItem[];
+}
+
+export interface MeasurementResult {
+  peptide_id: number;
+  file_id: number;
+  rt_start_min: number;
+  rt_end_min: number;
+  apex_rt_min: number;
+  expected_rt_min: number | null;
+  fit_mode: FitMode;
+  masked_channels: number[];
+  observed_centroid_mz: number;
+  fitted_centroid_mz: number;
+  uptake_da: number | null;
+  uptake_pct: number | null;
+  r2: number;
+  cosine: number;
+  snr: number;
+  rt_delta_min: number | null;
+  rt_iou: number | null;
+  aliasing_ratio: number;
+  confidence: ConfidenceLevel;
+  is_manual: boolean;
+  status_note: string;
+}
+
+export interface XicTrace {
+  rts: number[];
+  intensities: number[];
+  ref_rts: number[];
+  ref_intensities: number[];
+}
+
+export interface EnvelopeData {
+  fit_mode: FitMode;
+  isotope_mzs: number[];
+  observed_intensities: number[];
+  fitted_intensities: number[];
+  residuals: number[];
+  masked_channels: number[];
+  observed_centroid_mz: number;
+  fitted_centroid_mz: number;
+  r2: number;
+  cosine: number;
+  raw_mz: number[];
+  raw_intensity: number[];
+  bimodal_low_d: number | null;
+  bimodal_high_d: number | null;
+  bimodal_high_fraction: number | null;
+}
+
+export interface TimepointRowData {
+  file: MSFileSpec;
+  label: string;
+  rt_range?: [number, number];
+  ref_centroid_mz?: number;
+  ref_apex_rt?: number | null;
+  input_rt_min?: number | null;
+  measurement: MeasurementResult;
+  xic: XicTrace;
+  envelope: EnvelopeData;
+}
+
+export interface RawUptakePoint {
+  file_id: number;
+  file_name: string;
+  state: string;
+  timepoint_sec: number;
+  replicate: number;
+  role: FileRole;
+  uptake_da: number | null;
+  uptake_pct: number | null;
+  confidence: ConfidenceLevel;
+  is_manual: boolean;
+}
+
+export interface RawUptakeSummary {
+  state: string;
+  timepoint_sec: number;
+  n_replicates: number;
+  mean_da: number | null;
+  sd_da: number | null;
+  mean_pct: number | null;
+  sd_pct: number | null;
+}
+
+export interface PeptideDetailResponse {
+  peptide: {
+    peptide_id: number;
+    sequence: string;
+    charge: number;
+    start: number | null;
+    end: number | null;
+    max_exchangeable: number;
+    monoisotopic_mz: number;
+    natural_centroid_mz: number;
+    qc_status?: ConfidenceLevel | null;
+  };
+  peptide_qc: ConfidenceLevel;
+  peptide_qc_manual: boolean;
+  config: {
+    d2o_fraction: number;
+    ppm_tolerance: number;
+  };
+  shared_rt_range: [number, number];
+  shared_mz_range: [number, number];
+  ref_centroid_mz: number;
+  ref_apex_rt: number | null;
+  input_rt_min: number | null;
+  can_undo: boolean;
+  fd_uptake_da: number | null;
+  fd_uptake_pct: number | null;
+  rows: TimepointRowData[];
+  raw_uptake: {
+    points: RawUptakePoint[];
+    summaries: RawUptakeSummary[];
+  };
+  confidence_counts: Record<string, number>;
+}
+
+export interface PreviewEvaluateResponse {
+  preview: true;
+  file_id: number;
+  measurement: MeasurementResult;
+  envelope: EnvelopeData;
+  raw_uptake: {
+    points: RawUptakePoint[];
+    summaries: RawUptakeSummary[];
+  };
+}
+
+export interface PeptideListPreviewResponse {
+  path: string;
+  file_name: string;
+  columns: string[];
+  sample_rows: Array<Record<string, string>>;
+  total_rows: number;
+  suggested_mapping: {
+    sequence: string | null;
+    start: string | null;
+    end: string | null;
+    charge: string | null;
+    rt: string | null;
+    protein: string | null;
+  };
+  suggested_rt_unit: 'min' | 'sec';
+  sheet_names: string[];
+  detected_delimiter: string | null;
+}
+
+export interface BrowseDirectoryResponse {
+  current_dir: string;
+  parent_dir: string | null;
+  directories: Array<{ name: string; path: string; is_project: boolean }>;
+  files: Array<{ name: string; path: string; ext: string; size_mb: number }>;
+}
+
+export interface WizardMSFileItem {
+  path: string;
+  name: string;
+  role: FileRole;
+  state: string;
+  timepoint_sec: number;
+  replicate: number;
+  reference_group: string;
+}
+
+export interface BuildJobStatus {
+  job_id: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  stage: string;
+  current: number;
+  total: number;
+  message: string;
+  logs: string[];
+  result: {
+    project_dir: string;
+    peptides_count: number;
+    files_count: number;
+    confidence_counts: Record<string, number>;
+    resolved_rt_unit: string;
+    warnings: string[];
+  } | null;
+  error: string | null;
+}

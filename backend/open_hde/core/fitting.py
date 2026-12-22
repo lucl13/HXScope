@@ -125,20 +125,44 @@ def fit_natural_envelope(
     )
 
 
+def _beta_binomial_pmf(n: int, p: float, rho: float) -> np.ndarray:
+    """Overdispersed Beta-Binomial distribution over d = 0 .. n.
+
+    Reduces identically to exact Binomial when ``rho <= 1e-6``. Allows smooth fitting
+    of broadened unimodal envelopes on long multi-segment peptides.
+    """
+    if n <= 0 or rho <= 1e-6:
+        return _binomial_pmf(n, p)
+    p = float(np.clip(p, 1e-5, 1.0 - 1e-5))
+    rho = float(np.clip(rho, 1e-5, 0.45))
+    conc = (1.0 - rho) / rho
+    alpha = p * conc
+    beta = (1.0 - p) * conc
+    d = np.arange(n + 1, dtype=np.float64)
+    log_c = gammaln(n + 1.0) - gammaln(d + 1.0) - gammaln(n - d + 1.0)
+    log_b_num = gammaln(d + alpha) + gammaln(n - d + beta) - gammaln(n + alpha + beta)
+    log_b_den = gammaln(alpha) + gammaln(beta) - gammaln(alpha + beta)
+    log_pmf = log_c + log_b_num - log_b_den
+    log_pmf -= float(np.max(log_pmf))
+    pmf = np.exp(log_pmf)
+    s = float(pmf.sum())
+    return pmf / s if s > 0 else pmf
+
+
 def _fit_unimodal_binomial(
     obs: np.ndarray,
     natural_p0: np.ndarray,
     max_exchangeable: int,
     active: np.ndarray,
 ) -> tuple[np.ndarray, float]:
-    """Globally optimal 1D bounded unimodal binomial fit with analytical amplitude."""
+    """Globally optimal unimodal fit (exact Binomial, with optional Beta-Binomial broadening)."""
     k_len = len(obs)
     y_act = obs[active]
     if float(y_act.sum()) <= 1e-12:
         return np.zeros(k_len, dtype=np.float64), 0.0
 
-    def eval_p(p: float) -> tuple[float, np.ndarray]:
-        deut = _binomial_pmf(max_exchangeable, p)
+    def eval_pr(p: float, rho: float = 0.0) -> tuple[float, np.ndarray]:
+        deut = _beta_binomial_pmf(max_exchangeable, p, rho)
         basis = _convolve_template(natural_p0, deut, k_len)
         b_act = basis[active]
         denom = float(np.dot(b_act, b_act))
@@ -150,19 +174,39 @@ def _fit_unimodal_binomial(
         return float(np.dot(resid, resid)), pred
 
     if max_exchangeable <= 0:
-        _, pred = eval_p(0.0)
+        _, pred = eval_pr(0.0, 0.0)
         return pred, 0.0
 
-    # Coarse grid avoids any local minima; then refine with Brent's method
+    # Stage 1: Exact Binomial (rho = 0) coarse grid + Brent polish
     grid = np.linspace(0.0, 1.0, 21)
-    losses = [eval_p(float(p))[0] for p in grid]
+    losses = [eval_pr(float(p), 0.0)[0] for p in grid]
     best_idx = int(np.argmin(losses))
     lo = float(grid[max(0, best_idx - 1)])
     hi = float(grid[min(len(grid) - 1, best_idx + 1)])
 
-    res = minimize_scalar(lambda p: eval_p(float(p))[0], bounds=(lo, hi), method="bounded")
+    res = minimize_scalar(lambda p: eval_pr(float(p), 0.0)[0], bounds=(lo, hi), method="bounded")
     best_p = float(res.x) if res.success else float(grid[best_idx])
-    _, best_pred = eval_p(best_p)
+    best_loss, best_pred = eval_pr(best_p, 0.0)
+
+    # Stage 2: If broadened unimodal envelope (long peptide with R² < 0.97), test Beta-Binomial rho
+    ss_tot = float(np.sum((y_act - float(np.mean(y_act))) ** 2))
+    r2_binom = (1.0 - best_loss / ss_tot) if ss_tot > 1e-12 else 1.0
+    if max_exchangeable >= 6 and r2_binom < 0.97:
+        for rho in (0.02, 0.05, 0.10, 0.18, 0.30):
+            p_lo = max(0.01, best_p - 0.15)
+            p_hi = min(0.99, best_p + 0.15)
+            r_opt = minimize_scalar(
+                lambda p, r=rho: eval_pr(float(p), r)[0],
+                bounds=(p_lo, p_hi),
+                method="bounded",
+            )
+            cand_p = float(r_opt.x) if r_opt.success else best_p
+            cand_loss, cand_pred = eval_pr(cand_p, rho)
+            if cand_loss < best_loss * 0.98:
+                best_loss = cand_loss
+                best_pred = cand_pred
+                best_p = cand_p
+
     return best_pred, best_p
 
 

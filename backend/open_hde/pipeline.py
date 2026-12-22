@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
+import multiprocessing
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -46,6 +48,67 @@ class BuildSummary:
     import_report: PeptideImportReport
 
 
+def _process_deuterated_file_worker(
+    fid: int,
+    entry: InputFileEntry,
+    targets: list[PeptideTarget],
+    group_refs: dict[int, MeasurementResult],
+    group_fds: dict[int, float],
+    cfg: AnalysisConfig,
+    is_fd: bool,
+) -> tuple[int, MSFileSpec, float, list[MeasurementResult], dict]:
+    """Worker function for parallel single-pass extraction and analysis of one deuterated/FD file."""
+    fname = entry.name or Path(entry.path).name
+    rt_windows: dict[int, tuple[float, float]] = {}
+    for t in targets:
+        ref = group_refs.get(t.peptide_id)
+        center = ref.apex_rt_min if (ref and ref.apex_rt_min > 0) else t.input_rt_min
+        if center is not None and center > 0:
+            w = cfg.slice_rt_half_width_min
+            rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
+
+    slices, _, stats = extract_slices_single_pass(
+        entry.path,
+        file_id=fid,
+        targets=targets,
+        ppm_tolerance=cfg.ppm_tolerance,
+        rt_windows=rt_windows if rt_windows else None,
+        is_reference=False,
+        capture_raw_window=True,
+    )
+    drift = estimate_run_rt_drift(targets, slices, group_refs, cfg)
+
+    spec = MSFileSpec(
+        file_id=fid,
+        path=str(Path(entry.path).resolve()),
+        name=fname,
+        role="fully_deuterated" if is_fd else "deuterated",
+        state=entry.state,
+        timepoint_sec=-1.0 if is_fd else entry.timepoint_sec,
+        replicate=entry.replicate,
+        reference_group=entry.reference_group,
+        rt_min_start=stats["rt_min_start"],
+        rt_min_end=stats["rt_min_end"],
+        ms1_count=stats["ms1_count"],
+        ms2_count=stats["ms2_count"],
+        is_centroided=stats["is_centroided"],
+    )
+
+    results_batch: list[MeasurementResult] = []
+    for t in targets:
+        res, _ = analyze_deuterated_peptide(
+            t,
+            slices[t.peptide_id],
+            group_refs.get(t.peptide_id),
+            run_drift_min=drift,
+            config=cfg,
+            fd_centroid_mz=None if is_fd else group_fds.get(t.peptide_id),
+        )
+        results_batch.append(res)
+
+    return fid, spec, drift, results_batch, slices
+
+
 def build_project(
     project_dir: str | Path,
     project_name: str,
@@ -55,6 +118,7 @@ def build_project(
     fasta_path: Optional[str | Path] = None,
     config: Optional[AnalysisConfig] = None,
     progress_callback: Optional[ProgressCallback] = None,
+    max_workers: int = 4,
 ) -> BuildSummary:
     """Build a complete .hdxproj cache and run reference-guided automated analysis."""
     cfg = config or AnalysisConfig()
@@ -251,65 +315,52 @@ def build_project(
             slice_store.write_file_slices(fid, slices)
             db.save_auto_measurements(results_batch)
 
-        # 3. Process Deuterated Timepoint samples
-        for fid, entry in deut_inputs:
-            processed += 1
-            fname = entry.name or Path(entry.path).name
-            emit("deuterated", processed, total_files, f"Indexing deuterated: {fname}")
-
-            group_refs = _get_group_refs(entry.reference_group)
-            group_fds = fd_by_group.get(entry.reference_group, {})
-
-            rt_windows = {}
-            for t in targets:
-                ref = group_refs.get(t.peptide_id)
-                center = ref.apex_rt_min if (ref and ref.apex_rt_min > 0) else t.input_rt_min
-                if center is not None and center > 0:
-                    w = cfg.slice_rt_half_width_min
-                    rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
-
-            slices, _, stats = extract_slices_single_pass(
-                entry.path,
-                file_id=fid,
-                targets=targets,
-                ppm_tolerance=cfg.ppm_tolerance,
-                rt_windows=rt_windows if rt_windows else None,
-                is_reference=False,
-                capture_raw_window=True,
-            )
-            drift = estimate_run_rt_drift(targets, slices, group_refs, cfg)
-
-            spec = MSFileSpec(
-                file_id=fid,
-                path=str(Path(entry.path).resolve()),
-                name=fname,
-                role="deuterated",
-                state=entry.state,
-                timepoint_sec=entry.timepoint_sec,
-                replicate=entry.replicate,
-                reference_group=entry.reference_group,
-                rt_min_start=stats["rt_min_start"],
-                rt_min_end=stats["rt_min_end"],
-                ms1_count=stats["ms1_count"],
-                ms2_count=stats["ms2_count"],
-                is_centroided=stats["is_centroided"],
-            )
-            db.save_file(spec, run_drift_min=drift)
-
-            results_batch = []
-            for t in targets:
-                res, _ = analyze_deuterated_peptide(
-                    t,
-                    slices[t.peptide_id],
-                    group_refs.get(t.peptide_id),
-                    run_drift_min=drift,
-                    config=cfg,
-                    fd_centroid_mz=group_fds.get(t.peptide_id),
+        # 3. Process Deuterated Timepoint samples (parallel via spawn when large files & max_workers > 1)
+        n_deut_workers = min(max(1, max_workers), max(1, len(deut_inputs)))
+        deut_total_bytes = sum(
+            Path(entry.path).stat().st_size for _, entry in deut_inputs if Path(entry.path).exists()
+        )
+        use_parallel = n_deut_workers > 1 and len(deut_inputs) > 1 and deut_total_bytes >= 20 * 1024 * 1024
+        if use_parallel:
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=n_deut_workers, mp_context=mp_ctx) as pool:
+                future_map = {
+                    pool.submit(
+                        _process_deuterated_file_worker,
+                        fid,
+                        entry,
+                        targets,
+                        _get_group_refs(entry.reference_group),
+                        fd_by_group.get(entry.reference_group, {}),
+                        cfg,
+                        False,
+                    ): (fid, entry)
+                    for fid, entry in deut_inputs
+                }
+                for fut in as_completed(future_map):
+                    fid, spec, drift, results_batch, slices = fut.result()
+                    processed += 1
+                    emit("deuterated", processed, total_files, f"Indexed deuterated: {spec.name}")
+                    db.save_file(spec, run_drift_min=drift)
+                    slice_store.write_file_slices(fid, slices)
+                    db.save_auto_measurements(results_batch)
+        else:
+            for fid, entry in deut_inputs:
+                processed += 1
+                fname = entry.name or Path(entry.path).name
+                emit("deuterated", processed, total_files, f"Indexing deuterated: {fname}")
+                fid_out, spec, drift, results_batch, slices = _process_deuterated_file_worker(
+                    fid,
+                    entry,
+                    targets,
+                    _get_group_refs(entry.reference_group),
+                    fd_by_group.get(entry.reference_group, {}),
+                    cfg,
+                    False,
                 )
-                results_batch.append(res)
-
-            slice_store.write_file_slices(fid, slices)
-            db.save_auto_measurements(results_batch)
+                db.save_file(spec, run_drift_min=drift)
+                slice_store.write_file_slices(fid_out, slices)
+                db.save_auto_measurements(results_batch)
 
         summary = BuildSummary(
             project_dir=str(proj_path.resolve()),

@@ -1,0 +1,175 @@
+"""Integration tests for Phase 2 FastAPI analysis, curation, demo, and CSV export endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from open_hde.api.app import create_app
+from open_hde.demo import create_demo_project
+
+
+def test_full_analysis_api_workflow(tmp_path: Path):
+    proj_dir = tmp_path / "demo_protein.hdxproj"
+    summary = create_demo_project(proj_dir)
+    assert summary.peptides_count == 6
+    assert summary.files_count == 6
+
+    app = create_app(project_dir=proj_dir)
+    client = TestClient(app)
+
+    # 1. Project summary
+    resp = client.get("/api/project")
+    assert resp.status_code == 200
+    proj = resp.json()
+    assert proj["loaded"] is True
+    assert proj["name"] == "Demo_Protein"
+    assert len(proj["peptides"]) == 6
+    assert len(proj["files"]) == 6
+
+    # Pick peptide 13-24 (TYTFSNPEEAKK) which has a co-eluting shoulder at 100s
+    pep = next(p for p in proj["peptides"] if p["sequence"] == "TYTFSNPEEAKK")
+    pid = pep["peptide_id"]
+
+    # 2. Fetch full stacked timepoint detail
+    det_resp = client.get(f"/api/peptides/{pid}")
+    assert det_resp.status_code == 200
+    det = det_resp.json()
+    assert len(det["rows"]) == 6
+    assert len(det["shared_rt_range"]) == 2
+    assert len(det["shared_mz_range"]) == 2
+    assert det["rows"][0]["file"]["role"] == "reference"
+    assert det["rows"][-1]["file"]["role"] == "fully_deuterated"
+
+    row_100s = next(r for r in det["rows"] if r["label"] == "100s")
+    fid_100s = row_100s["file"]["file_id"]
+
+    # 3. Live drag preview (commit=False must not lock SQLite)
+    prev_resp = client.post(
+        f"/api/peptides/{pid}/files/{fid_100s}/evaluate",
+        json={
+            "rt_start_min": 5.02,
+            "rt_end_min": 5.26,
+            "fit_mode": "unimodal",
+            "masked_channels": [],
+            "commit": False,
+        },
+    )
+    assert prev_resp.status_code == 200
+    prev = prev_resp.json()
+    assert prev["preview"] is True
+    assert prev["envelope"]["r2"] > 0.90
+
+    # Verify DB is still unlocked after preview
+    still_auto = client.get(f"/api/peptides/{pid}").json()
+    still_100s = next(r for r in still_auto["rows"] if r["file"]["file_id"] == fid_100s)
+    assert still_100s["measurement"]["is_manual"] is False
+
+    # 4. Commit RT window + peak mask override
+    comm_resp = client.post(
+        f"/api/peptides/{pid}/files/{fid_100s}/evaluate",
+        json={
+            "rt_start_min": 5.02,
+            "rt_end_min": 5.26,
+            "fit_mode": "nnls",
+            "masked_channels": [7],
+            "commit": True,
+        },
+    )
+    assert comm_resp.status_code == 200
+    comm = comm_resp.json()
+    c_row = next(r for r in comm["rows"] if r["file"]["file_id"] == fid_100s)
+    assert c_row["measurement"]["is_manual"] is True
+    assert c_row["measurement"]["fit_mode"] == "nnls"
+    assert c_row["measurement"]["masked_channels"] == [7]
+
+    # 5. Confidence override + Undo restores previous state
+    conf_resp = client.post(
+        f"/api/peptides/{pid}/files/{fid_100s}/confidence",
+        json={"confidence": "excluded"},
+    )
+    assert conf_resp.status_code == 200
+    assert conf_resp.json()["can_undo"] is True
+    c_row2 = next(r for r in conf_resp.json()["rows"] if r["file"]["file_id"] == fid_100s)
+    assert c_row2["measurement"]["confidence"] == "excluded"
+
+    undo_resp = client.post(f"/api/peptides/{pid}/undo")
+    assert undo_resp.status_code == 200
+    u_row = next(r for r in undo_resp.json()["rows"] if r["file"]["file_id"] == fid_100s)
+    assert u_row["measurement"]["confidence"] != "excluded"
+    assert u_row["measurement"]["fit_mode"] == "nnls"
+
+    # 6. Single-row reset restores auto result
+    rst_resp = client.post(f"/api/peptides/{pid}/files/{fid_100s}/reset")
+    assert rst_resp.status_code == 200
+    r_row = next(r for r in rst_resp.json()["rows"] if r["file"]["file_id"] == fid_100s)
+    assert r_row["measurement"]["is_manual"] is False
+    assert r_row["measurement"]["fit_mode"] == "unimodal"
+
+    # 7. Sync RT across all timepoints of the peptide
+    sync_resp = client.post(
+        f"/api/peptides/{pid}/sync-rt",
+        json={"rt_start_min": 5.00, "rt_end_min": 5.30},
+    )
+    assert sync_resp.status_code == 200
+    assert all(r["measurement"]["is_manual"] is True for r in sync_resp.json()["rows"])
+
+    # 8. Peptide-level QC override, auto revert, and reset all
+    qc_resp = client.post(f"/api/peptides/{pid}/qc", json={"confidence": "excluded"})
+    assert qc_resp.status_code == 200
+    assert qc_resp.json()["peptide_qc"] == "excluded"
+    assert qc_resp.json()["peptide_qc_manual"] is True
+
+    proj_after_qc = client.get("/api/project").json()
+    pep_after_qc = next(p for p in proj_after_qc["peptides"] if p["peptide_id"] == pid)
+    assert pep_after_qc["peptide_qc"] == "excluded"
+    assert pep_after_qc["peptide_qc_manual"] is True
+
+    qc_auto = client.post(f"/api/peptides/{pid}/qc", json={"confidence": None})
+    assert qc_auto.status_code == 200
+    assert qc_auto.json()["peptide_qc_manual"] is False
+
+    # Set manual low and verify Reset All also clears peptide QC back to auto
+    client.post(f"/api/peptides/{pid}/qc", json={"confidence": "low"})
+    rst_all = client.post(f"/api/peptides/{pid}/reset")
+    assert rst_all.status_code == 200
+    assert all(r["measurement"]["is_manual"] is False for r in rst_all.json()["rows"])
+    assert rst_all.json()["peptide_qc_manual"] is False
+
+    # 9. Export CSV download (includes peptide_qc columns)
+    client.post(f"/api/peptides/{pid}/qc", json={"confidence": "high"})
+    csv_resp = client.get("/api/export/csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    lines = csv_resp.text.strip().splitlines()
+    assert len(lines) == 37  # header + 6 peptides x 6 files
+    assert "peptide_qc,peptide_qc_manual" in lines[0]
+
+    # 10. Export HXMS v1.0 download (honors metadata, QC filters, and peptide Rej)
+    hxms_resp = client.get(
+        "/api/export/hxms",
+        params={
+            "protein_name": "DEMO",
+            "protein_state": "APO",
+            "temperature_k": 293.15,
+            "ph_read": 6.17,
+            "d2o_saturation": 0.863,
+            "include_confidences": "high,medium",
+        },
+    )
+    assert hxms_resp.status_code == 200
+    assert ".hxms" in hxms_resp.headers["content-disposition"]
+    hxms_text = hxms_resp.text
+    assert "METADATA    PROTEIN_NAME        DEMO" in hxms_text
+    assert "METADATA    D2O_SATURATION      0.863" in hxms_text
+    assert "TITLE_TP    INDEX" in hxms_text
+    tp_lines_all = [ln for ln in hxms_text.splitlines() if ln.startswith("TP ")]
+    assert len(tp_lines_all) > 0
+
+    # Rejecting a peptide excludes its TP rows from HXMS export
+    client.post(f"/api/peptides/{pid}/qc", json={"confidence": "excluded"})
+    hxms_rej = client.get("/api/export/hxms", params={"include_confidences": "high,medium"})
+    assert hxms_rej.status_code == 200
+    tp_lines_after_rej = [ln for ln in hxms_rej.text.splitlines() if ln.startswith("TP ")]
+    assert len(tp_lines_after_rej) < len(tp_lines_all)

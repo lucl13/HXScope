@@ -12,6 +12,7 @@ from typing import Optional
 
 from open_hde.models import (
     AnalysisConfig,
+    ConfidenceLevel,
     MSFileSpec,
     MeasurementResult,
     PeptideTarget,
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS peptides (
     monoisotopic_mz REAL NOT NULL,
     max_exchangeable INTEGER NOT NULL,
     natural_envelope_json TEXT NOT NULL,
-    natural_centroid_mz REAL NOT NULL
+    natural_centroid_mz REAL NOT NULL,
+    qc_status TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ms_files (
@@ -98,6 +100,39 @@ def _measurement_from_json(raw: str) -> MeasurementResult:
     return MeasurementResult(**data)
 
 
+def derive_peptide_qc(
+    target: PeptideTarget,
+    measurements: list[MeasurementResult],
+    files_by_id: dict[int, MSFileSpec],
+) -> tuple[ConfidenceLevel, bool]:
+    """Return ``(effective_peptide_qc, is_manual)``.
+
+    If the user explicitly set ``target.qc_status``, preserve that override.
+    Otherwise derive an intuitive summary rating from the peptide's timepoints.
+    """
+    if target.qc_status in {"high", "medium", "low", "excluded"}:
+        return target.qc_status, True
+    if not measurements:
+        return "low", False
+    active = [m for m in measurements if m.confidence != "excluded"]
+    if not active:
+        return "excluded", False
+
+    # Reference failure or >= half of active timepoints low -> peptide Low
+    ref_low = any(
+        m.confidence == "low"
+        and (files_by_id.get(m.file_id) is not None and files_by_id[m.file_id].role == "reference")
+        for m in active
+    )
+    n_low = sum(1 for m in active if m.confidence == "low")
+    n_med = sum(1 for m in active if m.confidence == "medium")
+    if ref_low or n_low * 2 >= len(active):
+        return "low", False
+    if n_low > 0 or n_med > 0:
+        return "medium", False
+    return "high", False
+
+
 class ProjectDB:
     """SQLite persistence layer for an OpenHDE `.hdxproj` bundle."""
 
@@ -108,7 +143,16 @@ class ProjectDB:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_SQL)
+        self._ensure_migrations()
         self.conn.commit()
+
+    def _ensure_migrations(self) -> None:
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(peptides)").fetchall()
+        }
+        if "qc_status" not in cols:
+            self.conn.execute("ALTER TABLE peptides ADD COLUMN qc_status TEXT DEFAULT NULL")
 
     def close(self) -> None:
         self.conn.close()
@@ -154,8 +198,8 @@ class ProjectDB:
             INSERT INTO peptides(
                 peptide_id, sequence, charge, start_pos, end_pos, input_rt_min,
                 protein, monoisotopic_mz, max_exchangeable,
-                natural_envelope_json, natural_centroid_mz
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                natural_envelope_json, natural_centroid_mz, qc_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -170,6 +214,7 @@ class ProjectDB:
                     t.max_exchangeable,
                     json.dumps(t.natural_envelope),
                     t.natural_centroid_mz,
+                    t.qc_status,
                 )
                 for t in targets
             ],
@@ -193,6 +238,7 @@ class ProjectDB:
                 max_exchangeable=int(r["max_exchangeable"]),
                 natural_envelope=json.loads(r["natural_envelope_json"]),
                 natural_centroid_mz=float(r["natural_centroid_mz"]),
+                qc_status=r["qc_status"],
             )
             for r in rows
         ]
@@ -215,7 +261,19 @@ class ProjectDB:
             max_exchangeable=int(r["max_exchangeable"]),
             natural_envelope=json.loads(r["natural_envelope_json"]),
             natural_centroid_mz=float(r["natural_centroid_mz"]),
+            qc_status=r["qc_status"],
         )
+
+    def set_peptide_qc(
+        self, peptide_id: int, qc_status: Optional[ConfidenceLevel]
+    ) -> bool:
+        """Set or clear (None = auto) the peptide-level QC rating."""
+        cur = self.conn.execute(
+            "UPDATE peptides SET qc_status = ? WHERE peptide_id = ?",
+            (qc_status, peptide_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     # -- MS Files --
 
@@ -359,6 +417,55 @@ class ProjectDB:
         self.conn.commit()
         return auto_res
 
+    def has_undo_history(self, peptide_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM override_history WHERE peptide_id = ? LIMIT 1",
+            (peptide_id,),
+        ).fetchone()
+        return row is not None
+
+    def undo_last_override(self, peptide_id: int) -> Optional[tuple[int, MeasurementResult]]:
+        """Pop the latest override_history entry for peptide_id and restore its before_json."""
+        hist = self.conn.execute(
+            """
+            SELECT id, file_id, before_json
+            FROM override_history
+            WHERE peptide_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (peptide_id,),
+        ).fetchone()
+        if hist is None:
+            return None
+
+        hist_id = int(hist["id"])
+        file_id = int(hist["file_id"])
+        before_json = str(hist["before_json"])
+        restored = _measurement_from_json(before_json)
+
+        meas_row = self.conn.execute(
+            "SELECT auto_json FROM measurements WHERE peptide_id = ? AND file_id = ?",
+            (peptide_id, file_id),
+        ).fetchone()
+        is_manual = int(restored.is_manual)
+        if meas_row is not None and meas_row["auto_json"] == before_json:
+            is_manual = 0
+            restored.is_manual = False
+
+        now = _utc_now()
+        self.conn.execute(
+            """
+            UPDATE measurements
+            SET active_json = ?, is_manual = ?, confidence = ?, updated_at = ?
+            WHERE peptide_id = ? AND file_id = ?
+            """,
+            (_measurement_to_json(restored), is_manual, restored.confidence, now, peptide_id, file_id),
+        )
+        self.conn.execute("DELETE FROM override_history WHERE id = ?", (hist_id,))
+        self.conn.commit()
+        return file_id, restored
+
     def get_measurement(
         self, peptide_id: int, file_id: int
     ) -> Optional[MeasurementResult]:
@@ -401,6 +508,8 @@ class ProjectDB:
             "sequence",
             "charge",
             "max_exchangeable",
+            "peptide_qc",
+            "peptide_qc_manual",
             "file_id",
             "file_name",
             "role",
@@ -427,12 +536,21 @@ class ProjectDB:
             "status_note",
         ]
 
+        meas_by_pid: dict[int, list[MeasurementResult]] = {}
+        for m in measurements:
+            meas_by_pid.setdefault(m.peptide_id, []).append(m)
+        pep_qc_cache: dict[int, tuple[ConfidenceLevel, bool]] = {
+            pid: derive_peptide_qc(p, meas_by_pid.get(pid, []), files)
+            for pid, p in peptides.items()
+        }
+
         with open(out, "w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=fieldnames)
             writer.writeheader()
             for m in measurements:
                 p = peptides[m.peptide_id]
                 f = files[m.file_id]
+                pep_qc, pep_qc_manual = pep_qc_cache[p.peptide_id]
                 writer.writerow(
                     {
                         "peptide_id": p.peptide_id,
@@ -441,6 +559,8 @@ class ProjectDB:
                         "sequence": p.sequence,
                         "charge": p.charge,
                         "max_exchangeable": p.max_exchangeable,
+                        "peptide_qc": pep_qc,
+                        "peptide_qc_manual": int(pep_qc_manual),
                         "file_id": f.file_id,
                         "file_name": f.name,
                         "role": f.role,

@@ -84,7 +84,7 @@ _COLUMN_PATTERNS: dict[str, list[str]] = {
         r"^rt(_?(min|sec|apex|center|time))?$",
         r"^retention(_?time)?",
         r"^apex_?time$",
-        r"^elution_?time$",
+        r"^elution(_?(time|sec|min))?$",
         r"^center_?rt$",
     ],
     "protein": [r"^protein(_?(id|name))?$", r"^accession$"],
@@ -115,6 +115,23 @@ def _detect_delimiter(path: Path) -> str:
         return best if counts[best] > 0 else ","
 
 
+def _count_leading_comment_lines(path: Path) -> int:
+    """Count full-line comments starting with '#' at the top of a file.
+
+    Avoids passing ``comment='#'`` to pandas, which would truncate MS headers
+    containing '#' inside column names (e.g. ``compound #``, ``# fragment matches``).
+    """
+    skip = 0
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                skip += 1
+            else:
+                break
+    return skip
+
+
 def _read_raw_dataframe(
     path: str | Path,
     sheet_name: Optional[str] = None,
@@ -135,10 +152,11 @@ def _read_raw_dataframe(
         return df, sheets, None
 
     delim = delimiter or _detect_delimiter(p)
+    skip = _count_leading_comment_lines(p)
     if delim == " ":
-        df = pd.read_csv(p, sep=r"\s+", engine="python", comment="#", encoding="utf-8-sig")
+        df = pd.read_csv(p, sep=r"\s+", engine="python", skiprows=skip, encoding="utf-8-sig")
     else:
-        df = pd.read_csv(p, sep=delim, comment="#", encoding="utf-8-sig")
+        df = pd.read_csv(p, sep=delim, skiprows=skip, encoding="utf-8-sig")
     df.columns = [str(c).strip() for c in df.columns]
     return df, [], delim
 

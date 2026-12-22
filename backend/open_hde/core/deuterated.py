@@ -11,7 +11,7 @@ from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio, rt_
 from open_hde.core.uptake import compute_raw_uptake
 from open_hde.core.xic import (
     PeptideSlice,
-    estimate_xic_baseline_noise,
+    estimate_xic_baseline_and_noise,
     find_xic_peaks,
     slice_xic_trace,
     sum_slice_in_rt_window,
@@ -242,12 +242,12 @@ def evaluate_window_override(
     xic = slice_xic_trace(slc)
     if len(rts) > 0:
         in_win = (rts >= lo) & (rts <= hi)
-        noise = estimate_xic_baseline_noise(xic)
+        baseline, noise = estimate_xic_baseline_and_noise(xic)
         if np.any(in_win):
             sub_idx = np.where(in_win)[0]
             apex_local = int(sub_idx[int(np.argmax(xic[sub_idx]))])
             apex_rt = float(rts[apex_local])
-            snr = float(xic[apex_local]) / noise
+            snr = max(0.0, (float(xic[apex_local]) - baseline) / noise)
         else:
             apex_rt = 0.5 * (lo + hi)
             snr = 0.0

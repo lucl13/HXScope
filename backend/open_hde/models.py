@@ -50,6 +50,7 @@ class PeptideTarget:
     max_exchangeable: int = 0
     natural_envelope: list[float] = field(default_factory=list)
     natural_centroid_mz: float = 0.0
+    qc_status: Optional[ConfidenceLevel] = None
 
 
 @dataclass

@@ -161,7 +161,19 @@ def extract_slices_single_pass(
     rt_end_file = float("-inf")
     centroid_votes: list[bool] = []
 
-    for scan in iter_scans(ms_path, ms_levels=(1, 2), load_arrays_for_ms2=False):
+    # Compute global RT bounding box when all targets have RT windows (enables indexed fast-skip!)
+    global_rt_bounds: Optional[tuple[float, float]] = None
+    if rt_windows is not None and len(rt_windows) == len(targets) and len(targets) > 0:
+        lo_all = min(w[0] for w in rt_windows.values())
+        hi_all = max(w[1] for w in rt_windows.values())
+        global_rt_bounds = (max(0.0, lo_all - 0.1), hi_all + 0.1)
+
+    for scan in iter_scans(
+        ms_path,
+        ms_levels=(1, 2),
+        load_arrays_for_ms2=False,
+        rt_bounds=global_rt_bounds,
+    ):
         if scan.rt_min < rt_start_file:
             rt_start_file = scan.rt_min
         if scan.rt_min > rt_end_file:
@@ -220,11 +232,23 @@ def extract_slices_single_pass(
                 mz_lo, mz_hi = mz_bounds[pid]
                 i0 = int(np.searchsorted(mz, mz_lo, side="left"))
                 i1 = int(np.searchsorted(mz, mz_hi, side="right"))
-                cnt = i1 - i0
-                raw_counts_acc[pid].append(cnt)
-                if cnt > 0:
-                    raw_mz_acc[pid].append(mz[i0:i1].astype(np.float32, copy=True))
-                    raw_int_acc[pid].append(inten[i0:i1].astype(np.float32, copy=True))
+                if i1 > i0:
+                    sub_mz = mz[i0:i1]
+                    sub_int = inten[i0:i1]
+                    # For dense profile spectra, store local peak maxima to keep .slices compact & crisp
+                    if not scan.is_centroided and len(sub_int) >= 5:
+                        local_max = (sub_int[1:-1] >= sub_int[:-2]) & (sub_int[1:-1] > sub_int[2:])
+                        floor = float(sub_int.max()) * 0.015
+                        keep = np.where(local_max & (sub_int[1:-1] >= floor))[0] + 1
+                        sub_mz = sub_mz[keep]
+                        sub_int = sub_int[keep]
+                    cnt = len(sub_mz)
+                    raw_counts_acc[pid].append(cnt)
+                    if cnt > 0:
+                        raw_mz_acc[pid].append(sub_mz.astype(np.float32, copy=True))
+                        raw_int_acc[pid].append(sub_int.astype(np.float32, copy=True))
+                else:
+                    raw_counts_acc[pid].append(0)
             else:
                 raw_counts_acc[pid].append(0)
 
@@ -396,18 +420,30 @@ def slice_xic_trace(
     return slc.channel_intensities[:, valid].sum(axis=1, dtype=np.float64)
 
 
-def estimate_xic_baseline_noise(xic: np.ndarray) -> float:
-    """Estimate robust chromatographic baseline noise level."""
+def estimate_xic_baseline_and_noise(xic: np.ndarray) -> tuple[float, float]:
+    """Estimate robust chromatographic baseline level and baseline fluctuation (sigma).
+
+    Separates the DC baseline offset (which can be large on profile spectra summed across
+    many isotope channels) from the baseline fluctuation MAD, preventing false Low-SNR flags.
+    """
     if len(xic) == 0:
-        return 1.0
-    pos = xic[xic > 0]
-    if len(pos) == 0:
-        return 1.0
-    q25 = float(np.percentile(xic, 25))
-    q50 = float(np.percentile(xic, 50))
-    mad = float(np.median(np.abs(xic - q50)))
-    noise = max(q25, 1.4826 * mad, float(np.percentile(pos, 10)) * 0.5)
-    return max(noise, 1e-6)
+        return 0.0, 1.0
+    arr = np.asarray(xic, dtype=np.float64)
+    q50 = float(np.percentile(arr, 50))
+    lower = arr[arr <= q50]
+    if len(lower) < 3:
+        lower = arr
+    baseline = float(np.median(lower))
+    mad = float(np.median(np.abs(lower - baseline)))
+    # Guard against degenerate zero-MAD synthetic traces while remaining sensitive on real data
+    sigma = max(1.4826 * mad, baseline * 0.025, float(arr.max()) * 1e-4, 1.0)
+    return baseline, sigma
+
+
+def estimate_xic_baseline_noise(xic: np.ndarray) -> float:
+    """Backward-compatible helper returning baseline fluctuation sigma."""
+    _, sigma = estimate_xic_baseline_and_noise(xic)
+    return sigma
 
 
 def find_xic_peaks(
@@ -432,7 +468,7 @@ def find_xic_peaks(
     else:
         y_smooth = y.copy()
 
-    noise = estimate_xic_baseline_noise(y)
+    baseline, noise_sigma = estimate_xic_baseline_and_noise(y)
     global_max = float(y_smooth.max())
     if global_max <= 0.0:
         return []
@@ -442,10 +478,11 @@ def find_xic_peaks(
     dt = max(dt, 1e-4)
     min_dist_scans = max(1, int(round(min_width_min / dt)))
 
+    net_max = max(0.0, global_max - baseline)
     peak_idxs, _ = find_peaks(
         y_smooth,
-        height=max(global_max * 0.05, noise * 1.5),
-        prominence=max(global_max * 0.03, noise * 0.5),
+        height=baseline + max(net_max * 0.05, noise_sigma * 2.0),
+        prominence=max(net_max * 0.03, noise_sigma * 1.0),
         distance=min_dist_scans,
     )
     if len(peak_idxs) == 0:
@@ -456,14 +493,15 @@ def find_xic_peaks(
     for p_idx in peak_idxs:
         apex_h = float(y_smooth[p_idx])
         apex_rt = float(rts[p_idx])
-        thresh = max(apex_h * 0.10, noise)
+        net_apex = max(0.0, apex_h - baseline)
+        thresh = baseline + max(net_apex * 0.10, noise_sigma)
 
         # Walk left to valley or threshold
         left = int(p_idx)
         while left > 0:
             if y_smooth[left] <= thresh:
                 break
-            if left < p_idx and y_smooth[left - 1] > y_smooth[left] * 1.05 and y_smooth[left] < apex_h * 0.65:
+            if left < p_idx and y_smooth[left - 1] > y_smooth[left] * 1.05 and (y_smooth[left] - baseline) < net_apex * 0.65:
                 break
             if apex_rt - float(rts[left]) >= max_width_min * 0.5:
                 break
@@ -474,7 +512,7 @@ def find_xic_peaks(
         while right < n - 1:
             if y_smooth[right] <= thresh:
                 break
-            if right > p_idx and y_smooth[right + 1] > y_smooth[right] * 1.05 and y_smooth[right] < apex_h * 0.65:
+            if right > p_idx and y_smooth[right + 1] > y_smooth[right] * 1.05 and (y_smooth[right] - baseline) < net_apex * 0.65:
                 break
             if float(rts[right]) - apex_rt >= max_width_min * 0.5:
                 break
@@ -490,8 +528,9 @@ def find_xic_peaks(
             rt_end = min(float(rts[-1]), apex_rt + half)
 
         raw_peak_max = float(y[left : right + 1].max())
-        area = float(np.trapezoid(y[left : right + 1], rts[left : right + 1])) if right > left else raw_peak_max * dt
-        snr = raw_peak_max / noise
+        net_seg = np.maximum(0.0, y[left : right + 1] - baseline)
+        area = float(np.trapezoid(net_seg, rts[left : right + 1])) if right > left else max(0.0, raw_peak_max - baseline) * dt
+        snr = max(0.0, (raw_peak_max - baseline) / noise_sigma)
 
         candidates.append(
             XicPeakCandidate(

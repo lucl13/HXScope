@@ -78,3 +78,22 @@ def test_excel_without_start_end_or_charge_uses_fasta_and_defaults(tmp_path: Pat
     vhv = [t for t in report.targets if t.sequence == "VHVDGVTYT"]
     assert all(t.start == 7 and t.end == 15 for t in vhv)
     assert sorted(t.charge for t in vhv) == [1, 2]
+
+
+def test_csv_with_hash_characters_inside_column_names(tmp_path: Path):
+    csv_f = tmp_path / "ms_export.csv"
+    csv_f.write_text(
+        "compound #,Sequence,Start,End,z,RT (min),# fragment matches,title\n"
+        '151,GSHMTQV,1,7,2,2.19,2,"Cmpd 151 #317"\n',
+        encoding="utf-8",
+    )
+    prev = preview_peptide_list(csv_f)
+    assert "Sequence" in prev.columns
+    assert "compound #" in prev.columns
+    assert prev.suggested_mapping["sequence"] == "Sequence"
+    report = load_peptide_list(
+        csv_f,
+        PeptideColumnMapping(sequence="Sequence", start="Start", end="End", charge="z", rt="RT (min)"),
+    )
+    assert report.accepted_targets == 1
+    assert report.targets[0].sequence == "GSHMTQV"
