@@ -1,0 +1,508 @@
+"""Single-pass multi-isotope XIC and local 2D MS1 slice extraction."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+from scipy.signal import find_peaks, savgol_filter
+
+from open_hde.core.chemistry import isotope_channel_mzs
+from open_hde.io.ms_reader import MS2Trigger, ScanRecord, iter_scans
+from open_hde.models import PeptideTarget
+
+
+@dataclass
+class PeptideSlice:
+    """Compact pre-extracted 2D (RT x m/z) slice for one (peptide, file)."""
+
+    peptide_id: int
+    file_id: int
+    charge: int
+    isotope_mzs: np.ndarray  # float64[K]
+    scan_rts: np.ndarray  # float32[T]
+    channel_intensities: np.ndarray  # float32[T, K]
+    aliasing_intensities: np.ndarray  # float32[T, K_alias]
+    # Compressed-sparse-row style raw MS1 window for exact spectrum plotting
+    raw_offsets: np.ndarray  # int32[T + 1]
+    raw_mz: np.ndarray  # float32[N]
+    raw_intensity: np.ndarray  # float32[N]
+
+
+@dataclass
+class XicPeakCandidate:
+    """One detected chromatographic peak in an XIC."""
+
+    rt_start_min: float
+    rt_end_min: float
+    apex_rt_min: float
+    apex_intensity: float
+    area: float
+    snr: float
+
+
+def target_channel_mzs(
+    target: PeptideTarget, is_reference: bool = False
+) -> np.ndarray:
+    """Compute m/z channels to extract for a peptide target."""
+    k_nat = max(len(target.natural_envelope), 5)
+    if is_reference:
+        # Include a couple extra channels beyond natural tail to detect interference
+        n_channels = k_nat + 2
+        return np.asarray(
+            isotope_channel_mzs(
+                target.monoisotopic_mz,
+                target.charge,
+                n_channels,
+                use_deuterium_spacing=False,
+            ),
+            dtype=np.float64,
+        )
+    # Deuterated / FD: full shift range + natural envelope tail
+    n_channels = target.max_exchangeable + k_nat + 2
+    return np.asarray(
+        isotope_channel_mzs(
+            target.monoisotopic_mz,
+            target.charge,
+            n_channels,
+            use_deuterium_spacing=True,
+        ),
+        dtype=np.float64,
+    )
+
+
+def _extract_channel_values(
+    mz: np.ndarray,
+    intensity: np.ndarray,
+    centers: np.ndarray,
+    ppm: float,
+    is_centroided: bool,
+) -> np.ndarray:
+    """Vectorized extraction of channel intensities from one sorted MS1 scan."""
+    if len(mz) == 0 or len(centers) == 0:
+        return np.zeros(len(centers), dtype=np.float32)
+
+    tol = centers * (ppm * 1e-6)
+    lo = np.searchsorted(mz, centers - tol, side="left")
+    hi = np.searchsorted(mz, centers + tol, side="right")
+
+    out = np.zeros(len(centers), dtype=np.float32)
+    for idx in range(len(centers)):
+        i0 = int(lo[idx])
+        i1 = int(hi[idx])
+        if i1 <= i0:
+            continue
+        seg = intensity[i0:i1]
+        if is_centroided:
+            # Sum all centroid peaks inside +/- ppm (usually 1 peak)
+            out[idx] = float(seg.sum())
+        else:
+            # Profile spectrum: integrate area or peak height cleanly via sum
+            out[idx] = float(seg.sum())
+    return out
+
+
+def extract_slices_single_pass(
+    ms_path: str | Path,
+    file_id: int,
+    targets: list[PeptideTarget],
+    ppm_tolerance: float,
+    rt_windows: Optional[dict[int, tuple[float, float]]] = None,
+    is_reference: bool = False,
+    capture_raw_window: bool = True,
+) -> tuple[dict[int, PeptideSlice], list[MS2Trigger], dict]:
+    """Stream an .mzXML/.mzML file once and extract slices for all peptide targets.
+
+    Parameters
+    ----------
+    rt_windows:
+        Optional mapping ``peptide_id -> (rt_min_lo, rt_min_hi)``. Targets absent from
+        ``rt_windows`` (or when ``rt_windows is None``) extract across the full gradient
+        (with raw MS1 capture disabled on full-gradient scans unless bounded, to keep
+        memory compact).
+    """
+    channel_map: dict[int, np.ndarray] = {}
+    alias_map: dict[int, np.ndarray] = {}
+    mz_bounds: dict[int, tuple[float, float]] = {}
+
+    # Accumulators per peptide_id
+    rts_acc: dict[int, list[float]] = {}
+    ch_acc: dict[int, list[np.ndarray]] = {}
+    al_acc: dict[int, list[np.ndarray]] = {}
+    raw_mz_acc: dict[int, list[np.ndarray]] = {}
+    raw_int_acc: dict[int, list[np.ndarray]] = {}
+    raw_counts_acc: dict[int, list[int]] = {}
+    target_by_id: dict[int, PeptideTarget] = {}
+
+    for t in targets:
+        pid = t.peptide_id
+        target_by_id[pid] = t
+        ch_mzs = target_channel_mzs(t, is_reference=is_reference)
+        channel_map[pid] = ch_mzs
+        # Half-integer positions between isotope peaks for 2z aliasing detection
+        step = (ch_mzs[1] - ch_mzs[0]) if len(ch_mzs) > 1 else (1.0 / t.charge)
+        n_alias = min(len(ch_mzs) - 1, 8)
+        alias_map[pid] = ch_mzs[:n_alias] + 0.5 * step
+        mz_bounds[pid] = (float(ch_mzs[0] - 1.5 / t.charge), float(ch_mzs[-1] + 2.0 / t.charge))
+
+        rts_acc[pid] = []
+        ch_acc[pid] = []
+        al_acc[pid] = []
+        raw_mz_acc[pid] = []
+        raw_int_acc[pid] = []
+        raw_counts_acc[pid] = []
+
+    ms2_triggers: list[MS2Trigger] = []
+    ms1_count = 0
+    ms2_count = 0
+    rt_start_file = float("inf")
+    rt_end_file = float("-inf")
+    centroid_votes: list[bool] = []
+
+    for scan in iter_scans(ms_path, ms_levels=(1, 2), load_arrays_for_ms2=False):
+        if scan.rt_min < rt_start_file:
+            rt_start_file = scan.rt_min
+        if scan.rt_min > rt_end_file:
+            rt_end_file = scan.rt_min
+
+        if scan.ms_level == 2:
+            ms2_count += 1
+            if scan.precursor_mz is not None:
+                ms2_triggers.append(
+                    MS2Trigger(
+                        scan_num=scan.scan_num,
+                        rt_min=scan.rt_min,
+                        precursor_mz=scan.precursor_mz,
+                        precursor_charge=scan.precursor_charge,
+                    )
+                )
+            continue
+
+        ms1_count += 1
+        if len(centroid_votes) < 15:
+            centroid_votes.append(scan.is_centroided)
+
+        rt = scan.rt_min
+        mz = scan.mz
+        inten = scan.intensity
+        n_pts = len(mz)
+
+        for t in targets:
+            pid = t.peptide_id
+            bounded = False
+            if rt_windows is not None and pid in rt_windows:
+                lo_rt, hi_rt = rt_windows[pid]
+                if rt < lo_rt or rt > hi_rt:
+                    continue
+                bounded = True
+
+            rts_acc[pid].append(rt)
+            if n_pts == 0:
+                ch_acc[pid].append(np.zeros(len(channel_map[pid]), dtype=np.float32))
+                al_acc[pid].append(np.zeros(len(alias_map[pid]), dtype=np.float32))
+                raw_counts_acc[pid].append(0)
+                continue
+
+            ch_acc[pid].append(
+                _extract_channel_values(
+                    mz, inten, channel_map[pid], ppm_tolerance, scan.is_centroided
+                )
+            )
+            al_acc[pid].append(
+                _extract_channel_values(
+                    mz, inten, alias_map[pid], ppm_tolerance, scan.is_centroided
+                )
+            )
+
+            if capture_raw_window and (bounded or ms1_count <= 4000):
+                mz_lo, mz_hi = mz_bounds[pid]
+                i0 = int(np.searchsorted(mz, mz_lo, side="left"))
+                i1 = int(np.searchsorted(mz, mz_hi, side="right"))
+                cnt = i1 - i0
+                raw_counts_acc[pid].append(cnt)
+                if cnt > 0:
+                    raw_mz_acc[pid].append(mz[i0:i1].astype(np.float32, copy=True))
+                    raw_int_acc[pid].append(inten[i0:i1].astype(np.float32, copy=True))
+            else:
+                raw_counts_acc[pid].append(0)
+
+    slices: dict[int, PeptideSlice] = {}
+    for t in targets:
+        pid = t.peptide_id
+        n_scans = len(rts_acc[pid])
+        k_ch = len(channel_map[pid])
+        k_al = len(alias_map[pid])
+
+        if n_scans > 0:
+            scan_rts = np.asarray(rts_acc[pid], dtype=np.float32)
+            ch_mat = np.vstack(ch_acc[pid]).astype(np.float32, copy=False)
+            al_mat = np.vstack(al_acc[pid]).astype(np.float32, copy=False)
+            counts = np.asarray(raw_counts_acc[pid], dtype=np.int32)
+            offsets = np.zeros(n_scans + 1, dtype=np.int32)
+            np.cumsum(counts, out=offsets[1:])
+            if raw_mz_acc[pid]:
+                raw_mz = np.concatenate(raw_mz_acc[pid])
+                raw_int = np.concatenate(raw_int_acc[pid])
+            else:
+                raw_mz = np.empty(0, dtype=np.float32)
+                raw_int = np.empty(0, dtype=np.float32)
+        else:
+            scan_rts = np.empty(0, dtype=np.float32)
+            ch_mat = np.empty((0, k_ch), dtype=np.float32)
+            al_mat = np.empty((0, k_al), dtype=np.float32)
+            offsets = np.zeros(1, dtype=np.int32)
+            raw_mz = np.empty(0, dtype=np.float32)
+            raw_int = np.empty(0, dtype=np.float32)
+
+        slices[pid] = PeptideSlice(
+            peptide_id=pid,
+            file_id=file_id,
+            charge=t.charge,
+            isotope_mzs=channel_map[pid],
+            scan_rts=scan_rts,
+            channel_intensities=ch_mat,
+            aliasing_intensities=al_mat,
+            raw_offsets=offsets,
+            raw_mz=raw_mz,
+            raw_intensity=raw_int,
+        )
+
+    file_stats = {
+        "ms1_count": ms1_count,
+        "ms2_count": ms2_count,
+        "rt_min_start": 0.0 if rt_start_file == float("inf") else rt_start_file,
+        "rt_min_end": 0.0 if rt_end_file == float("-inf") else rt_end_file,
+        "is_centroided": (
+            sum(centroid_votes) >= len(centroid_votes) / 2.0
+            if centroid_votes
+            else True
+        ),
+    }
+    return slices, ms2_triggers, file_stats
+
+
+def trim_slice_to_rt_window(
+    slc: PeptideSlice, rt_lo: float, rt_hi: float
+) -> PeptideSlice:
+    """Trim a full-gradient slice to a compact RT neighborhood before persisting to cache."""
+    if len(slc.scan_rts) == 0:
+        return slc
+    mask = (slc.scan_rts >= rt_lo) & (slc.scan_rts <= rt_hi)
+    idx = np.where(mask)[0]
+    if len(idx) == 0:
+        return PeptideSlice(
+            peptide_id=slc.peptide_id,
+            file_id=slc.file_id,
+            charge=slc.charge,
+            isotope_mzs=slc.isotope_mzs,
+            scan_rts=np.empty(0, dtype=np.float32),
+            channel_intensities=np.empty((0, slc.channel_intensities.shape[1]), dtype=np.float32),
+            aliasing_intensities=np.empty((0, slc.aliasing_intensities.shape[1]), dtype=np.float32),
+            raw_offsets=np.zeros(1, dtype=np.int32),
+            raw_mz=np.empty(0, dtype=np.float32),
+            raw_intensity=np.empty(0, dtype=np.float32),
+        )
+    i0 = int(idx[0])
+    i1 = int(idx[-1]) + 1
+    r0 = int(slc.raw_offsets[i0])
+    r1 = int(slc.raw_offsets[i1])
+    new_offsets = slc.raw_offsets[i0 : i1 + 1] - r0
+    return PeptideSlice(
+        peptide_id=slc.peptide_id,
+        file_id=slc.file_id,
+        charge=slc.charge,
+        isotope_mzs=slc.isotope_mzs,
+        scan_rts=slc.scan_rts[i0:i1].copy(),
+        channel_intensities=slc.channel_intensities[i0:i1].copy(),
+        aliasing_intensities=slc.aliasing_intensities[i0:i1].copy(),
+        raw_offsets=new_offsets.astype(np.int32, copy=True),
+        raw_mz=slc.raw_mz[r0:r1].copy(),
+        raw_intensity=slc.raw_intensity[r0:r1].copy(),
+    )
+
+
+def sum_slice_in_rt_window(
+    slc: PeptideSlice, rt_start: float, rt_end: float
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Sum channel and aliasing intensities across all scans inside [rt_start, rt_end]."""
+    if len(slc.scan_rts) == 0:
+        return (
+            np.zeros(len(slc.isotope_mzs), dtype=np.float64),
+            np.zeros(slc.aliasing_intensities.shape[1], dtype=np.float64),
+            0,
+        )
+    lo = min(rt_start, rt_end)
+    hi = max(rt_start, rt_end)
+    mask = (slc.scan_rts >= lo) & (slc.scan_rts <= hi)
+    n_scans = int(mask.sum())
+    if n_scans == 0:
+        return (
+            np.zeros(len(slc.isotope_mzs), dtype=np.float64),
+            np.zeros(slc.aliasing_intensities.shape[1], dtype=np.float64),
+            0,
+        )
+    ch_sum = slc.channel_intensities[mask].sum(axis=0, dtype=np.float64)
+    al_sum = slc.aliasing_intensities[mask].sum(axis=0, dtype=np.float64)
+    return ch_sum, al_sum, n_scans
+
+
+def sum_raw_spectrum_in_rt_window(
+    slc: PeptideSlice,
+    rt_start: float,
+    rt_end: float,
+    bin_da: float = 0.002,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Aggregate raw MS1 peaks inside [rt_start, rt_end] into a displayable (mz, intensity) trace."""
+    if len(slc.scan_rts) == 0 or len(slc.raw_mz) == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    lo = min(rt_start, rt_end)
+    hi = max(rt_start, rt_end)
+    idx = np.where((slc.scan_rts >= lo) & (slc.scan_rts <= hi))[0]
+    if len(idx) == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    r0 = int(slc.raw_offsets[int(idx[0])])
+    r1 = int(slc.raw_offsets[int(idx[-1]) + 1])
+    if r1 <= r0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    mzs = slc.raw_mz[r0:r1].astype(np.float64)
+    ints = slc.raw_intensity[r0:r1].astype(np.float64)
+    if len(mzs) == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    # Bin into fine m/z grid to merge repeated peaks across scans cleanly
+    bins = np.round(mzs / bin_da).astype(np.int64)
+    uniq_bins, inv = np.unique(bins, return_inverse=True)
+    summed_int = np.bincount(inv, weights=ints)
+    weighted_mz = np.bincount(inv, weights=mzs * ints) / np.maximum(summed_int, 1e-12)
+    return weighted_mz, summed_int
+
+
+def slice_xic_trace(
+    slc: PeptideSlice, channel_indices: Optional[list[int]] = None
+) -> np.ndarray:
+    """Compute total XIC intensity across selected (or all) isotope channels."""
+    if len(slc.scan_rts) == 0:
+        return np.empty(0, dtype=np.float64)
+    if channel_indices is None:
+        return slc.channel_intensities.sum(axis=1, dtype=np.float64)
+    valid = [k for k in channel_indices if 0 <= k < slc.channel_intensities.shape[1]]
+    if not valid:
+        return np.zeros(len(slc.scan_rts), dtype=np.float64)
+    return slc.channel_intensities[:, valid].sum(axis=1, dtype=np.float64)
+
+
+def estimate_xic_baseline_noise(xic: np.ndarray) -> float:
+    """Estimate robust chromatographic baseline noise level."""
+    if len(xic) == 0:
+        return 1.0
+    pos = xic[xic > 0]
+    if len(pos) == 0:
+        return 1.0
+    q25 = float(np.percentile(xic, 25))
+    q50 = float(np.percentile(xic, 50))
+    mad = float(np.median(np.abs(xic - q50)))
+    noise = max(q25, 1.4826 * mad, float(np.percentile(pos, 10)) * 0.5)
+    return max(noise, 1e-6)
+
+
+def find_xic_peaks(
+    rts: np.ndarray,
+    xic: np.ndarray,
+    min_width_min: float = 0.05,
+    max_width_min: float = 2.0,
+    max_candidates: int = 8,
+) -> list[XicPeakCandidate]:
+    """Detect chromatographic peak candidates and integration boundaries in an XIC."""
+    n = len(rts)
+    if n < 3 or float(xic.max()) <= 0.0:
+        return []
+
+    y = xic.astype(np.float64)
+    # Light smoothing only for peak detection & boundary search
+    if n >= 7:
+        win = min(7, n if n % 2 == 1 else n - 1)
+        y_smooth = np.maximum(0.0, savgol_filter(y, window_length=win, polyorder=2))
+    elif n >= 5:
+        y_smooth = np.maximum(0.0, savgol_filter(y, window_length=5, polyorder=2))
+    else:
+        y_smooth = y.copy()
+
+    noise = estimate_xic_baseline_noise(y)
+    global_max = float(y_smooth.max())
+    if global_max <= 0.0:
+        return []
+
+    # Median scan spacing in minutes
+    dt = float(np.median(np.diff(rts))) if n > 1 else 0.02
+    dt = max(dt, 1e-4)
+    min_dist_scans = max(1, int(round(min_width_min / dt)))
+
+    peak_idxs, _ = find_peaks(
+        y_smooth,
+        height=max(global_max * 0.05, noise * 1.5),
+        prominence=max(global_max * 0.03, noise * 0.5),
+        distance=min_dist_scans,
+    )
+    if len(peak_idxs) == 0:
+        # Fallback to single global maximum if peak is at edge or very narrow
+        peak_idxs = np.array([int(np.argmax(y_smooth))], dtype=int)
+
+    candidates: list[XicPeakCandidate] = []
+    for p_idx in peak_idxs:
+        apex_h = float(y_smooth[p_idx])
+        apex_rt = float(rts[p_idx])
+        thresh = max(apex_h * 0.10, noise)
+
+        # Walk left to valley or threshold
+        left = int(p_idx)
+        while left > 0:
+            if y_smooth[left] <= thresh:
+                break
+            if left < p_idx and y_smooth[left - 1] > y_smooth[left] * 1.05 and y_smooth[left] < apex_h * 0.65:
+                break
+            if apex_rt - float(rts[left]) >= max_width_min * 0.5:
+                break
+            left -= 1
+
+        # Walk right to valley or threshold
+        right = int(p_idx)
+        while right < n - 1:
+            if y_smooth[right] <= thresh:
+                break
+            if right > p_idx and y_smooth[right + 1] > y_smooth[right] * 1.05 and y_smooth[right] < apex_h * 0.65:
+                break
+            if float(rts[right]) - apex_rt >= max_width_min * 0.5:
+                break
+            right += 1
+
+        rt_start = float(rts[left])
+        rt_end = float(rts[right])
+
+        # Guarantee at least min_width_min centered around apex if signal is sharp
+        if rt_end - rt_start < min_width_min:
+            half = 0.5 * min_width_min
+            rt_start = max(float(rts[0]), apex_rt - half)
+            rt_end = min(float(rts[-1]), apex_rt + half)
+
+        raw_peak_max = float(y[left : right + 1].max())
+        area = float(np.trapezoid(y[left : right + 1], rts[left : right + 1])) if right > left else raw_peak_max * dt
+        snr = raw_peak_max / noise
+
+        candidates.append(
+            XicPeakCandidate(
+                rt_start_min=rt_start,
+                rt_end_min=rt_end,
+                apex_rt_min=apex_rt,
+                apex_intensity=raw_peak_max,
+                area=area,
+                snr=snr,
+            )
+        )
+
+    candidates.sort(key=lambda c: c.area, reverse=True)
+    return candidates[:max_candidates]

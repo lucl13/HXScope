@@ -1,0 +1,470 @@
+"""SQLite storage repository for .hdxproj metadata, results, manual locks, and audit history."""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from open_hde.models import (
+    AnalysisConfig,
+    MSFileSpec,
+    MeasurementResult,
+    PeptideTarget,
+)
+
+_SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS project_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS peptides (
+    peptide_id INTEGER PRIMARY KEY,
+    sequence TEXT NOT NULL,
+    charge INTEGER NOT NULL,
+    start_pos INTEGER,
+    end_pos INTEGER,
+    input_rt_min REAL,
+    protein TEXT,
+    monoisotopic_mz REAL NOT NULL,
+    max_exchangeable INTEGER NOT NULL,
+    natural_envelope_json TEXT NOT NULL,
+    natural_centroid_mz REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ms_files (
+    file_id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    state TEXT NOT NULL,
+    timepoint_sec REAL NOT NULL,
+    replicate INTEGER NOT NULL,
+    reference_group TEXT NOT NULL,
+    rt_min_start REAL NOT NULL,
+    rt_min_end REAL NOT NULL,
+    ms1_count INTEGER NOT NULL,
+    ms2_count INTEGER NOT NULL,
+    is_centroided INTEGER NOT NULL,
+    run_drift_min REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS measurements (
+    peptide_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    auto_json TEXT NOT NULL,
+    active_json TEXT NOT NULL,
+    is_manual INTEGER NOT NULL DEFAULT 0,
+    confidence TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (peptide_id, file_id),
+    FOREIGN KEY (peptide_id) REFERENCES peptides(peptide_id) ON DELETE CASCADE,
+    FOREIGN KEY (file_id) REFERENCES ms_files(file_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS override_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    peptide_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    before_json TEXT NOT NULL,
+    after_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_measurements_file ON measurements(file_id);
+CREATE INDEX IF NOT EXISTS idx_measurements_conf ON measurements(confidence);
+"""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _measurement_to_json(m: MeasurementResult) -> str:
+    return json.dumps(dataclasses.asdict(m), separators=(",", ":"))
+
+
+def _measurement_from_json(raw: str) -> MeasurementResult:
+    data = json.loads(raw)
+    return MeasurementResult(**data)
+
+
+class ProjectDB:
+    """SQLite persistence layer for an OpenHDE `.hdxproj` bundle."""
+
+    def __init__(self, project_dir: str | Path) -> None:
+        self.project_dir = Path(project_dir)
+        self.project_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.project_dir / "project.sqlite"
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(_SCHEMA_SQL)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "ProjectDB":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    # -- Metadata --
+
+    def set_meta(self, key: str, value: object) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO project_meta(key, value_json) VALUES (?, ?)",
+            (key, json.dumps(value)),
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str, default: object = None) -> object:
+        row = self.conn.execute(
+            "SELECT value_json FROM project_meta WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return default
+        return json.loads(row["value_json"])
+
+    def save_config(self, config: AnalysisConfig) -> None:
+        self.set_meta("config", dataclasses.asdict(config))
+
+    def load_config(self) -> AnalysisConfig:
+        raw = self.get_meta("config")
+        if not isinstance(raw, dict):
+            return AnalysisConfig()
+        return AnalysisConfig(**raw)
+
+    # -- Peptides --
+
+    def save_peptides(self, targets: list[PeptideTarget]) -> None:
+        self.conn.execute("DELETE FROM peptides")
+        self.conn.executemany(
+            """
+            INSERT INTO peptides(
+                peptide_id, sequence, charge, start_pos, end_pos, input_rt_min,
+                protein, monoisotopic_mz, max_exchangeable,
+                natural_envelope_json, natural_centroid_mz
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    t.peptide_id,
+                    t.sequence,
+                    t.charge,
+                    t.start,
+                    t.end,
+                    t.input_rt_min,
+                    t.protein,
+                    t.monoisotopic_mz,
+                    t.max_exchangeable,
+                    json.dumps(t.natural_envelope),
+                    t.natural_centroid_mz,
+                )
+                for t in targets
+            ],
+        )
+        self.conn.commit()
+
+    def list_peptides(self) -> list[PeptideTarget]:
+        rows = self.conn.execute(
+            "SELECT * FROM peptides ORDER BY peptide_id ASC"
+        ).fetchall()
+        return [
+            PeptideTarget(
+                peptide_id=int(r["peptide_id"]),
+                sequence=str(r["sequence"]),
+                charge=int(r["charge"]),
+                start=r["start_pos"],
+                end=r["end_pos"],
+                input_rt_min=r["input_rt_min"],
+                protein=r["protein"],
+                monoisotopic_mz=float(r["monoisotopic_mz"]),
+                max_exchangeable=int(r["max_exchangeable"]),
+                natural_envelope=json.loads(r["natural_envelope_json"]),
+                natural_centroid_mz=float(r["natural_centroid_mz"]),
+            )
+            for r in rows
+        ]
+
+    def get_peptide(self, peptide_id: int) -> Optional[PeptideTarget]:
+        r = self.conn.execute(
+            "SELECT * FROM peptides WHERE peptide_id = ?", (peptide_id,)
+        ).fetchone()
+        if r is None:
+            return None
+        return PeptideTarget(
+            peptide_id=int(r["peptide_id"]),
+            sequence=str(r["sequence"]),
+            charge=int(r["charge"]),
+            start=r["start_pos"],
+            end=r["end_pos"],
+            input_rt_min=r["input_rt_min"],
+            protein=r["protein"],
+            monoisotopic_mz=float(r["monoisotopic_mz"]),
+            max_exchangeable=int(r["max_exchangeable"]),
+            natural_envelope=json.loads(r["natural_envelope_json"]),
+            natural_centroid_mz=float(r["natural_centroid_mz"]),
+        )
+
+    # -- MS Files --
+
+    def save_file(self, spec: MSFileSpec, run_drift_min: float = 0.0) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO ms_files(
+                file_id, path, name, role, state, timepoint_sec, replicate,
+                reference_group, rt_min_start, rt_min_end, ms1_count, ms2_count,
+                is_centroided, run_drift_min
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                spec.file_id,
+                spec.path,
+                spec.name,
+                spec.role,
+                spec.state,
+                spec.timepoint_sec,
+                spec.replicate,
+                spec.reference_group,
+                spec.rt_min_start,
+                spec.rt_min_end,
+                spec.ms1_count,
+                spec.ms2_count,
+                int(spec.is_centroided),
+                float(run_drift_min),
+            ),
+        )
+        self.conn.commit()
+
+    def list_files(self) -> list[MSFileSpec]:
+        rows = self.conn.execute(
+            "SELECT * FROM ms_files ORDER BY state, role != 'reference', timepoint_sec, replicate, file_id"
+        ).fetchall()
+        return [
+            MSFileSpec(
+                file_id=int(r["file_id"]),
+                path=str(r["path"]),
+                name=str(r["name"]),
+                role=r["role"],
+                state=str(r["state"]),
+                timepoint_sec=float(r["timepoint_sec"]),
+                replicate=int(r["replicate"]),
+                reference_group=str(r["reference_group"]),
+                rt_min_start=float(r["rt_min_start"]),
+                rt_min_end=float(r["rt_min_end"]),
+                ms1_count=int(r["ms1_count"]),
+                ms2_count=int(r["ms2_count"]),
+                is_centroided=bool(r["is_centroided"]),
+            )
+            for r in rows
+        ]
+
+    # -- Measurements & Manual Overrides --
+
+    def save_auto_measurements(self, results: list[MeasurementResult]) -> None:
+        now = _utc_now()
+        self.conn.executemany(
+            """
+            INSERT INTO measurements(
+                peptide_id, file_id, auto_json, active_json, is_manual, confidence, updated_at
+            ) VALUES (?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(peptide_id, file_id) DO UPDATE SET
+                auto_json = excluded.auto_json,
+                active_json = CASE WHEN measurements.is_manual = 1 THEN measurements.active_json ELSE excluded.active_json END,
+                confidence = CASE WHEN measurements.is_manual = 1 THEN measurements.confidence ELSE excluded.confidence END,
+                updated_at = excluded.updated_at
+            """,
+            [
+                (
+                    r.peptide_id,
+                    r.file_id,
+                    _measurement_to_json(r),
+                    _measurement_to_json(r),
+                    r.confidence,
+                    now,
+                )
+                for r in results
+            ],
+        )
+        self.conn.commit()
+
+    def apply_manual_override(
+        self, result: MeasurementResult, action: str = "manual_edit"
+    ) -> None:
+        """Persist a manually curated measurement with manual lock & audit journal entry."""
+        result.is_manual = True
+        now = _utc_now()
+        new_json = _measurement_to_json(result)
+
+        existing = self.conn.execute(
+            "SELECT active_json FROM measurements WHERE peptide_id = ? AND file_id = ?",
+            (result.peptide_id, result.file_id),
+        ).fetchone()
+        before_json = existing["active_json"] if existing else new_json
+
+        self.conn.execute(
+            """
+            UPDATE measurements
+            SET active_json = ?, is_manual = 1, confidence = ?, updated_at = ?
+            WHERE peptide_id = ? AND file_id = ?
+            """,
+            (new_json, result.confidence, now, result.peptide_id, result.file_id),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO override_history(peptide_id, file_id, action, before_json, after_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (result.peptide_id, result.file_id, action, before_json, new_json, now),
+        )
+        self.conn.commit()
+
+    def reset_to_auto(self, peptide_id: int, file_id: int) -> Optional[MeasurementResult]:
+        """Unlock a manually edited measurement and restore its original automated result."""
+        row = self.conn.execute(
+            "SELECT auto_json, active_json FROM measurements WHERE peptide_id = ? AND file_id = ?",
+            (peptide_id, file_id),
+        ).fetchone()
+        if row is None:
+            return None
+        auto_res = _measurement_from_json(row["auto_json"])
+        auto_res.is_manual = False
+        now = _utc_now()
+        self.conn.execute(
+            """
+            UPDATE measurements
+            SET active_json = auto_json, is_manual = 0, confidence = ?, updated_at = ?
+            WHERE peptide_id = ? AND file_id = ?
+            """,
+            (auto_res.confidence, now, peptide_id, file_id),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO override_history(peptide_id, file_id, action, before_json, after_json, created_at)
+            VALUES (?, ?, 'reset_to_auto', ?, ?, ?)
+            """,
+            (peptide_id, file_id, row["active_json"], row["auto_json"], now),
+        )
+        self.conn.commit()
+        return auto_res
+
+    def get_measurement(
+        self, peptide_id: int, file_id: int
+    ) -> Optional[MeasurementResult]:
+        row = self.conn.execute(
+            "SELECT active_json FROM measurements WHERE peptide_id = ? AND file_id = ?",
+            (peptide_id, file_id),
+        ).fetchone()
+        return _measurement_from_json(row["active_json"]) if row else None
+
+    def get_peptide_measurements(self, peptide_id: int) -> list[MeasurementResult]:
+        rows = self.conn.execute(
+            "SELECT active_json FROM measurements WHERE peptide_id = ? ORDER BY file_id ASC",
+            (peptide_id,),
+        ).fetchall()
+        return [_measurement_from_json(r["active_json"]) for r in rows]
+
+    def get_all_measurements(self) -> list[MeasurementResult]:
+        rows = self.conn.execute(
+            "SELECT active_json FROM measurements ORDER BY peptide_id, file_id"
+        ).fetchall()
+        return [_measurement_from_json(r["active_json"]) for r in rows]
+
+    def confidence_summary(self) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT confidence, COUNT(*) AS n FROM measurements GROUP BY confidence"
+        ).fetchall()
+        return {str(r["confidence"]): int(r["n"]) for r in rows}
+
+    def export_uptake_csv(self, output_path: str | Path) -> Path:
+        """Export all curated measurements and provenance into a flat CSV table."""
+        out = Path(output_path)
+        peptides = {p.peptide_id: p for p in self.list_peptides()}
+        files = {f.file_id: f for f in self.list_files()}
+        measurements = self.get_all_measurements()
+
+        fieldnames = [
+            "peptide_id",
+            "start",
+            "end",
+            "sequence",
+            "charge",
+            "max_exchangeable",
+            "file_id",
+            "file_name",
+            "role",
+            "state",
+            "timepoint_sec",
+            "replicate",
+            "rt_start_min",
+            "rt_end_min",
+            "apex_rt_min",
+            "expected_rt_min",
+            "fit_mode",
+            "observed_centroid_mz",
+            "fitted_centroid_mz",
+            "uptake_da",
+            "uptake_pct",
+            "r2",
+            "cosine",
+            "snr",
+            "rt_delta_min",
+            "rt_iou",
+            "aliasing_ratio",
+            "confidence",
+            "is_manual",
+            "status_note",
+        ]
+
+        with open(out, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for m in measurements:
+                p = peptides[m.peptide_id]
+                f = files[m.file_id]
+                writer.writerow(
+                    {
+                        "peptide_id": p.peptide_id,
+                        "start": p.start,
+                        "end": p.end,
+                        "sequence": p.sequence,
+                        "charge": p.charge,
+                        "max_exchangeable": p.max_exchangeable,
+                        "file_id": f.file_id,
+                        "file_name": f.name,
+                        "role": f.role,
+                        "state": f.state,
+                        "timepoint_sec": f.timepoint_sec,
+                        "replicate": f.replicate,
+                        "rt_start_min": round(m.rt_start_min, 4),
+                        "rt_end_min": round(m.rt_end_min, 4),
+                        "apex_rt_min": round(m.apex_rt_min, 4),
+                        "expected_rt_min": round(m.expected_rt_min, 4) if m.expected_rt_min is not None else "",
+                        "fit_mode": m.fit_mode,
+                        "observed_centroid_mz": round(m.observed_centroid_mz, 6),
+                        "fitted_centroid_mz": round(m.fitted_centroid_mz, 6),
+                        "uptake_da": round(m.uptake_da, 4) if m.uptake_da is not None else "",
+                        "uptake_pct": round(m.uptake_pct, 2) if m.uptake_pct is not None else "",
+                        "r2": round(m.r2, 4),
+                        "cosine": round(m.cosine, 4),
+                        "snr": round(m.snr, 2),
+                        "rt_delta_min": round(m.rt_delta_min, 4) if m.rt_delta_min is not None else "",
+                        "rt_iou": round(m.rt_iou, 4) if m.rt_iou is not None else "",
+                        "aliasing_ratio": round(m.aliasing_ratio, 4),
+                        "confidence": m.confidence,
+                        "is_manual": int(m.is_manual),
+                        "status_note": m.status_note,
+                    }
+                )
+        return out

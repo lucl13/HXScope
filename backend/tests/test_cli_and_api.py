@@ -1,0 +1,108 @@
+"""CLI, FastAPI health, and interactive refit latency tests."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from open_hde.api.app import create_app
+from open_hde.cli import main as cli_main
+from open_hde.core.deuterated import evaluate_window_override
+from open_hde.storage.project_db import ProjectDB
+from open_hde.storage.slice_store import SliceStore
+from tests.synthetic_ms import SyntheticPeptideSignal, write_synthetic_mzml, write_synthetic_mzxml
+
+
+def test_fastapi_health():
+    client = TestClient(create_app())
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+
+
+def test_cli_inspect_build_export_and_live_refit_latency(tmp_path: Path, capsys):
+    pep_tsv = tmp_path / "list.tsv"
+    pep_tsv.write_text(
+        "PeptideSeq\tZ\tRT_min\n"
+        "VHVDGVTYT\t2\t2.5\n"
+        "TYTFSNPEEAKK\t2\t5.0\n",
+        encoding="utf-8",
+    )
+
+    assert cli_main(["inspect-peptides", str(pep_tsv)]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["detected_delimiter"] == "\t"
+    assert inspected["suggested_mapping"]["sequence"] == "PeptideSeq"
+
+    ref_file = write_synthetic_mzxml(
+        tmp_path / "ref.mzXML",
+        [
+            SyntheticPeptideSignal("VHVDGVTYT", 2, 2.5, 0.12, 8e4, 0.0, include_ms2=True),
+            SyntheticPeptideSignal("TYTFSNPEEAKK", 2, 5.0, 0.12, 1e5, 0.0, include_ms2=True),
+        ],
+        is_reference=True,
+    )
+    deut_file = write_synthetic_mzml(
+        tmp_path / "deut_30s.mzML",
+        [
+            SyntheticPeptideSignal("VHVDGVTYT", 2, 2.55, 0.12, 8e4, 0.45),
+            SyntheticPeptideSignal("TYTFSNPEEAKK", 2, 5.05, 0.12, 1e5, 0.30),
+        ],
+        is_reference=False,
+    )
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "project_name": "CliTest",
+                "peptide_list": str(pep_tsv),
+                "column_mapping": {"sequence": "PeptideSeq", "charge": "Z", "rt": "RT_min"},
+                "files": [
+                    {"path": str(ref_file), "role": "reference", "state": "WT", "timepoint_sec": 0.0, "replicate": 1},
+                    {"path": str(deut_file), "role": "deuterated", "state": "WT", "timepoint_sec": 30.0, "replicate": 1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj_dir = tmp_path / "cli_demo.hdxproj"
+    assert cli_main(["build", str(manifest), "-o", str(proj_dir)]) == 0
+    capsys.readouterr()
+
+    out_csv = tmp_path / "out.csv"
+    assert cli_main(["export-csv", str(proj_dir), "-o", str(out_csv)]) == 0
+    assert out_csv.exists()
+
+    # Measure O(1) slice read + live RT-drag refit latency (target: < 50 ms)
+    store = SliceStore(proj_dir)
+    with ProjectDB(proj_dir) as db:
+        peptides = db.list_peptides()
+        files = {f.role: f for f in db.list_files()}
+        cfg = db.load_config()
+        target = next(p for p in peptides if p.sequence == "VHVDGVTYT")
+        ref_m = db.get_measurement(target.peptide_id, files["reference"].file_id)
+
+        t0 = time.perf_counter()
+        slc = store.read_slice(files["deuterated"].file_id, target.peptide_id)
+        assert slc is not None
+        res, fit = evaluate_window_override(
+            target=target,
+            slc=slc,
+            rt_start_min=2.40,
+            rt_end_min=2.70,
+            fit_mode="unimodal",
+            masked_channels=[],
+            ref_result=ref_m,
+            expected_rt_min=2.55,
+            config=cfg,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert fit.r2 > 0.99
+        assert res.uptake_da is not None and res.uptake_da > 0
+        assert elapsed_ms < 50.0, f"Live refit too slow: {elapsed_ms:.1f} ms"

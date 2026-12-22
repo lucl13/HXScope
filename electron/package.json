@@ -1,0 +1,14 @@
+{
+  "name": "open-hde-electron",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "npm run build && electron ."
+  },
+  "devDependencies": {
+    "electron": "^32.0.0",
+    "typescript": "^5.6.2"
+  }
+}
