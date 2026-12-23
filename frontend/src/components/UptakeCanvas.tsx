@@ -1,8 +1,11 @@
 import React, { useEffect, useRef } from 'react';
-import type { RawUptakePoint } from '../types';
+import type { PfnetCurvePoint, RawUptakePoint } from '../types';
 
 interface UptakeCanvasProps {
   points: RawUptakePoint[];
+  pfnetCurve?: PfnetCurvePoint[];
+  showPfnet?: boolean;
+  projectTimeRange?: [number, number] | null;
   maxExchangeable: number;
   d2oFraction: number;
   fdUptakeDa: number | null;
@@ -16,6 +19,9 @@ interface UptakeCanvasProps {
 
 export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   points,
+  pfnetCurve,
+  showPfnet = true,
+  projectTimeRange = null,
   maxExchangeable,
   d2oFraction,
   fdUptakeDa,
@@ -57,6 +63,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       const orangeGlow = style.getPropertyValue('--orange-glow').trim() || 'rgba(209, 154, 102, 0.22)';
       const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
       const green = style.getPropertyValue('--green').trim() || '#a1c181';
+      const purple = style.getPropertyValue('--purple').trim() || '#c678dd';
 
       const pad = { l: 54, r: 24, t: 18, b: 32 };
       const pw = w - pad.l - pad.r;
@@ -73,28 +80,53 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         .sort((a, b) => a.timepoint_sec - b.timepoint_sec);
 
       const times = finite.map((p) => p.timepoint_sec);
-      const minT = times.length ? Math.min(...times) : 10;
-      const maxT = times.length ? Math.max(...times) : 10000;
+      const hasProjRange =
+        projectTimeRange !== null &&
+        projectTimeRange[0] > 0 &&
+        projectTimeRange[1] >= projectTimeRange[0];
+      const minT = hasProjRange
+        ? projectTimeRange![0]
+        : times.length
+          ? Math.min(...times)
+          : 10;
+      const maxT = hasProjRange
+        ? projectTimeRange![1]
+        : times.length
+          ? Math.max(...times)
+          : 10000;
 
-      const logMin = Math.log10(Math.max(1, minT * 0.4));
-      const logMax = Math.log10(Math.max(maxT * 2.2, minT * 10));
-      const linMax = Math.max(maxT * 1.08, 60);
+      const logMin = Math.log10(Math.max(1, minT * 0.7));
+      const logMax = Math.log10(Math.max(maxT * 1.4, minT * 10));
+      const linMin = hasProjRange ? Math.max(0, minT) : 0;
+      const linMax = Math.max(maxT * 1.04, linMin + 60);
 
       const values = finite.map((p) => (unit === 'da' ? (p.uptake_da ?? 0) : (p.uptake_pct ?? 0)));
-      const theoMax = unit === 'da' ? maxExchangeable * d2oFraction : 100;
-      const refLineVal =
+      const hasMeasuredFd =
         unit === 'da'
-          ? fdUptakeDa ?? theoMax
-          : fdUptakePct ?? 100;
+          ? fdUptakeDa !== null && fdUptakeDa > 0
+          : fdUptakePct !== null && fdUptakePct > 0;
+      const fdLineVal = hasMeasuredFd ? (unit === 'da' ? fdUptakeDa! : fdUptakePct!) : null;
+      const pfCurve = showPfnet && pfnetCurve && pfnetCurve.length > 1 ? pfnetCurve : null;
+      const pfDenom =
+        fdUptakeDa && fdUptakeDa > 0 ? fdUptakeDa : Math.max(1e-6, maxExchangeable * d2oFraction);
+      const pfMaxVal = pfCurve
+        ? Math.max(
+            0,
+            ...pfCurve.map((pt) =>
+              unit === 'da' ? pt.uptake_da : (pt.uptake_da / pfDenom) * 100,
+            ),
+          )
+        : 0;
       const maxY = Math.max(
-        unit === 'da' ? 4 : 110,
-        refLineVal * 1.14,
+        unit === 'da' ? 2 : 100,
+        fdLineVal !== null ? fdLineVal * 1.14 : 0,
+        pfMaxVal * 1.12,
         ...(values.length ? values.map((v) => v * 1.16) : [0]),
       );
 
       const xOf = (t: number) => {
         if (scale === 'linear') {
-          return pad.l + (Math.max(0, t) / linMax) * pw;
+          return pad.l + ((Math.max(linMin, t) - linMin) / Math.max(1e-6, linMax - linMin)) * pw;
         }
         return pad.l + ((Math.log10(Math.max(1, t)) - logMin) / Math.max(0.1, logMax - logMin)) * pw;
       };
@@ -122,9 +154,9 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       ctx.lineTo(pad.l + pw, pad.t + ph);
       ctx.stroke();
 
-      // Reference FD / maxD dashed line
-      if (refLineVal > 0) {
-        const yRef = yOf(refLineVal);
+      // Measured FD horizontal dashed line (omitted when no measured FD is available)
+      if (fdLineVal !== null) {
+        const yRef = yOf(fdLineVal);
         ctx.strokeStyle = 'rgba(139, 148, 158, 0.7)';
         ctx.setLineDash([5, 4]);
         ctx.lineWidth = 1.3;
@@ -138,13 +170,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'right';
         const refLbl =
-          fdUptakeDa !== null
-            ? unit === 'da'
-              ? `FD ${refLineVal.toFixed(2)} D`
-              : `FD ${refLineVal.toFixed(0)}%`
-            : unit === 'da'
-              ? `maxD ${refLineVal.toFixed(1)} D`
-              : '100% maxD';
+          unit === 'da' ? `FD ${fdLineVal.toFixed(2)} D` : `FD ${fdLineVal.toFixed(0)}%`;
         ctx.fillText(refLbl, pad.l + pw - 4, Math.max(pad.t + 11, yRef - 6));
       }
 
@@ -181,6 +207,30 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.stroke();
       });
 
+      // Optional PFNet predicted uptake trajectory (purple dashed curve)
+      if (pfCurve) {
+        ctx.save();
+        ctx.strokeStyle = purple;
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        let started = false;
+        for (const pt of pfCurve) {
+          const x = xOf(pt.timepoint_sec);
+          if (x < pad.l || x > pad.l + pw) continue;
+          const v = unit === 'da' ? pt.uptake_da : (pt.uptake_da / pfDenom) * 100;
+          const y = yOf(v);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
       // Individual raw points
       const hits: Array<{ fileId: number; x: number; y: number }> = [];
       finite.forEach((p) => {
@@ -215,8 +265,10 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       ctx.textAlign = 'center';
       const xTicks =
         scale === 'log'
-          ? [10, 100, 1000, 10000, 100000].filter((t) => Math.log10(t) >= logMin && Math.log10(t) <= logMax)
-          : [0, 0.25, 0.5, 0.75, 1.0].map((f) => Math.round(f * linMax));
+          ? [1, 10, 100, 1000, 10000, 100000, 1000000].filter(
+              (t) => Math.log10(t) >= logMin && Math.log10(t) <= logMax,
+            )
+          : [0, 0.25, 0.5, 0.75, 1.0].map((f) => Math.round(linMin + f * (linMax - linMin)));
       const tickList = xTicks.length ? xTicks : Array.from(new Set(times));
       tickList.forEach((t) => {
         const lbl = t >= 1000 && t % 1000 === 0 ? `${t / 1000}ks` : `${t}s`;
@@ -230,21 +282,36 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.fillText(unit === 'da' ? v.toFixed(1) : `${v.toFixed(0)}%`, pad.l - 8, yOf(v) + 3.5);
       }
 
-      // Multi-state / replicate color legend
-      if (stateColors.size > 1) {
+      // Multi-state / replicate + PFNet color legend
+      if (stateColors.size > 1 || pfCurve) {
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'left';
         let lx = pad.l + 10;
         const ly = pad.t + 10;
-        stateColors.forEach((col, stateName) => {
-          ctx.fillStyle = col;
+        if (stateColors.size > 1) {
+          stateColors.forEach((col, stateName) => {
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(lx, ly - 3.5, 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = fg;
+            ctx.fillText(stateName, lx + 8, ly);
+            lx += ctx.measureText(stateName).width + 24;
+          });
+        }
+        if (pfCurve) {
+          ctx.save();
+          ctx.strokeStyle = purple;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 2]);
           ctx.beginPath();
-          ctx.arc(lx, ly - 3.5, 4, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = fg;
-          ctx.fillText(stateName, lx + 8, ly);
-          lx += ctx.measureText(stateName).width + 24;
-        });
+          ctx.moveTo(lx - 3, ly - 3.5);
+          ctx.lineTo(lx + 11, ly - 3.5);
+          ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = purple;
+          ctx.fillText('PFNet', lx + 15, ly);
+        }
       }
     };
 
@@ -252,7 +319,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [points, maxExchangeable, d2oFraction, fdUptakeDa, fdUptakePct, activeFileId, unit, scale, theme]);
+  }, [points, pfnetCurve, showPfnet, projectTimeRange, maxExchangeable, d2oFraction, fdUptakeDa, fdUptakePct, activeFileId, unit, scale, theme]);
 
   const handleClick = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onSelectFile || !canvasRef.current) return;

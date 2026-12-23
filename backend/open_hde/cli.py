@@ -10,6 +10,7 @@ from pathlib import Path
 
 from open_hde.demo import create_demo_project
 from open_hde.io.hxms_export import HxmsExportOptions, export_hxms_file
+from open_hde.io.hxms_import import load_hxms_to_project
 from open_hde.io.peptide_list import PeptideColumnMapping, preview_peptide_list
 from open_hde.models import AnalysisConfig
 from open_hde.pipeline import InputFileEntry, build_project
@@ -101,7 +102,7 @@ def _cmd_export_hxms(args: argparse.Namespace) -> int:
         c.strip().lower()
         for c in args.include_confidences.split(",")
         if c.strip().lower() in {"high", "medium", "low"}
-    ) or ("high", "medium")
+    ) or ("high", "medium", "low")
     opts = HxmsExportOptions(
         protein_name=args.protein_name,
         protein_state=args.protein_state,
@@ -116,6 +117,16 @@ def _cmd_export_hxms(args: argparse.Namespace) -> int:
     with ProjectDB(args.project) as db:
         out, stats = export_hxms_file(db, store, args.output, options=opts)
     print(f"Exported HXMS to {out} ({json.dumps(stats)})")
+    return 0
+
+
+def _cmd_import_hxms(args: argparse.Namespace) -> int:
+    summary = load_hxms_to_project(
+        args.hxms,
+        output_project_dir=args.output,
+        project_name=args.name,
+    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -169,10 +180,16 @@ def main(argv: list[str] | None = None) -> int:
     p_hxms.add_argument("--temperature", type=float, default=293.15)
     p_hxms.add_argument("--ph", type=float, default=6.17)
     p_hxms.add_argument("--d2o", type=float, default=None)
-    p_hxms.add_argument("--include-confidences", default="high,medium")
+    p_hxms.add_argument("--include-confidences", default="high,medium,low")
     p_hxms.add_argument("--envelope-source", choices=["observed", "fitted"], default="observed")
     p_hxms.add_argument("--ignore-peptide-qc", action="store_true")
     p_hxms.set_defaults(func=_cmd_export_hxms)
+
+    p_imphx = sub.add_parser("import-hxms", help="Import an existing .hxms file into a .hdxproj archive")
+    p_imphx.add_argument("hxms", help="Path to input .hxms file")
+    p_imphx.add_argument("-o", "--output", required=True, help="Output .hdxproj directory")
+    p_imphx.add_argument("--name", default=None, help="Optional project display name")
+    p_imphx.set_defaults(func=_cmd_import_hxms)
 
     p_srv = sub.add_parser("serve", help="Run the FastAPI backend (and built UI if available)")
     p_srv.add_argument("--project", default=None, help="Optional .hdxproj directory to open on startup")

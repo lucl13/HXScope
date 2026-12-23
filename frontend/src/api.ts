@@ -192,6 +192,54 @@ export function getExportHxmsUrl(params: HxmsExportParams = {}): string {
   return `${getBaseUrl()}/api/export/hxms${query ? `?${query}` : ''}`;
 }
 
+export function runPfnetPrediction(body: {
+  protein_name?: string;
+  protein_state?: string;
+  temperature_k?: number;
+  ph_read?: number;
+  d2o_saturation?: number;
+  include_confidences?: ConfidenceLevel[];
+  respect_peptide_qc?: boolean;
+  model_type?: 'envelope' | 'centroid';
+}): Promise<{ job_id: string; status: string }> {
+  return jsonFetch<{ job_id: string; status: string }>('/api/pfnet/run', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function clearPfnetPrediction(): Promise<{ cleared: boolean }> {
+  return jsonFetch<{ cleared: boolean }>('/api/pfnet', { method: 'DELETE' });
+}
+
+export function loadHxmsFromPath(body: {
+  hxms_path: string;
+  output_dir?: string;
+  project_name?: string;
+}): Promise<{ project_dir: string; peptides_count: number; files_count: number; measurements_count: number }> {
+  return jsonFetch('/api/import/load-hxms', {
+    method: 'POST',
+    body: JSON.stringify({ ...body, auto_open: true }),
+  });
+}
+
+export async function uploadHxmsFile(
+  file: File,
+  projectName?: string,
+): Promise<{ project_dir: string; peptides_count: number; files_count: number; measurements_count: number }> {
+  const form = new FormData();
+  form.append('file', file);
+  if (projectName?.trim()) form.append('project_name', projectName.trim());
+  const resp = await fetch(`${getBaseUrl()}/api/import/upload-hxms`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!resp.ok) {
+    throw new Error(`Load HXMS failed (${resp.status}): ${await resp.text()}`);
+  }
+  return await resp.json();
+}
+
 export async function uploadPeptideFile(
   file: File,
   options?: { sheet_name?: string; delimiter?: string },

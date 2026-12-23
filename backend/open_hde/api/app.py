@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from open_hde import __version__
 from open_hde.api.analysis import build_analysis_router
 from open_hde.api.imports import build_import_router
+from open_hde.api.pfnet import build_pfnet_router
 from open_hde.api.state import ProjectSession
 from open_hde.jobs.runner import JobManager
 
@@ -58,6 +59,7 @@ def create_app(
 
     app.include_router(build_analysis_router())
     app.include_router(build_import_router())
+    app.include_router(build_pfnet_router())
 
     dist_path = Path(frontend_dist) if frontend_dist else _resolve_default_frontend_dist()
     if dist_path is not None and (dist_path / "index.html").exists():

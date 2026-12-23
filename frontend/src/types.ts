@@ -13,6 +13,39 @@ export interface PeptideStatusDot {
   uptake_da: number | null;
 }
 
+export interface PfnetSummary {
+  model_type: 'envelope' | 'centroid';
+  ae_mean: number | null;
+  ae_median: number | null;
+  temperature_k: number | null;
+  ph_read: number | null;
+  d2o_saturation: number | null;
+  n_covered_residues: number | null;
+  n_high_conf_residues: number | null;
+  created_at: string | null;
+  input_stats?: {
+    total_rows: number;
+    unique_peptides: number;
+    reference_rows: number;
+    deuterated_rows: number;
+    fd_rows: number;
+  };
+}
+
+export interface PfnetEnvelopeOverlay {
+  normalized: number[];
+  intensities: number[];
+  centroid_mz: number;
+  uptake_da: number;
+  ae: number | null;
+  delta_d: number | null;
+}
+
+export interface PfnetCurvePoint {
+  timepoint_sec: number;
+  uptake_da: number;
+}
+
 export interface PeptideSummaryItem {
   peptide_id: number;
   sequence: string;
@@ -23,6 +56,8 @@ export interface PeptideSummaryItem {
   monoisotopic_mz: number;
   peptide_qc: ConfidenceLevel;
   peptide_qc_manual: boolean;
+  pfnet_mean_ae?: number | null;
+  pfnet_max_ae?: number | null;
   statuses: PeptideStatusDot[];
 }
 
@@ -55,6 +90,8 @@ export interface ProjectSummary {
     default_fit_mode: FitMode;
   };
   confidence_counts?: Record<string, number>;
+  pfnet_available?: boolean;
+  pfnet_summary?: PfnetSummary | null;
   files?: MSFileSpec[];
   peptides?: PeptideSummaryItem[];
 }
@@ -106,6 +143,7 @@ export interface EnvelopeData {
   bimodal_low_d: number | null;
   bimodal_high_d: number | null;
   bimodal_high_fraction: number | null;
+  pfnet?: PfnetEnvelopeOverlay | null;
 }
 
 export interface TimepointRowData {
@@ -157,12 +195,16 @@ export interface PeptideDetailResponse {
   };
   peptide_qc: ConfidenceLevel;
   peptide_qc_manual: boolean;
+  pfnet_mean_ae?: number | null;
+  pfnet_max_ae?: number | null;
+  pfnet_summary?: PfnetSummary | null;
   config: {
     d2o_fraction: number;
     ppm_tolerance: number;
   };
   shared_rt_range: [number, number];
   shared_mz_range: [number, number];
+  project_time_range?: [number, number] | null;
   ref_centroid_mz: number;
   ref_apex_rt: number | null;
   input_rt_min: number | null;
@@ -173,6 +215,7 @@ export interface PeptideDetailResponse {
   raw_uptake: {
     points: RawUptakePoint[];
     summaries: RawUptakeSummary[];
+    pfnet_curve?: PfnetCurvePoint[];
   };
   confidence_counts: Record<string, number>;
 }
@@ -185,6 +228,7 @@ export interface PreviewEvaluateResponse {
   raw_uptake: {
     points: RawUptakePoint[];
     summaries: RawUptakeSummary[];
+    pfnet_curve?: PfnetCurvePoint[];
   };
 }
 

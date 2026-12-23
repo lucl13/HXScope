@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
+  Eye,
+  EyeOff,
+  FileText,
   FlaskConical,
   FolderOpen,
   Link2,
@@ -8,23 +11,30 @@ import {
   Moon,
   Plus,
   RotateCcw,
+  Sparkles,
   Sun,
   Undo2,
+  Upload,
 } from 'lucide-react';
 import {
+  clearPfnetPrediction,
   commitWindowOverride,
   evaluateWindowPreview,
+  fetchJobStatus,
   fetchPeptideDetail,
   fetchProject,
   getExportCsvUrl,
   getExportHxmsUrl,
+  loadHxmsFromPath,
   openProject,
   resetAllPeptideRows,
   resetRowToAuto,
+  runPfnetPrediction,
   setPeptideQc,
   setRowConfidence,
   syncRtAcrossPeptide,
   undoPeptideOverride,
+  uploadHxmsFile,
 } from './api';
 import { ImportWizard } from './components/ImportWizard';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
@@ -52,6 +62,12 @@ export default function App() {
   const [repFilter, setRepFilter] = useState<number | 'all'>('all');
   const [error, setError] = useState<string | null>(null);
   const [openModalVisible, setOpenModalVisible] = useState(false);
+  const [hxmsModalVisible, setHxmsModalVisible] = useState(false);
+  const [hxmsBrowserVisible, setHxmsBrowserVisible] = useState(false);
+  const [hxmsPathInput, setHxmsPathInput] = useState('');
+  const [hxmsOutDirInput, setHxmsOutDirInput] = useState('');
+  const [hxmsLoading, setHxmsLoading] = useState(false);
+  const [hxmsLoadError, setHxmsLoadError] = useState<string | null>(null);
   const [wizardVisible, setWizardVisible] = useState(false);
   const [exportModalVisible, setExportModalVisible] = useState(false);
   const [hxmsProteinName, setHxmsProteinName] = useState('');
@@ -61,9 +77,17 @@ export default function App() {
   const [hxmsD2o, setHxmsD2o] = useState('0.863');
   const [hxmsIncludeHigh, setHxmsIncludeHigh] = useState(true);
   const [hxmsIncludeMed, setHxmsIncludeMed] = useState(true);
-  const [hxmsIncludeLow, setHxmsIncludeLow] = useState(false);
+  const [hxmsIncludeLow, setHxmsIncludeLow] = useState(true);
   const [hxmsRespectPepQc, setHxmsRespectPepQc] = useState(true);
   const [hxmsEnvSource, setHxmsEnvSource] = useState<'observed' | 'fitted'>('observed');
+  const [showPfnet, setShowPfnet] = useState(true);
+  const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
+  const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
+  const [pfnetJobStatus, setPfnetJobStatus] = useState<{
+    running: boolean;
+    message: string;
+    error: string | null;
+  }>({ running: false, message: '', error: null });
   const [projectPathInput, setProjectPathInput] = useState('');
 
   const previewTimerRef = useRef<number | null>(null);
@@ -128,6 +152,10 @@ export default function App() {
                 ...p,
                 peptide_qc: updated.peptide_qc,
                 peptide_qc_manual: updated.peptide_qc_manual,
+                pfnet_mean_ae:
+                  updated.pfnet_mean_ae !== undefined ? updated.pfnet_mean_ae : p.pfnet_mean_ae,
+                pfnet_max_ae:
+                  updated.pfnet_max_ae !== undefined ? updated.pfnet_max_ae : p.pfnet_max_ae,
                 statuses: updated.rows.map((r) => ({
                   file_id: r.file.file_id,
                   label: r.label,
@@ -416,6 +444,45 @@ export default function App() {
     setOpenModalVisible(true);
   }, [handleOpenProjectPath]);
 
+  const handleLoadHxmsByPath = useCallback(
+    async (hxmsPath: string) => {
+      if (!hxmsPath.trim()) return;
+      setHxmsLoading(true);
+      setHxmsLoadError(null);
+      try {
+        const res = await loadHxmsFromPath({
+          hxms_path: hxmsPath.trim(),
+          output_dir: hxmsOutDirInput.trim() || undefined,
+        });
+        setHxmsModalVisible(false);
+        setHxmsBrowserVisible(false);
+        await handleOpenProjectPath(res.project_dir);
+      } catch (err) {
+        setHxmsLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setHxmsLoading(false);
+      }
+    },
+    [hxmsOutDirInput, handleOpenProjectPath],
+  );
+
+  const handleUploadHxms = useCallback(
+    async (file: File) => {
+      setHxmsLoading(true);
+      setHxmsLoadError(null);
+      try {
+        const res = await uploadHxmsFile(file);
+        setHxmsModalVisible(false);
+        await handleOpenProjectPath(res.project_dir);
+      } catch (err) {
+        setHxmsLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setHxmsLoading(false);
+      }
+    },
+    [handleOpenProjectPath],
+  );
+
   const availableStates = useMemo(
     () => Array.from(new Set((detail?.rows || []).map((r) => r.file.state))),
     [detail],
@@ -455,6 +522,91 @@ export default function App() {
     setExportModalVisible(true);
   }, [project]);
 
+  const openPfnetDialog = useCallback(() => {
+    setHxmsProteinName(project?.protein_name || project?.name || 'PROTEIN');
+    setHxmsD2o(String(project?.config?.d2o_fraction ?? 0.863));
+    setPfnetJobStatus((prev) => ({ ...prev, error: null }));
+    setPfnetModalVisible(true);
+  }, [project]);
+
+  const handleLaunchPfnet = useCallback(async () => {
+    if (!project?.loaded) return;
+    setPfnetJobStatus({ running: true, message: 'Submitting PFNet job...', error: null });
+    try {
+      const confs: ConfidenceLevel[] = [];
+      if (hxmsIncludeHigh) confs.push('high');
+      if (hxmsIncludeMed) confs.push('medium');
+      if (hxmsIncludeLow) confs.push('low');
+      const { job_id } = await runPfnetPrediction({
+        protein_name: hxmsProteinName.trim() || undefined,
+        protein_state: hxmsProteinState.trim() || 'APO',
+        temperature_k: Number.isFinite(Number(hxmsTempK)) ? Number(hxmsTempK) : 293.15,
+        ph_read: Number.isFinite(Number(hxmsPh)) ? Number(hxmsPh) : 6.17,
+        d2o_saturation: Number.isFinite(Number(hxmsD2o)) ? Number(hxmsD2o) : undefined,
+        include_confidences: confs.length ? confs : ['high', 'medium', 'low'],
+        respect_peptide_qc: hxmsRespectPepQc,
+        model_type: pfnetModelType,
+      });
+
+      const poll = async () => {
+        const st = await fetchJobStatus(job_id);
+        if (st.status === 'completed') {
+          setPfnetJobStatus({ running: false, message: 'PFNet prediction complete', error: null });
+          setShowPfnet(true);
+          await loadProjectSummary(false);
+          if (activePeptideId !== null) {
+            await loadPeptide(activePeptideId);
+          }
+          setPfnetModalVisible(false);
+        } else if (st.status === 'failed') {
+          setPfnetJobStatus({
+            running: false,
+            message: '',
+            error: st.error || st.message || 'PFNet prediction failed',
+          });
+        } else {
+          setPfnetJobStatus({ running: true, message: st.message || 'Running PFNet...', error: null });
+          window.setTimeout(poll, 700);
+        }
+      };
+      window.setTimeout(poll, 500);
+    } catch (err) {
+      setPfnetJobStatus({
+        running: false,
+        message: '',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [
+    project,
+    hxmsProteinName,
+    hxmsProteinState,
+    hxmsTempK,
+    hxmsPh,
+    hxmsD2o,
+    hxmsIncludeHigh,
+    hxmsIncludeMed,
+    hxmsIncludeLow,
+    hxmsRespectPepQc,
+    pfnetModelType,
+    loadProjectSummary,
+    loadPeptide,
+    activePeptideId,
+  ]);
+
+  const handleClearPfnet = useCallback(async () => {
+    try {
+      await clearPfnetPrediction();
+      await loadProjectSummary(false);
+      if (activePeptideId !== null) {
+        await loadPeptide(activePeptideId);
+      }
+      setPfnetModalVisible(false);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, [loadProjectSummary, loadPeptide, activePeptideId]);
+
   const hxmsConfs = useMemo(() => {
     const out: string[] = [];
     if (hxmsIncludeHigh) out.push('high');
@@ -471,7 +623,7 @@ export default function App() {
         temperature_k: Number.isFinite(Number(hxmsTempK)) ? Number(hxmsTempK) : 293.15,
         ph_read: Number.isFinite(Number(hxmsPh)) ? Number(hxmsPh) : 6.17,
         d2o_saturation: Number.isFinite(Number(hxmsD2o)) ? Number(hxmsD2o) : undefined,
-        include_confidences: hxmsConfs.length ? hxmsConfs : ['high', 'medium'],
+        include_confidences: hxmsConfs.length ? hxmsConfs : ['high', 'medium', 'low'],
         respect_peptide_qc: hxmsRespectPepQc,
         envelope_source: hxmsEnvSource,
       }),
@@ -516,6 +668,17 @@ export default function App() {
             <FolderOpen size={13} />
             <span>Open</span>
           </button>
+          <button
+            className="btn-ghost"
+            onClick={() => {
+              setHxmsLoadError(null);
+              setHxmsModalVisible(true);
+            }}
+            title="Load an existing .hxms file directly for uptake, envelope, and PFNet QC"
+          >
+            <FileText size={13} />
+            <span>Load HXMS</span>
+          </button>
         </div>
 
         <div className="tb-right">
@@ -544,6 +707,22 @@ export default function App() {
             <span>{theme === 'light' ? 'One Dark' : 'One Light'}</span>
           </button>
           {project?.loaded && (
+            <button
+              className={
+                project.pfnet_summary && showPfnet ? 'pfnet-toggle' : 'btn-ghost'
+              }
+              onClick={openPfnetDialog}
+              title={
+                project.pfnet_available
+                  ? 'Open PFNet options, overlay controls, and prediction settings'
+                  : 'Open PFNet options (PFNet environment not detected)'
+              }
+            >
+              <Sparkles size={13} />
+              <span>PFNet</span>
+            </button>
+          )}
+          {project?.loaded && (
             <button className="btn-primary" onClick={openExportDialog}>
               <Download size={13} />
               <span>Export HXMS</span>
@@ -569,6 +748,16 @@ export default function App() {
             <button className="btn-ghost" onClick={handleOpenProjectClick}>
               <FolderOpen size={14} />
               <span>Open .hdxproj Directory</span>
+            </button>
+            <button
+              className="btn-ghost"
+              onClick={() => {
+                setHxmsLoadError(null);
+                setHxmsModalVisible(true);
+              }}
+            >
+              <FileText size={14} />
+              <span>Load .hxms File</span>
             </button>
           </div>
         </div>
@@ -714,6 +903,9 @@ export default function App() {
                     <div className="uptake-full">
                       <UptakeCanvas
                         points={visibleUptakePoints}
+                        pfnetCurve={detail.raw_uptake.pfnet_curve}
+                        showPfnet={showPfnet}
+                        projectTimeRange={detail.project_time_range ?? null}
                         maxExchangeable={detail.peptide.max_exchangeable}
                         d2oFraction={detail.config.d2o_fraction}
                         fdUptakeDa={detail.fd_uptake_da}
@@ -814,6 +1006,15 @@ export default function App() {
                           <span className="lg-swatch" style={{ background: 'var(--red)' }} />
                           Excess
                         </span>
+                        {project?.pfnet_summary && showPfnet && (
+                          <span style={{ color: 'var(--purple)' }}>
+                            <span
+                              className="lg-swatch"
+                              style={{ borderTop: '2px dashed var(--purple)' }}
+                            />
+                            PFNet
+                          </span>
+                        )}
                         <span>Click mask · Scroll zoom</span>
                       </div>
                     </div>
@@ -837,6 +1038,7 @@ export default function App() {
                         refCentroidMz={row.ref_centroid_mz ?? detail.ref_centroid_mz}
                         refApexRt={row.ref_apex_rt !== undefined ? row.ref_apex_rt : detail.ref_apex_rt}
                         inputRtMin={row.input_rt_min !== undefined ? row.input_rt_min : detail.input_rt_min}
+                        showPfnet={showPfnet}
                         theme={theme}
                         onFocus={() => setActiveFileId(row.file.file_id)}
                         onDragRt={(s, e, commit) =>
@@ -870,12 +1072,360 @@ export default function App() {
         />
       )}
 
+      {/* Load .hxms Modal */}
+      {hxmsModalVisible && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !hxmsLoading && setHxmsModalVisible(false)}
+        >
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Load HXMS File</h3>
+            <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
+              Opens any standard <code>.hxms</code> file directly in OpenHDE with raw uptake,
+              isotopic envelopes, QC controls, PFNet overlay, and HXMS re-export (XIC traces are
+              omitted).
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label className="export-field">
+                <span>Server .hxms File Path</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="search-input"
+                    style={{ paddingLeft: 10, flex: 1 }}
+                    placeholder="/path/to/data.hxms"
+                    value={hxmsPathInput}
+                    onChange={(e) => setHxmsPathInput(e.target.value)}
+                    disabled={hxmsLoading}
+                  />
+                  <button
+                    className="btn-ghost"
+                    onClick={() => setHxmsBrowserVisible(true)}
+                    disabled={hxmsLoading}
+                  >
+                    <FolderOpen size={13} />
+                    <span>Browse</span>
+                  </button>
+                </div>
+              </label>
+
+              <label className="export-field">
+                <span>Save Converted .hdxproj Path (optional — defaults to temporary bundle)</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  placeholder="Optional persistent /path/to/my_hxms.hdxproj"
+                  value={hxmsOutDirInput}
+                  onChange={(e) => setHxmsOutDirInput(e.target.value)}
+                  disabled={hxmsLoading}
+                />
+              </label>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '9px 10px',
+                  borderRadius: 7,
+                  border: '1px dashed var(--border-strong)',
+                  background: 'var(--surface-2)',
+                }}
+              >
+                <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
+                  Or upload a local <code>.hxms</code> file from your computer
+                </span>
+                <label className="btn-ghost" style={{ cursor: 'pointer' }}>
+                  <Upload size={13} />
+                  <span>Upload .hxms</span>
+                  <input
+                    type="file"
+                    accept=".hxms,.txt"
+                    style={{ display: 'none' }}
+                    disabled={hxmsLoading}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleUploadHxms(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {hxmsLoadError && (
+              <div className="error-banner" style={{ marginTop: 12 }}>
+                {hxmsLoadError}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+              <button
+                className="btn-ghost"
+                onClick={() => setHxmsModalVisible(false)}
+                disabled={hxmsLoading}
+              >
+                Close
+              </button>
+              <button
+                className="btn-primary"
+                onClick={() => handleLoadHxmsByPath(hxmsPathInput)}
+                disabled={hxmsLoading || !hxmsPathInput.trim()}
+              >
+                <FileText size={13} />
+                <span>{hxmsLoading ? 'Loading HXMS...' : 'Load HXMS'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {hxmsBrowserVisible && (
+        <ServerFileBrowser
+          title="Select .hxms File"
+          mode="file"
+          extensions={['.hxms']}
+          onSelect={([filePath]) => {
+            if (filePath) setHxmsPathInput(filePath);
+            setHxmsBrowserVisible(false);
+          }}
+          onClose={() => setHxmsBrowserVisible(false)}
+        />
+      )}
+
       {/* 4-Step Visual Import Wizard */}
       {wizardVisible && (
         <ImportWizard
           onClose={() => setWizardVisible(false)}
           onProjectBuilt={(dir) => handleOpenProjectPath(dir)}
         />
+      )}
+
+      {/* Run PFNet Prediction Modal */}
+      {pfnetModalVisible && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !pfnetJobStatus.running && setPfnetModalVisible(false)}
+        >
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>PFNet Prediction &amp; QC Overlay</h3>
+            <p style={{ margin: '0 0 12px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
+              Runs native PFNet on your current curated data, persists residue-level log(kex)
+              predictions in this project, and overlays reconstructed isotopic envelopes (dashed
+              purple) + uptake curves directly in the QC view.
+            </p>
+
+            {project?.pfnet_summary && (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: '8px 10px',
+                  borderRadius: 7,
+                  border: '1px solid var(--purple-border)',
+                  background: 'var(--purple-soft)',
+                  fontSize: 11.5,
+                  color: 'var(--fg)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <div>
+                  <strong>Last run:</strong> {project.pfnet_summary.model_type} model · Mean AE{' '}
+                  <strong>{project.pfnet_summary.ae_mean?.toFixed(3) ?? 'N/A'}</strong> · Median AE{' '}
+                  <strong>{project.pfnet_summary.ae_median?.toFixed(3) ?? 'N/A'}</strong> ·{' '}
+                  {project.pfnet_summary.n_high_conf_residues ?? 0}/
+                  {project.pfnet_summary.n_covered_residues ?? 0} high-confidence residues
+                </div>
+                <button
+                  type="button"
+                  className={`pfnet-toggle${showPfnet ? '' : ' off'}`}
+                  onClick={() => setShowPfnet((v) => !v)}
+                  disabled={pfnetJobStatus.running}
+                  style={{ flexShrink: 0 }}
+                >
+                  {showPfnet ? <Eye size={12} /> : <EyeOff size={12} />}
+                  <span>{showPfnet ? 'Overlay On' : 'Overlay Off'}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="export-grid">
+              <label className="export-field">
+                <span>Protein Name</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  value={hxmsProteinName}
+                  onChange={(e) => setHxmsProteinName(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
+              <label className="export-field">
+                <span>Protein State</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  value={hxmsProteinState}
+                  onChange={(e) => setHxmsProteinState(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
+              <label className="export-field">
+                <span>Temperature (K)</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  value={hxmsTempK}
+                  onChange={(e) => setHxmsTempK(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
+              <label className="export-field">
+                <span>pH (Read)</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  value={hxmsPh}
+                  onChange={(e) => setHxmsPh(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
+              <label className="export-field">
+                <span>D2O Saturation</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  value={hxmsD2o}
+                  onChange={(e) => setHxmsD2o(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
+              <label className="export-field">
+                <span>PFNet Model</span>
+                <select
+                  className="mode-select"
+                  value={pfnetModelType}
+                  onChange={(e) => setPfnetModelType(e.target.value as 'envelope' | 'centroid')}
+                  disabled={pfnetJobStatus.running}
+                >
+                  <option value="envelope">Envelope (Recommended)</option>
+                  <option value="centroid">Centroid</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="export-checks">
+              <span className="export-checks-lbl">Input Timepoint QC:</span>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hxmsIncludeHigh}
+                  onChange={(e) => setHxmsIncludeHigh(e.target.checked)}
+                  disabled={pfnetJobStatus.running}
+                />
+                <span>High</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hxmsIncludeMed}
+                  onChange={(e) => setHxmsIncludeMed(e.target.checked)}
+                  disabled={pfnetJobStatus.running}
+                />
+                <span>Medium</span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hxmsIncludeLow}
+                  onChange={(e) => setHxmsIncludeLow(e.target.checked)}
+                  disabled={pfnetJobStatus.running}
+                />
+                <span>Low</span>
+              </label>
+            </div>
+
+            <div className="export-checks" style={{ marginTop: 6 }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hxmsRespectPepQc}
+                  onChange={(e) => setHxmsRespectPepQc(e.target.checked)}
+                  disabled={pfnetJobStatus.running}
+                />
+                <span>Exclude Rejected (Rej) peptides</span>
+              </label>
+            </div>
+
+            {pfnetJobStatus.running && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--surface-3)',
+                  fontSize: 12,
+                  color: 'var(--accent)',
+                }}
+              >
+                {pfnetJobStatus.message}
+              </div>
+            )}
+
+            {pfnetJobStatus.error && (
+              <div className="error-banner" style={{ marginTop: 12 }}>
+                {pfnetJobStatus.error}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                marginTop: 18,
+              }}
+            >
+              {project?.pfnet_summary ? (
+                <button
+                  className="btn-ghost"
+                  onClick={handleClearPfnet}
+                  disabled={pfnetJobStatus.running}
+                >
+                  Clear Overlay
+                </button>
+              ) : (
+                <span />
+              )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="btn-ghost"
+                  onClick={() => setPfnetModalVisible(false)}
+                  disabled={pfnetJobStatus.running}
+                >
+                  Close
+                </button>
+                <button
+                  className="btn-primary"
+                  onClick={handleLaunchPfnet}
+                  disabled={pfnetJobStatus.running || !project?.pfnet_available}
+                >
+                  <Sparkles size={13} />
+                  <span>
+                    {pfnetJobStatus.running
+                      ? 'Running PFNet...'
+                      : project?.pfnet_summary
+                        ? 'Re-run PFNet'
+                        : 'Run PFNet'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Export HXMS / CSV Modal */}

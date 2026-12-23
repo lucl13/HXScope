@@ -35,15 +35,24 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewRange, setViewRange] = useState<[number, number]>(rtRange);
+  const [yZoom, setYZoom] = useState<number>(1.0);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; rt: number; inten: number } | null>(null);
+  const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
 
   // Sync local zoom range whenever peptide/shared rtRange changes
   useEffect(() => {
     setViewRange(rtRange);
+    setYZoom(1.0);
   }, [rtRange[0], rtRange[1]]);
 
-  const isZoomed =
-    Math.abs(viewRange[0] - rtRange[0]) > 0.01 || Math.abs(viewRange[1] - rtRange[1]) > 0.01;
+  const hasXic = xic.rts.length > 0;
+  const isXZoomed =
+    hasXic &&
+    (Math.abs(viewRange[0] - rtRange[0]) > 0.01 || Math.abs(viewRange[1] - rtRange[1]) > 0.01);
+  const isYZoomed = hasXic && Math.abs(yZoom - 1.0) > 0.02;
+  const isZoomed = isXZoomed || isYZoomed;
+
+  const yDragRef = useRef<{ startY: number; startZoom: number } | null>(null);
 
   const geomRef = useRef<{
     rtMin: number;
@@ -64,7 +73,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   const latestPropsRef = useRef({ rtStart, rtEnd, onDragChange, rtRange, viewRange });
   latestPropsRef.current = { rtStart, rtEnd, onDragChange, rtRange, viewRange };
 
-  // Non-passive wheel listener for smooth horizontal zoom around cursor RT
+  // Non-passive wheel listener: over Y-axis strip (x < padL) or Shift+Wheel zooms Y-axis; else X-axis
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -73,6 +82,11 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       if (!g) return;
       evt.preventDefault();
       const x = evt.clientX - cv.getBoundingClientRect().left;
+      if (evt.shiftKey || x < g.padL) {
+        const yFactor = evt.deltaY < 0 ? 1.32 : 1 / 1.32;
+        setYZoom((prev) => Math.max(0.2, Math.min(200.0, prev * yFactor)));
+        return;
+      }
       const anchorRt = g.rtOf(x);
       const [fullLo, fullHi] = latestPropsRef.current.rtRange;
       const [curLo, curHi] = latestPropsRef.current.viewRange;
@@ -130,6 +144,20 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const pw = w - pad.l - pad.r;
       const ph = h - pad.t - pad.b;
 
+      if (xic.rts.length === 0) {
+        geomRef.current = null;
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 4]);
+        ctx.strokeRect(pad.l, pad.t + 6, Math.max(20, pw), Math.max(20, ph - 12));
+        ctx.setLineDash([]);
+        ctx.fillStyle = muted;
+        ctx.font = '500 11px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('No XIC trace (HXMS import)', pad.l + pw / 2, pad.t + ph / 2 + 4);
+        return;
+      }
+
       const [rtMin, rtMax] = viewRange;
       const span = Math.max(0.05, rtMax - rtMin);
       const xOf = (rt: number) => pad.l + ((rt - rtMin) / span) * pw;
@@ -142,9 +170,15 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
           visInt.push(xic.intensities[i]);
         }
       }
-      const maxSample = visInt.length ? Math.max(...visInt) : 1.0;
-      const yMax = Math.max(maxSample, 1e-6) * 1.14;
+      const rawMaxSample = visInt.length ? Math.max(...visInt) : 1.0;
+      const maxSample = Math.max(rawMaxSample, 1e-6) / yZoom;
+      const yMax = maxSample * 1.14;
       const yOf = (v: number) => pad.t + ph - (Math.max(0, v) / yMax) * ph;
+
+      if (hoverYAxis || isYZoomed) {
+        ctx.fillStyle = 'rgba(116, 173, 232, 0.08)';
+        ctx.fillRect(0, pad.t, pad.l - 2, ph);
+      }
 
       // Subtle dotted horizontal gridlines
       ctx.strokeStyle = border;
@@ -206,7 +240,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
 
       if (xic.ref_rts.length > 1) {
         const maxRef = Math.max(...xic.ref_intensities, 1e-6);
-        const refScale = maxSample / maxRef;
+        const refScale = Math.max(rawMaxSample, 1e-6) / maxRef;
         ctx.strokeStyle = 'rgba(139, 148, 158, 0.50)';
         ctx.lineWidth = 1.2;
         ctx.setLineDash([4, 3]);
@@ -323,10 +357,16 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [xic, viewRange, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, theme]);
+  }, [xic, viewRange, yZoom, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, isYZoomed, theme]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {
+      const yd = yDragRef.current;
+      if (yd) {
+        const dy = yd.startY - evt.clientY;
+        setYZoom(Math.max(0.2, Math.min(200.0, yd.startZoom * Math.exp(dy * 0.015))));
+        return;
+      }
       const d = dragRef.current;
       const g = geomRef.current;
       const cv = canvasRef.current;
@@ -351,6 +391,10 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     };
 
     const onUp = () => {
+      if (yDragRef.current) {
+        yDragRef.current = null;
+        return;
+      }
       const d = dragRef.current;
       if (!d) return;
       dragRef.current = null;
@@ -371,6 +415,12 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     if (!g || !cv) return;
     onFocusRow();
     const x = evt.clientX - cv.getBoundingClientRect().left;
+    if (x < g.padL) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      yDragRef.current = { startY: evt.clientY, startZoom: yZoom };
+      return;
+    }
     const xs = g.xOf(rtStart);
     const xe = g.xOf(rtEnd);
     let handle: 'left' | 'right' | 'window' | null = null;
@@ -395,7 +445,14 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const cv = canvasRef.current;
     if (!g || !cv) return;
     const x = evt.clientX - cv.getBoundingClientRect().left;
-    if (!dragRef.current) {
+    if (!dragRef.current && !yDragRef.current) {
+      if (x < g.padL) {
+        cv.style.cursor = 'ns-resize';
+        setHoverYAxis(true);
+        setHoverInfo(null);
+        return;
+      }
+      setHoverYAxis(false);
       const xs = g.xOf(rtStart);
       const xe = g.xOf(rtEnd);
       cv.style.cursor =
@@ -428,13 +485,22 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         ref={canvasRef}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMoveHover}
-        onMouseLeave={() => setHoverInfo(null)}
+        onMouseLeave={() => {
+          setHoverInfo(null);
+          setHoverYAxis(false);
+        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
           setViewRange(rtRange);
+          setYZoom(1.0);
         }}
       />
-      {hoverInfo && (
+      {hoverYAxis && (
+        <div className="canvas-tooltip">
+          Y-axis {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Scroll or drag vertically to scale · Double-click to reset
+        </div>
+      )}
+      {!hoverYAxis && hoverInfo && (
         <div className="canvas-tooltip">
           RT {hoverInfo.rt.toFixed(2)}m · {formatSci(hoverInfo.inten)}
         </div>
@@ -446,9 +512,12 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
           onClick={(e) => {
             e.stopPropagation();
             setViewRange(rtRange);
+            setYZoom(1.0);
           }}
         >
-          Reset Zoom
+          {isYZoomed
+            ? `Y ${yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Reset`
+            : 'Reset Zoom'}
         </button>
       )}
     </div>

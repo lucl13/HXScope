@@ -364,3 +364,121 @@ def fit_deuterated_envelope(
         bimodal_low_d=b_low_d,
         bimodal_high_d=b_high_d,
     )
+
+
+def detect_isolated_interference_channels(
+    observed_intensities: np.ndarray,
+    natural_p0: np.ndarray,
+    max_exchangeable: int,
+    is_reference: bool = False,
+) -> list[int]:
+    """Identify physically unreachable or isolated 1-bin interference channels for auto-masking.
+
+    Preserves multi-bin bimodal (EX1) populations by requiring spikes to either:
+    1) lie beyond the peptide's physically reachable deuterium + natural isotope ceiling, or
+    2) be an isolated 1-bin narrow spike outside the main envelope island whose immediate
+       neighbors are both < 15% of its height (violating natural 13C doublet structure).
+    """
+    obs = np.maximum(np.asarray(observed_intensities, dtype=np.float64), 0.0)
+    p0 = np.maximum(np.asarray(natural_p0, dtype=np.float64), 0.0)
+    k_len = len(obs)
+    total = float(obs.sum())
+    if k_len < 4 or total <= 0.0:
+        return []
+
+    p0_sum = float(p0.sum())
+    if p0_sum > 0.0:
+        cdf = np.cumsum(p0 / p0_sum)
+        tail_idx = int(np.searchsorted(cdf, 0.995)) + 1
+    else:
+        tail_idx = 4
+    tail_idx = min(max(tail_idx, 3), max(len(p0), 4))
+
+    phys_max_k = tail_idx if is_reference else (max(0, int(max_exchangeable)) + tail_idx)
+
+    # Locate dominant peak inside physically valid range
+    valid_hi = min(k_len, phys_max_k + 1)
+    if valid_hi <= 0:
+        return []
+    peak_k = int(np.argmax(obs[:valid_hi]))
+    peak_max = float(obs[peak_k])
+    if peak_max <= 0.0:
+        return []
+
+    # Main contiguous envelope island around peak_k
+    valley_thresh = peak_max * 0.015
+    lo_k = peak_k
+    while lo_k > 0 and obs[lo_k - 1] >= valley_thresh:
+        lo_k -= 1
+    hi_k = peak_k
+    while hi_k < valid_hi - 1 and obs[hi_k + 1] >= valley_thresh:
+        hi_k += 1
+
+    masked: set[int] = set()
+    # Rule 1: physically unreachable high-m/z channels carrying non-trivial interference
+    for k in range(phys_max_k + 1, k_len):
+        if obs[k] > total * 0.004:
+            masked.add(k)
+
+    # Rule 2: isolated 1-bin narrow spikes separated from the main envelope island
+    for k in range(k_len):
+        if k in masked or (lo_k - 1 <= k <= hi_k + 1):
+            continue
+        if obs[k] <= peak_max * 0.02:
+            continue
+        left_v = float(obs[k - 1]) if k > 0 else 0.0
+        right_v = float(obs[k + 1]) if k < k_len - 1 else 0.0
+        if max(left_v, right_v) < obs[k] * 0.15:
+            masked.add(k)
+
+    masked.discard(peak_k)
+
+    # Rule 3 (Reference 0s spectra only): additive co-eluting interferent sitting directly on an
+    # expected natural isotope channel (e.g. M2 inflated 3x-5x above theoretical P0 ratio).
+    # Because interference is strictly additive, estimate true scale from the lower-ratio natural
+    # peaks and mask any channel whose excess exceeds 2.2x theoretical P0 AND materially lifts R2.
+    if is_reference and p0_sum > 0.0 and len(p0) >= 3:
+        template = np.zeros(k_len, dtype=np.float64)
+        n_copy = min(len(p0), k_len)
+        template[:n_copy] = p0[:n_copy] / p0_sum
+
+        core_nat = [k for k in range(min(4, n_copy)) if template[k] >= 0.05 and obs[k] > 0.0 and k not in masked]
+        if len(core_nat) >= 3:
+            ratios = sorted(float(obs[k] / template[k]) for k in core_nat)
+            # Second-lowest ratio resists both missing-peak zeros and single-channel additive spikes
+            scale_est = ratios[1] if len(ratios) >= 3 else ratios[0]
+            if scale_est > 0.0:
+                def _ref_r2(mask_set: set[int]) -> float:
+                    act = np.ones(k_len, dtype=bool)
+                    for m_k in mask_set:
+                        act[m_k] = False
+                    t_a = template[act]
+                    y_a = obs[act]
+                    den = float(np.dot(t_a, t_a))
+                    sc = max(0.0, float(np.dot(y_a, t_a) / den)) if den > 1e-12 else 0.0
+                    r2_v, _ = _goodness_of_fit(obs, sc * template, act)
+                    return r2_v
+
+                base_r2 = _ref_r2(masked)
+                if base_r2 < 0.92:
+                    # Check at most 1-2 severe additive outliers inside [0 .. phys_max_k]
+                    cand_outliers = []
+                    for k in range(min(k_len, phys_max_k + 1)):
+                        if k in masked:
+                            continue
+                        exp_v = scale_est * template[k]
+                        if obs[k] > max(2.2 * exp_v, 0.06 * scale_est):
+                            cand_outliers.append((obs[k] - exp_v, k))
+                    cand_outliers.sort(reverse=True)
+                    for _, k_bad in cand_outliers[:2]:
+                        # Always leave at least 2 active dominant natural channels
+                        rem_core = [c for c in core_nat if c != k_bad and c not in masked]
+                        if len(rem_core) < 2:
+                            continue
+                        trial = masked | {k_bad}
+                        new_r2 = _ref_r2(trial)
+                        if new_r2 >= base_r2 + 0.08:
+                            masked = trial
+                            base_r2 = new_r2
+
+    return sorted(masked)

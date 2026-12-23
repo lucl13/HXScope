@@ -12,6 +12,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from open_hde.io.hxms_import import load_hxms_to_project
 from open_hde.io.peptide_list import (
     DuplicatePolicy,
     PeptideColumnMapping,
@@ -82,6 +83,13 @@ class BuildProjectRequest(BaseModel):
     column_mapping: BuildColumnMappingPayload
     files: list[BuildFilePayload]
     config: BuildConfigPayload = Field(default_factory=BuildConfigPayload)
+    auto_open: bool = True
+
+
+class LoadHxmsRequest(BaseModel):
+    hxms_path: str
+    output_dir: Optional[str] = None
+    project_name: Optional[str] = None
     auto_open: bool = True
 
 
@@ -350,6 +358,58 @@ def build_import_router() -> APIRouter:
 
         job_state = jobs.submit(worker)
         return job_state.to_dict()
+
+    @router.post("/import/load-hxms")
+    def load_hxms_from_path(payload: LoadHxmsRequest, request: Request) -> dict:
+        hxms_p = Path(payload.hxms_path).expanduser().resolve()
+        if not hxms_p.is_file():
+            raise HTTPException(status_code=404, detail=f"HXMS file not found: {hxms_p}")
+
+        if payload.output_dir:
+            out_dir = Path(payload.output_dir).expanduser().resolve()
+        else:
+            out_dir = _UPLOAD_DIR / f"{hxms_p.stem}_{uuid.uuid4().hex[:6]}.hdxproj"
+
+        try:
+            summary = load_hxms_to_project(
+                hxms_p,
+                output_project_dir=out_dir,
+                project_name=payload.project_name or hxms_p.stem,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to load HXMS file: {exc}") from exc
+
+        if payload.auto_open:
+            request.app.state.session.open(summary["project_dir"])
+        return summary
+
+    @router.post("/import/upload-hxms")
+    async def upload_and_load_hxms(
+        request: Request,
+        file: UploadFile = File(...),
+        project_name: Optional[str] = Form(default=None),
+    ) -> dict:
+        suffix = Path(file.filename or "data.hxms").suffix or ".hxms"
+        stem = Path(file.filename or "hxms_project").stem
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "hxms_project"
+        dest_hxms = _UPLOAD_DIR / f"{uuid.uuid4().hex[:8]}_{safe_stem}{suffix}"
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded HXMS file is empty.")
+        dest_hxms.write_bytes(raw)
+
+        out_dir = _UPLOAD_DIR / f"{safe_stem}_{uuid.uuid4().hex[:6]}.hdxproj"
+        try:
+            summary = load_hxms_to_project(
+                dest_hxms,
+                output_project_dir=out_dir,
+                project_name=(project_name or "").strip() or safe_stem,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to parse HXMS file: {exc}") from exc
+
+        request.app.state.session.open(summary["project_dir"])
+        return summary
 
     @router.get("/jobs/{job_id}")
     def get_job_status(job_id: str, request: Request) -> dict:

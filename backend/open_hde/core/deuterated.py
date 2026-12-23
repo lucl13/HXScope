@@ -6,7 +6,11 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.fitting import fit_deuterated_envelope, fit_natural_envelope
+from open_hde.core.fitting import (
+    detect_isolated_interference_channels,
+    fit_deuterated_envelope,
+    fit_natural_envelope,
+)
 from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio, rt_interval_iou
 from open_hde.core.uptake import compute_raw_uptake
 from open_hde.core.xic import (
@@ -149,13 +153,19 @@ def analyze_deuterated_peptide(
         center = expected_rt if expected_rt is not None else float(sub_rts[int(np.argmax(sub_xic))])
         rt_s = max(float(rts[0]), center - 0.5 * ref_width)
         rt_e = min(float(rts[-1]), center + 0.5 * ref_width)
+        ch_sum, _, _ = sum_slice_in_rt_window(
+            slc, rt_s, rt_e, target=target, is_reference=False
+        )
+        auto_masked = detect_isolated_interference_channels(
+            ch_sum, p0, target.max_exchangeable, is_reference=False
+        )
         return evaluate_window_override(
             target=target,
             slc=slc,
             rt_start_min=rt_s,
             rt_end_min=rt_e,
             fit_mode=config.default_fit_mode,
-            masked_channels=[],
+            masked_channels=auto_masked,
             ref_result=ref_result,
             expected_rt_min=expected_rt,
             config=config,
@@ -170,13 +180,19 @@ def analyze_deuterated_peptide(
     max_area = max((c.area for c in candidates), default=1.0)
 
     for cand in candidates:
+        ch_cand, _, _ = sum_slice_in_rt_window(
+            slc, cand.rt_start_min, cand.rt_end_min, target=target, is_reference=False
+        )
+        auto_masked = detect_isolated_interference_channels(
+            ch_cand, p0, target.max_exchangeable, is_reference=False
+        )
         res, fit = evaluate_window_override(
             target=target,
             slc=slc,
             rt_start_min=cand.rt_start_min,
             rt_end_min=cand.rt_end_min,
             fit_mode=config.default_fit_mode,
-            masked_channels=[],
+            masked_channels=auto_masked,
             ref_result=ref_result,
             expected_rt_min=expected_rt,
             config=config,
@@ -225,7 +241,9 @@ def evaluate_window_override(
     hi = max(rt_start_min, rt_end_min)
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
 
-    ch_sum, al_sum, _ = sum_slice_in_rt_window(slc, lo, hi)
+    ch_sum, al_sum, _ = sum_slice_in_rt_window(
+        slc, lo, hi, target=target, is_reference=is_reference
+    )
     if is_reference:
         fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0, masked_channels=masked_channels)
     else:
@@ -275,11 +293,16 @@ def evaluate_window_override(
         uptake_da: Optional[float] = 0.0
         uptake_pct: Optional[float] = 0.0
     else:
-        ref_cent = (
-            ref_result.observed_centroid_mz
-            if (ref_result is not None and ref_result.observed_centroid_mz > 0)
-            else target.natural_centroid_mz
-        )
+        # Use fitted reference centroid when a core natural peak was masked or ref fit R2 is poor
+        # so an interferent on M0..M3 cannot bias every deuterated timepoint of this peptide.
+        if ref_result is not None and ref_result.observed_centroid_mz > 0:
+            has_core_ref_mask = any(k < len(p0) for k in ref_result.masked_channels)
+            if (has_core_ref_mask or ref_result.r2 < 0.70) and ref_result.fitted_centroid_mz > 0:
+                ref_cent = ref_result.fitted_centroid_mz
+            else:
+                ref_cent = ref_result.observed_centroid_mz
+        else:
+            ref_cent = target.natural_centroid_mz
         # Use fitted centroid for model fits, observed centroid for direct centroid mode
         sample_cent = fit.observed_centroid_mz if fit_mode == "centroid" else fit.fitted_centroid_mz
         uptake_da, uptake_pct = compute_raw_uptake(

@@ -119,6 +119,36 @@ def test_natural_reference_fit():
     assert fit.cosine == pytest.approx(1.0, abs=1e-6)
 
 
+def test_reference_ratio_anomaly_auto_masks_corrupted_m2():
+    from open_hde.core.fitting import detect_isolated_interference_channels
+
+    seq = "KFADEMAK"
+    charge = 2
+    p0 = natural_isotope_distribution(seq, charge)
+    mono = monoisotopic_mz(seq, charge)
+    mzs = mono + np.arange(len(p0) + 2) * (C13_SHIFT / charge)
+    obs = np.zeros(len(mzs))
+    obs[: len(p0)] = 5e5 * p0
+    # Inject strong co-eluting interferent directly on M2 (4.5x theoretical height)
+    obs[2] += 2.3e5
+
+    masked = detect_isolated_interference_channels(obs, p0, max_exchangeable_amides(seq), is_reference=True)
+    assert 2 in masked
+    fit = fit_natural_envelope(obs, mzs, p0, masked_channels=masked)
+    assert fit.r2 > 0.999
+
+
+def test_aliasing_ratio_handles_high_deuteration_fd_envelopes():
+    from open_hde.core.scoring import compute_aliasing_ratio
+
+    # Long FD peptide whose envelope shifted completely into M10..M16 (M0..M7 are zero)
+    ch = np.zeros(20, dtype=np.float64)
+    ch[10:17] = [2e5, 8e5, 1.8e6, 2.5e6, 1.9e6, 9e5, 3e5]
+    alias = np.full(8, 1e4, dtype=np.float64)
+    ratio = compute_aliasing_ratio(ch, alias)
+    assert ratio < 0.05
+
+
 def test_overdispersed_broadened_unimodal_and_baseline_snr():
     from open_hde.core.xic import estimate_xic_baseline_and_noise
 
@@ -154,3 +184,30 @@ def test_overdispersed_broadened_unimodal_and_baseline_snr():
     snr = (float(xic.max()) - base) / sigma
     assert 38000.0 < base < 42000.0
     assert snr > 20.0
+
+
+def test_detect_isolated_interference_masks_spikes_but_preserves_bimodal_ex1():
+    from open_hde.core.fitting import detect_isolated_interference_channels
+
+    # Case 1: 1-7 GSHMTQV (max 5 D) with an unreachable M10 interference spike
+    seq = "GSHMTQV"
+    p0 = natural_isotope_distribution(seq, 2)
+    n_exch = max_exchangeable_amides(seq)
+    obs = np.zeros(14, dtype=np.float64)
+    obs[: len(p0) + n_exch] = _convolve_template(p0, _binomial_pmf(n_exch, 0.55), len(p0) + n_exch)
+    obs[10] = 0.25  # physically unreachable interference spike
+    masked = detect_isolated_interference_channels(obs, p0, n_exch, is_reference=False)
+    assert 10 in masked
+    assert all(k not in masked for k in range(1, 6))
+
+    # Case 2: True Bimodal EX1 (20-aa peptide with two multi-bin populations) must NOT be masked
+    seq2 = "VHVDGVTYTFSNPEEAKKFA"
+    p0_2 = natural_isotope_distribution(seq2, 3)
+    n2 = max_exchangeable_amides(seq2)
+    k_len = n2 + len(p0_2) + 2
+    obs_ex1 = (
+        0.5 * _convolve_template(p0_2, _binomial_pmf(n2, 0.10), k_len)
+        + 0.5 * _convolve_template(p0_2, _binomial_pmf(n2, 0.80), k_len)
+    )
+    masked_ex1 = detect_isolated_interference_channels(obs_ex1, p0_2, n2, is_reference=False)
+    assert masked_ex1 == []

@@ -5,6 +5,7 @@ interface EnvelopeCanvasProps {
   envelope: EnvelopeData;
   mzRange: [number, number];
   refCentroidMz: number;
+  showPfnet?: boolean;
   theme: 'light' | 'dark';
   onToggleMaskChannel: (channelIdx: number) => void;
   onFocusRow: () => void;
@@ -12,14 +13,17 @@ interface EnvelopeCanvasProps {
 
 function formatSci(v: number): string {
   if (!Number.isFinite(v) || v <= 0) return '0';
-  if (v < 100 && v >= 1) return v.toFixed(0);
-  return v.toExponential(1).replace('e+', 'e');
+  if (v >= 1000) return v.toExponential(1).replace('e+', 'e');
+  if (v >= 1) return v.toFixed(0);
+  if (v >= 0.01) return v.toFixed(2);
+  return v.toExponential(1);
 }
 
 export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   envelope,
   mzRange,
   refCentroidMz,
+  showPfnet = true,
   theme,
   onToggleMaskChannel,
   onFocusRow,
@@ -27,25 +31,32 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewRange, setViewRange] = useState<[number, number]>(mzRange);
+  const [yZoom, setYZoom] = useState<number>(1.0);
   const [hoverCh, setHoverCh] = useState<number | null>(null);
+  const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
 
   useEffect(() => {
     setViewRange(mzRange);
+    setYZoom(1.0);
   }, [mzRange[0], mzRange[1]]);
 
-  const isZoomed =
+  const isXZoomed =
     Math.abs(viewRange[0] - mzRange[0]) > 0.05 || Math.abs(viewRange[1] - mzRange[1]) > 0.05;
+  const isYZoomed = Math.abs(yZoom - 1.0) > 0.02;
+  const isZoomed = isXZoomed || isYZoomed;
 
   const hitboxesRef = useRef<Array<{ k: number; x0: number; x1: number }>>([]);
+  const yDragRef = useRef<{ startY: number; startZoom: number; moved: boolean } | null>(null);
   const geomRef = useRef<{
+    padL: number;
     mzMin: number;
     mzMax: number;
     mzOf: (x: number) => number;
   } | null>(null);
-  const latestRangesRef = useRef({ mzRange, viewRange });
-  latestRangesRef.current = { mzRange, viewRange };
+  const latestRangesRef = useRef({ mzRange, viewRange, yZoom });
+  latestRangesRef.current = { mzRange, viewRange, yZoom };
 
-  // Wheel zoom around cursor m/z
+  // Wheel zoom: over Y-axis strip (x < padL) or Shift+Wheel zooms Y-axis; otherwise zooms X-axis
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -54,6 +65,11 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       if (!g) return;
       evt.preventDefault();
       const x = evt.clientX - cv.getBoundingClientRect().left;
+      if (evt.shiftKey || x < g.padL) {
+        const yFactor = evt.deltaY < 0 ? 1.32 : 1 / 1.32;
+        setYZoom((prev) => Math.max(0.2, Math.min(200.0, prev * yFactor)));
+        return;
+      }
       const anchorMz = g.mzOf(x);
       const [fullLo, fullHi] = latestRangesRef.current.mzRange;
       const [curLo, curHi] = latestRangesRef.current.viewRange;
@@ -76,6 +92,27 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     };
     cv.addEventListener('wheel', onWheel, { passive: false });
     return () => cv.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // Vertical drag on Y-axis strip to stretch/compress Y scale smoothly
+  useEffect(() => {
+    const onMove = (evt: MouseEvent) => {
+      const d = yDragRef.current;
+      if (!d) return;
+      const dy = d.startY - evt.clientY;
+      if (Math.abs(dy) > 2) d.moved = true;
+      const nextZoom = Math.max(0.2, Math.min(200.0, d.startZoom * Math.exp(dy * 0.015)));
+      setYZoom(nextZoom);
+    };
+    const onUp = () => {
+      yDragRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
   }, []);
 
   useEffect(() => {
@@ -105,6 +142,8 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       const orange = style.getPropertyValue('--orange').trim() || '#d19a66';
       const red = style.getPropertyValue('--red').trim() || '#d07277';
       const redSoft = style.getPropertyValue('--red-soft').trim() || 'rgba(208, 114, 119, 0.16)';
+      const purple = style.getPropertyValue('--purple').trim() || '#c678dd';
+      const surface = style.getPropertyValue('--surface').trim() || '#2f343e';
       const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.24)';
       const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.02)';
 
@@ -116,14 +155,68 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       const span = Math.max(0.5, mzMax - mzMin);
       const xOf = (mz: number) => pad.l + ((mz - mzMin) / span) * pw;
       const mzOf = (x: number) => mzMin + Math.max(0, Math.min(1, (x - pad.l) / pw)) * span;
-      geomRef.current = { mzMin, mzMax, mzOf };
+      geomRef.current = { padL: pad.l, mzMin, mzMax, mzOf };
 
       const mzs = envelope.isotope_mzs;
       const obs = envelope.observed_intensities;
       const fit = envelope.fitted_intensities;
-      const maxVal = Math.max(1e-6, ...obs, ...fit);
+      const showLocalFit = envelope.fit_mode !== 'centroid';
+      const pfnetInts =
+        showPfnet && envelope.pfnet && envelope.pfnet.intensities.length === mzs.length
+          ? envelope.pfnet.intensities
+          : null;
+
+      if (mzs.length === 0) {
+        geomRef.current = null;
+        hitboxesRef.current = [];
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 4]);
+        ctx.strokeRect(pad.l, pad.t + 6, Math.max(20, pw), Math.max(20, ph - 12));
+        ctx.setLineDash([]);
+        ctx.fillStyle = muted;
+        ctx.font = '500 11px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('No envelope bins', pad.l + pw / 2, pad.t + ph / 2 + 4);
+        return;
+      }
+
+      // Auto-scale Y strictly from UNMASKED visible channels (+ fit / PFNet) so giant masked
+      // interference spikes never crush the real peptide envelope flat against the baseline.
+      const maskedSet = new Set(envelope.masked_channels);
+      let unmaskedMax = 0;
+      for (let k = 0; k < mzs.length; k++) {
+        if (mzs[k] < mzMin - 0.3 || mzs[k] > mzMax + 0.3) continue;
+        if (!maskedSet.has(k)) {
+          const ov = obs[k] ?? 0;
+          if (ov > unmaskedMax) unmaskedMax = ov;
+        }
+        if (showLocalFit) {
+          const fv = fit[k] ?? 0;
+          if (fv > unmaskedMax) unmaskedMax = fv;
+        }
+        if (pfnetInts) {
+          const pv = pfnetInts[k] ?? 0;
+          if (pv > unmaskedMax) unmaskedMax = pv;
+        }
+      }
+      if (unmaskedMax <= 1e-6) {
+        // Fallback only if every visible channel is masked or zero
+        for (let k = 0; k < mzs.length; k++) {
+          const ov = obs[k] ?? 0;
+          if (ov > unmaskedMax) unmaskedMax = ov;
+        }
+      }
+      const autoMax = Math.max(1e-6, unmaskedMax);
+      const maxVal = autoMax / yZoom;
       const yMax = maxVal * 1.16;
       const yOf = (v: number) => pad.t + ph - (Math.max(0, v) / yMax) * ph;
+
+      // Subtle interactive highlight on Y-axis strip when hovering or Y-zoomed
+      if (hoverYAxis || isYZoomed) {
+        ctx.fillStyle = 'rgba(116, 173, 232, 0.08)';
+        ctx.fillRect(0, pad.t, pad.l - 2, ph);
+      }
 
       // Subtle gridlines at 50% and 100% of raw peak max
       ctx.strokeStyle = border;
@@ -174,8 +267,8 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Soft blue aura under fitted envelope
-      if (mzs.length > 1) {
+      // Soft blue aura under fitted envelope (omitted in pure centroid / HXMS-raw mode)
+      if (showLocalFit && mzs.length > 1) {
         const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ph);
         grad.addColorStop(0, fillTop);
         grad.addColorStop(1, fillBot);
@@ -203,7 +296,6 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       }
 
       // Observed isotope channel sticks & interactive click hitboxes
-      const maskedSet = new Set(envelope.masked_channels);
       const hits: Array<{ k: number; x0: number; x1: number }> = [];
       const visChannels = mzs.filter((m) => m >= mzMin && m <= mzMax).length;
       const bandW = Math.max(8, (pw / Math.max(4, visChannels + 1)) * 0.65);
@@ -220,11 +312,14 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
           ctx.fillStyle = redSoft;
           ctx.fillRect(x - bandW / 2, pad.t, bandW, ph);
         }
+        const obsVal = obs[k] ?? 0;
+        const isClipped = obsVal > yMax;
         const isAnomaly =
+          showLocalFit &&
           !maskedSet.has(k) &&
-          obs[k] > maxVal * 0.15 &&
+          obsVal > autoMax * 0.15 &&
           fit[k] !== undefined &&
-          obs[k] > fit[k] * 1.45;
+          obsVal > fit[k] * 1.45;
         ctx.strokeStyle = maskedSet.has(k)
           ? 'rgba(135, 138, 152, 0.45)'
           : isAnomaly
@@ -234,13 +329,24 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(x, pad.t + ph - 0.5);
-        ctx.lineTo(x, yOf(obs[k] ?? 0));
+        ctx.lineTo(x, isClipped ? pad.t + 5 : yOf(obsVal));
         ctx.stroke();
+
+        // Off-scale clip chevron so giant masked or Y-zoomed peaks remain clearly indicated
+        if (isClipped) {
+          ctx.fillStyle = maskedSet.has(k) ? red : orange;
+          ctx.beginPath();
+          ctx.moveTo(x, pad.t + 1);
+          ctx.lineTo(x - 3.5, pad.t + 6);
+          ctx.lineTo(x + 3.5, pad.t + 6);
+          ctx.closePath();
+          ctx.fill();
+        }
       }
       hitboxesRef.current = hits;
 
       // Fitted envelope smooth polyline + dots
-      if (mzs.length > 0) {
+      if (showLocalFit && mzs.length > 0) {
         ctx.strokeStyle = accent;
         ctx.lineWidth = 1.85;
         ctx.lineJoin = 'round';
@@ -260,6 +366,62 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
           ctx.arc(xOf(mzs[k]), yOf(fit[k]), 2.4, 0, Math.PI * 2);
           ctx.fill();
         }
+      }
+
+      // PFNet reconstructed isotopic envelope overlay (purple dashed curve + hollow rings)
+      if (pfnetInts && mzs.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = purple;
+        ctx.lineWidth = 1.95;
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        for (let k = 0; k < mzs.length; k++) {
+          const x = xOf(mzs[k]);
+          const y = yOf(pfnetInts[k] ?? 0);
+          if (k === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let k = 0; k < mzs.length; k++) {
+          if ((pfnetInts[k] ?? 0) < yMax * 0.015) continue;
+          const x = xOf(mzs[k]);
+          const y = yOf(pfnetInts[k]);
+          ctx.fillStyle = surface;
+          ctx.beginPath();
+          ctx.arc(x, y, 2.7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = purple;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(x, y, 2.7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // PFNet predicted centroid dashed marker + top hollow triangle
+        const pfCent = envelope.pfnet?.centroid_mz ?? 0;
+        if (pfCent >= mzMin && pfCent <= mzMax) {
+          const xp = xOf(pfCent);
+          ctx.strokeStyle = purple;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(xp, pad.t + 7);
+          ctx.lineTo(xp, pad.t + ph);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = purple;
+          ctx.beginPath();
+          ctx.moveTo(xp, pad.t + 6);
+          ctx.lineTo(xp - 3.5, pad.t);
+          ctx.lineTo(xp + 3.5, pad.t);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
       // Current active centroid vertical line + top triangle indicator
@@ -306,14 +468,29 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [envelope, viewRange, refCentroidMz, hoverCh, theme]);
+  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, hoverCh, hoverYAxis, isYZoomed, theme]);
+
+  const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    const cv = canvasRef.current;
+    const g = geomRef.current;
+    if (!cv || !g) return;
+    const x = evt.clientX - cv.getBoundingClientRect().left;
+    if (x < g.padL) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      onFocusRow();
+      yDragRef.current = { startY: evt.clientY, startZoom: yZoom, moved: false };
+    }
+  };
 
   const handleClick = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     evt.stopPropagation();
     onFocusRow();
     const cv = canvasRef.current;
+    const g = geomRef.current;
     if (!cv) return;
     const x = evt.clientX - cv.getBoundingClientRect().left;
+    if (g && x < g.padL) return;
     const hit = hitboxesRef.current.find((b) => x >= b.x0 && x <= b.x1);
     if (hit) {
       onToggleMaskChannel(hit.k);
@@ -322,8 +499,15 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
 
   const handleMouseMove = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;
+    const g = geomRef.current;
     if (!cv) return;
     const x = evt.clientX - cv.getBoundingClientRect().left;
+    if (g && x < g.padL) {
+      setHoverYAxis(true);
+      setHoverCh(null);
+      return;
+    }
+    setHoverYAxis(false);
     const hit = hitboxesRef.current.find((b) => x >= b.x0 && x <= b.x1);
     setHoverCh(hit ? hit.k : null);
   };
@@ -334,20 +518,35 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     <div ref={hostRef} className="canvas-host">
       <canvas
         ref={canvasRef}
-        style={{ cursor: hoverCh !== null ? 'pointer' : 'crosshair' }}
+        style={{ cursor: hoverYAxis ? 'ns-resize' : hoverCh !== null ? 'pointer' : 'crosshair' }}
+        onMouseDown={handleMouseDown}
         onClick={handleClick}
         onMouseMove={handleMouseMove}
-        onMouseLeave={() => setHoverCh(null)}
+        onMouseLeave={() => {
+          setHoverCh(null);
+          setHoverYAxis(false);
+        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
           setViewRange(mzRange);
+          setYZoom(1.0);
         }}
       />
-      {hoverCh !== null && hoverCh < envelope.isotope_mzs.length && (
+      {hoverYAxis && (
+        <div className="canvas-tooltip">
+          Y-axis {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Scroll or drag vertically to scale · Double-click to reset
+        </div>
+      )}
+      {!hoverYAxis && hoverCh !== null && hoverCh < envelope.isotope_mzs.length && (
         <div className="canvas-tooltip">
           M{hoverCh} · {envelope.isotope_mzs[hoverCh].toFixed(2)} m/z · Obs{' '}
-          {formatSci(envelope.observed_intensities[hoverCh])} · Fit{' '}
-          {formatSci(envelope.fitted_intensities[hoverCh])}
+          {formatSci(envelope.observed_intensities[hoverCh])}
+          {envelope.fit_mode !== 'centroid'
+            ? ` · Fit ${formatSci(envelope.fitted_intensities[hoverCh])}`
+            : ''}
+          {showPfnet && envelope.pfnet && hoverCh < envelope.pfnet.intensities.length
+            ? ` · PFNet ${formatSci(envelope.pfnet.intensities[hoverCh])}`
+            : ''}
           {hoverMasked ? ' [Masked]' : ''}
         </div>
       )}
@@ -358,9 +557,12 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
           onClick={(e) => {
             e.stopPropagation();
             setViewRange(mzRange);
+            setYZoom(1.0);
           }}
         >
-          Reset Zoom
+          {isYZoomed
+            ? `Y ${yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Reset`
+            : 'Reset Zoom'}
         </button>
       )}
     </div>

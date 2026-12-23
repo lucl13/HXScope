@@ -10,6 +10,11 @@ import numpy as np
 from scipy.signal import find_peaks, savgol_filter
 
 from open_hde.core.chemistry import isotope_channel_mzs
+from open_hde.core.peak_picking import (
+    PROFILE_GRID_LEN,
+    deconvolve_profile_envelope,
+    extract_scan_local_profiles,
+)
 from open_hde.io.ms_reader import MS2Trigger, ScanRecord, iter_scans
 from open_hde.models import PeptideTarget
 
@@ -29,6 +34,9 @@ class PeptideSlice:
     raw_offsets: np.ndarray  # int32[T + 1]
     raw_mz: np.ndarray  # float32[N]
     raw_intensity: np.ndarray  # float32[N]
+    # Optional 2D local profile grids [T, K, P] for sum-first multi-Gaussian peak deconvolution
+    profile_grids: Optional[np.ndarray] = None  # float32[T, K, P]
+    is_centroided: bool = True
 
 
 @dataclass
@@ -99,7 +107,7 @@ def _extract_channel_values(
             # Sum all centroid peaks inside +/- ppm (usually 1 peak)
             out[idx] = float(seg.sum())
         else:
-            # Profile spectrum: integrate area or peak height cleanly via sum
+            # Profile spectrum: raw integration inside +/- ppm (replaced when sum-first peak picking is enabled)
             out[idx] = float(seg.sum())
     return out
 
@@ -131,6 +139,7 @@ def extract_slices_single_pass(
     rts_acc: dict[int, list[float]] = {}
     ch_acc: dict[int, list[np.ndarray]] = {}
     al_acc: dict[int, list[np.ndarray]] = {}
+    prof_acc: dict[int, list[np.ndarray]] = {}
     raw_mz_acc: dict[int, list[np.ndarray]] = {}
     raw_int_acc: dict[int, list[np.ndarray]] = {}
     raw_counts_acc: dict[int, list[int]] = {}
@@ -150,6 +159,7 @@ def extract_slices_single_pass(
         rts_acc[pid] = []
         ch_acc[pid] = []
         al_acc[pid] = []
+        prof_acc[pid] = []
         raw_mz_acc[pid] = []
         raw_int_acc[pid] = []
         raw_counts_acc[pid] = []
@@ -214,19 +224,32 @@ def extract_slices_single_pass(
             if n_pts == 0:
                 ch_acc[pid].append(np.zeros(len(channel_map[pid]), dtype=np.float32))
                 al_acc[pid].append(np.zeros(len(alias_map[pid]), dtype=np.float32))
+                if not scan.is_centroided:
+                    prof_acc[pid].append(
+                        np.zeros((len(channel_map[pid]), PROFILE_GRID_LEN), dtype=np.float32)
+                    )
                 raw_counts_acc[pid].append(0)
                 continue
 
-            ch_acc[pid].append(
-                _extract_channel_values(
-                    mz, inten, channel_map[pid], ppm_tolerance, scan.is_centroided
+            if scan.is_centroided:
+                ch_acc[pid].append(
+                    _extract_channel_values(
+                        mz, inten, channel_map[pid], ppm_tolerance, True
+                    )
                 )
-            )
-            al_acc[pid].append(
-                _extract_channel_values(
-                    mz, inten, alias_map[pid], ppm_tolerance, scan.is_centroided
+                al_acc[pid].append(
+                    _extract_channel_values(
+                        mz, inten, alias_map[pid], ppm_tolerance, True
+                    )
                 )
-            )
+            else:
+                prof_grid, xic_vals = extract_scan_local_profiles(
+                    mz, inten, channel_map[pid]
+                )
+                _, alias_vals = extract_scan_local_profiles(mz, inten, alias_map[pid])
+                prof_acc[pid].append(prof_grid)
+                ch_acc[pid].append(xic_vals)
+                al_acc[pid].append(alias_vals)
 
             if capture_raw_window and (bounded or ms1_count <= 4000):
                 mz_lo, mz_hi = mz_bounds[pid]
@@ -252,6 +275,12 @@ def extract_slices_single_pass(
             else:
                 raw_counts_acc[pid].append(0)
 
+    file_is_centroided = (
+        sum(centroid_votes) >= len(centroid_votes) / 2.0
+        if centroid_votes
+        else True
+    )
+
     slices: dict[int, PeptideSlice] = {}
     for t in targets:
         pid = t.peptide_id
@@ -272,6 +301,12 @@ def extract_slices_single_pass(
             else:
                 raw_mz = np.empty(0, dtype=np.float32)
                 raw_int = np.empty(0, dtype=np.float32)
+            if not file_is_centroided and len(prof_acc[pid]) == n_scans:
+                prof_tensor: Optional[np.ndarray] = np.stack(prof_acc[pid], axis=0).astype(
+                    np.float32, copy=False
+                )
+            else:
+                prof_tensor = None
         else:
             scan_rts = np.empty(0, dtype=np.float32)
             ch_mat = np.empty((0, k_ch), dtype=np.float32)
@@ -279,6 +314,11 @@ def extract_slices_single_pass(
             offsets = np.zeros(1, dtype=np.int32)
             raw_mz = np.empty(0, dtype=np.float32)
             raw_int = np.empty(0, dtype=np.float32)
+            prof_tensor = (
+                np.empty((0, k_ch, PROFILE_GRID_LEN), dtype=np.float32)
+                if not file_is_centroided
+                else None
+            )
 
         slices[pid] = PeptideSlice(
             peptide_id=pid,
@@ -291,6 +331,8 @@ def extract_slices_single_pass(
             raw_offsets=offsets,
             raw_mz=raw_mz,
             raw_intensity=raw_int,
+            profile_grids=prof_tensor,
+            is_centroided=file_is_centroided,
         )
 
     file_stats = {
@@ -298,11 +340,7 @@ def extract_slices_single_pass(
         "ms2_count": ms2_count,
         "rt_min_start": 0.0 if rt_start_file == float("inf") else rt_start_file,
         "rt_min_end": 0.0 if rt_end_file == float("-inf") else rt_end_file,
-        "is_centroided": (
-            sum(centroid_votes) >= len(centroid_votes) / 2.0
-            if centroid_votes
-            else True
-        ),
+        "is_centroided": file_is_centroided,
     }
     return slices, ms2_triggers, file_stats
 
@@ -316,6 +354,14 @@ def trim_slice_to_rt_window(
     mask = (slc.scan_rts >= rt_lo) & (slc.scan_rts <= rt_hi)
     idx = np.where(mask)[0]
     if len(idx) == 0:
+        empty_prof = (
+            np.empty(
+                (0, slc.profile_grids.shape[1], slc.profile_grids.shape[2]),
+                dtype=np.float32,
+            )
+            if slc.profile_grids is not None
+            else None
+        )
         return PeptideSlice(
             peptide_id=slc.peptide_id,
             file_id=slc.file_id,
@@ -327,12 +373,19 @@ def trim_slice_to_rt_window(
             raw_offsets=np.zeros(1, dtype=np.int32),
             raw_mz=np.empty(0, dtype=np.float32),
             raw_intensity=np.empty(0, dtype=np.float32),
+            profile_grids=empty_prof,
+            is_centroided=slc.is_centroided,
         )
     i0 = int(idx[0])
     i1 = int(idx[-1]) + 1
     r0 = int(slc.raw_offsets[i0])
     r1 = int(slc.raw_offsets[i1])
     new_offsets = slc.raw_offsets[i0 : i1 + 1] - r0
+    trimmed_prof = (
+        slc.profile_grids[i0:i1].copy()
+        if (slc.profile_grids is not None and len(slc.profile_grids) >= i1)
+        else None
+    )
     return PeptideSlice(
         peptide_id=slc.peptide_id,
         file_id=slc.file_id,
@@ -344,13 +397,25 @@ def trim_slice_to_rt_window(
         raw_offsets=new_offsets.astype(np.int32, copy=True),
         raw_mz=slc.raw_mz[r0:r1].copy(),
         raw_intensity=slc.raw_intensity[r0:r1].copy(),
+        profile_grids=trimmed_prof,
+        is_centroided=slc.is_centroided,
     )
 
 
 def sum_slice_in_rt_window(
-    slc: PeptideSlice, rt_start: float, rt_end: float
+    slc: PeptideSlice,
+    rt_start: float,
+    rt_end: float,
+    target: Optional[PeptideTarget] = None,
+    is_reference: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Sum channel and aliasing intensities across all scans inside [rt_start, rt_end]."""
+    """Integrate channel and aliasing intensities across all scans inside [rt_start, rt_end].
+
+    When 2D local profile grids are available on a profile-mode MS1 slice, sums the raw
+    local profiles across the RT window first and runs true multi-Gaussian peak deconvolution
+    with outer-flank baseline removal and 13C/2H mass-defect calibration. Falls back cleanly
+    to summed channel intensities on centroided or legacy v1 slices.
+    """
     if len(slc.scan_rts) == 0:
         return (
             np.zeros(len(slc.isotope_mzs), dtype=np.float64),
@@ -367,7 +432,32 @@ def sum_slice_in_rt_window(
             np.zeros(slc.aliasing_intensities.shape[1], dtype=np.float64),
             0,
         )
-    ch_sum = slc.channel_intensities[mask].sum(axis=0, dtype=np.float64)
+
+    if (
+        slc.profile_grids is not None
+        and not slc.is_centroided
+        and slc.profile_grids.ndim == 3
+        and slc.profile_grids.shape[0] == len(slc.scan_rts)
+        and slc.profile_grids.shape[2] == PROFILE_GRID_LEN
+    ):
+        summed_profs = slc.profile_grids[mask].sum(axis=0, dtype=np.float64)
+        max_exch = target.max_exchangeable if target is not None else None
+        p0 = (
+            np.asarray(target.natural_envelope, dtype=np.float64)
+            if (target is not None and target.natural_envelope)
+            else None
+        )
+        ch_sum, _ = deconvolve_profile_envelope(
+            summed_profs,
+            slc.isotope_mzs,
+            charge=slc.charge,
+            max_exchangeable=max_exch,
+            natural_p0=p0,
+            is_reference=is_reference,
+        )
+    else:
+        ch_sum = slc.channel_intensities[mask].sum(axis=0, dtype=np.float64)
+
     al_sum = slc.aliasing_intensities[mask].sum(axis=0, dtype=np.float64)
     return ch_sum, al_sum, n_scans
 
@@ -494,7 +584,8 @@ def find_xic_peaks(
         apex_h = float(y_smooth[p_idx])
         apex_rt = float(rts[p_idx])
         net_apex = max(0.0, apex_h - baseline)
-        thresh = baseline + max(net_apex * 0.10, noise_sigma)
+        # Integrate the core peak region (~30% net height, near FWHM) to avoid flank co-elution
+        thresh = baseline + max(net_apex * 0.30, noise_sigma)
 
         # Walk left to valley or threshold
         left = int(p_idx)

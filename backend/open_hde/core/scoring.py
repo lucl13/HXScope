@@ -25,15 +25,19 @@ def rt_interval_iou(
 def compute_aliasing_ratio(
     channel_sums: np.ndarray, aliasing_sums: np.ndarray
 ) -> float:
-    """Ratio of half-integer inter-peak intensity to main isotope envelope intensity."""
-    main_max = float(np.max(channel_sums)) if len(channel_sums) > 0 else 0.0
-    if main_max <= 1e-12 or len(aliasing_sums) == 0:
+    """Ratio of half-integer inter-peak intensity to total main isotope envelope intensity.
+
+    Uses the full envelope sum (not only M0..M7) so heavily deuterated and FD envelopes
+    whose signal shifts into M8..M24 are never falsely penalized for empty low-m/z channels.
+    """
+    if len(channel_sums) == 0 or len(aliasing_sums) == 0:
         return 0.0
-    # Compare strong inter-peak signals against top main isotope channels
-    main_sum = float(np.sum(channel_sums[: len(aliasing_sums)]))
+    main_sum = float(np.sum(np.maximum(channel_sums, 0.0)))
     if main_sum <= 1e-12:
         return 0.0
-    return float(np.sum(aliasing_sums) / main_sum)
+    # Scale by channel coverage only when aliasing probes a subset of channels
+    alias_sum = float(np.sum(np.maximum(aliasing_sums, 0.0)))
+    return float(alias_sum / main_sum)
 
 
 def assign_confidence(

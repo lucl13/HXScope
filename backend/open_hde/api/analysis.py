@@ -15,6 +15,12 @@ from pydantic import BaseModel, Field
 
 from open_hde.core.deuterated import evaluate_window_override
 from open_hde.core.fitting import fit_deuterated_envelope, fit_natural_envelope
+from open_hde.core.pfnet_runner import (
+    predict_pfnet_uptake_curve,
+    reconstruct_pfnet_envelope,
+    resolve_pfnet_environment,
+    summarize_pfnet_result,
+)
 from open_hde.core.uptake import build_raw_uptake_series, compute_raw_uptake
 from open_hde.io.hxms_export import HxmsExportOptions, build_hxms_text
 from open_hde.core.xic import (
@@ -155,7 +161,7 @@ def _find_linked_fd_centroid(
 def _xic_for_slice(
     target: PeptideTarget, slc: Optional[PeptideSlice], is_reference: bool
 ) -> tuple[list[float], list[float]]:
-    if slc is None or len(slc.scan_rts) == 0:
+    if slc is None or len(slc.scan_rts) <= 1:
         return [], []
     if is_reference:
         p0 = target.natural_envelope
@@ -166,12 +172,47 @@ def _xic_for_slice(
     return [float(x) for x in slc.scan_rts], [float(v) for v in y]
 
 
+def _resolve_target_coords(
+    target: PeptideTarget, protein_sequence: str
+) -> Optional[tuple[int, int]]:
+    if target.start is not None and target.end is not None and target.start >= 1 and target.end >= target.start:
+        return int(target.start), int(target.end)
+    if protein_sequence:
+        idx = protein_sequence.upper().find(target.sequence.upper())
+        if idx >= 0:
+            return idx + 1, idx + len(target.sequence)
+    return None
+
+
+def _normalized_t0_from_slice(
+    target: PeptideTarget, slc: Optional[PeptideSlice], ref_m: Optional[MeasurementResult]
+) -> np.ndarray:
+    if slc is not None and ref_m is not None and len(slc.isotope_mzs) > 0:
+        ch_sum, _, _ = sum_slice_in_rt_window(
+            slc, ref_m.rt_start_min, ref_m.rt_end_min, target=target, is_reference=True
+        )
+        obs = np.maximum(np.asarray(ch_sum, dtype=np.float64), 0.0)
+        for ch in ref_m.masked_channels:
+            if 0 <= ch < len(obs):
+                obs[ch] = 0.0
+        s = float(obs.sum())
+        if s > 0.0:
+            return obs / s
+    p0 = np.maximum(np.asarray(target.natural_envelope, dtype=np.float64), 0.0)
+    s0 = float(p0.sum())
+    return (p0 / s0) if s0 > 0.0 else p0
+
+
 def _envelope_payload(
     target: PeptideTarget,
     slc: Optional[PeptideSlice],
     meas: MeasurementResult,
     is_reference: bool,
     include_raw_spectrum: bool = True,
+    pfnet_result: Optional[dict] = None,
+    protein_sequence: str = "",
+    file_spec: Optional[MSFileSpec] = None,
+    t0_env: Optional[np.ndarray] = None,
 ) -> dict:
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
     if slc is None or len(slc.isotope_mzs) == 0:
@@ -191,10 +232,13 @@ def _envelope_payload(
             "bimodal_low_d": None,
             "bimodal_high_d": None,
             "bimodal_high_fraction": None,
+            "pfnet": None,
         }
 
-    ch_sum, _, _ = sum_slice_in_rt_window(slc, meas.rt_start_min, meas.rt_end_min)
-    if is_reference:
+    ch_sum, _, _ = sum_slice_in_rt_window(
+        slc, meas.rt_start_min, meas.rt_end_min, target=target, is_reference=is_reference
+    )
+    if is_reference and meas.fit_mode != "centroid":
         fit: EnvelopeFitResult = fit_natural_envelope(
             ch_sum, slc.isotope_mzs, p0, masked_channels=meas.masked_channels
         )
@@ -221,6 +265,29 @@ def _envelope_payload(
         raw_mz = [float(x) for x in rmz]
         raw_int = [float(x) for x in rint]
 
+    pfnet_overlay = None
+    if (
+        isinstance(pfnet_result, dict)
+        and pfnet_result.get("log_kex")
+        and meas.confidence != "excluded"
+        and file_spec is not None
+        and file_spec.role == "deuterated"
+        and file_spec.timepoint_sec > 0.0
+    ):
+        coords = _resolve_target_coords(target, protein_sequence)
+        if coords is not None:
+            pfnet_overlay = reconstruct_pfnet_envelope(
+                start_pos=coords[0],
+                end_pos=coords[1],
+                time_sec=float(file_spec.timepoint_sec),
+                t0_env=(t0_env if t0_env is not None else p0),
+                isotope_mzs=slc.isotope_mzs,
+                obs_intensities=ch_sum,
+                masked_channels=meas.masked_channels,
+                pfnet_result=pfnet_result,
+                obs_uptake_da=meas.uptake_da,
+            )
+
     return {
         "fit_mode": fit.fit_mode,
         "isotope_mzs": fit.isotope_mzs,
@@ -237,6 +304,7 @@ def _envelope_payload(
         "bimodal_low_d": fit.bimodal_low_d,
         "bimodal_high_d": fit.bimodal_high_d,
         "bimodal_high_fraction": fit.bimodal_high_fraction,
+        "pfnet": pfnet_overlay,
     }
 
 
@@ -256,11 +324,23 @@ def _build_peptide_detail(
     present_files = [f for f in files if f.file_id in meas_by_fid]
     slices = slice_store.read_peptide_across_files(peptide_id, [f.file_id for f in present_files])
 
-    # Pre-compute reference XIC traces by file_id
+    # Pre-compute reference XIC traces and normalized t0 envelopes by file_id
+    peptide_qc, peptide_qc_manual = derive_peptide_qc(target, measurements, files_by_id)
+    raw_pfnet_result = db.get_meta("pfnet_result")
+    pfnet_result = (
+        raw_pfnet_result
+        if (isinstance(raw_pfnet_result, dict) and peptide_qc != "excluded")
+        else None
+    )
+    protein_seq = str(db.get_meta("protein_sequence") or "")
     ref_xic_cache: dict[int, tuple[list[float], list[float]]] = {}
+    ref_t0_cache: dict[int, np.ndarray] = {}
     for f in present_files:
         if f.role == "reference":
             ref_xic_cache[f.file_id] = _xic_for_slice(target, slices.get(f.file_id), is_reference=True)
+            ref_t0_cache[f.file_id] = _normalized_t0_from_slice(
+                target, slices.get(f.file_id), meas_by_fid.get(f.file_id)
+            )
 
     def _compute_group_rt_range(group_files: list[MSFileSpec]) -> list[float]:
         anchor_rts: list[float] = []
@@ -325,8 +405,8 @@ def _build_peptide_detail(
     rows: list[dict] = []
     ref_centroid_mz = target.natural_centroid_mz
     ref_apex_rt: Optional[float] = None
-    fd_uptake_da: Optional[float] = None
-    fd_uptake_pct: Optional[float] = None
+    fd_das: list[float] = []
+    fd_pcts: list[float] = []
 
     for f in present_files:
         m = meas_by_fid.get(f.file_id)
@@ -338,8 +418,9 @@ def _build_peptide_detail(
             ref_centroid_mz = m.observed_centroid_mz
             ref_apex_rt = m.apex_rt_min
         if f.role == "fully_deuterated" and m.confidence != "excluded" and m.uptake_da is not None:
-            fd_uptake_da = m.uptake_da
-            fd_uptake_pct = m.uptake_pct
+            fd_das.append(float(m.uptake_da))
+            if m.uptake_pct is not None:
+                fd_pcts.append(float(m.uptake_pct))
 
         xic_rts, xic_int = _xic_for_slice(target, slc, is_reference=is_ref)
         ref_file, ref_m = _find_linked_reference(f, present_files, meas_by_fid)
@@ -358,7 +439,22 @@ def _build_peptide_detail(
         )
         row_input_rt = m.expected_rt_min if is_ref else None
 
-        env = _envelope_payload(target, slc, m, is_reference=is_ref, include_raw_spectrum=True)
+        row_t0_env = (
+            ref_t0_cache.get(ref_file.file_id)
+            if (ref_file is not None and not is_ref)
+            else None
+        )
+        env = _envelope_payload(
+            target,
+            slc,
+            m,
+            is_reference=is_ref,
+            include_raw_spectrum=True,
+            pfnet_result=pfnet_result if isinstance(pfnet_result, dict) else None,
+            protein_sequence=protein_seq,
+            file_spec=f,
+            t0_env=row_t0_env,
+        )
         rows.append(
             {
                 "file": dataclasses.asdict(f),
@@ -378,18 +474,66 @@ def _build_peptide_detail(
             }
         )
 
+    fd_uptake_da = float(np.mean(fd_das)) if fd_das else None
+    fd_uptake_pct = float(np.mean(fd_pcts)) if fd_pcts else None
+
     raw_pts, raw_summaries = build_raw_uptake_series(
         measurements, files_by_id, include_low_confidence=True
     )
-    peptide_qc, peptide_qc_manual = derive_peptide_qc(target, measurements, files_by_id)
+
+    project_finite_ts = [
+        float(f.timepoint_sec)
+        for f in files
+        if f.role == "deuterated" and f.timepoint_sec > 0
+    ]
+    project_time_range = (
+        [min(project_finite_ts), max(project_finite_ts)] if project_finite_ts else None
+    )
+
+    pfnet_curve: list[dict] = []
+    row_aes: list[float] = []
+    if isinstance(pfnet_result, dict) and pfnet_result.get("log_kex"):
+        coords = _resolve_target_coords(target, protein_seq)
+        finite_ts = (
+            project_finite_ts
+            if project_finite_ts
+            else [p.timepoint_sec for p in raw_pts if p.role == "deuterated" and p.timepoint_sec > 0]
+        )
+        if coords is not None:
+            t_lo = max(1.0, min(finite_ts) * 0.6) if finite_ts else 10.0
+            t_hi = max(max(finite_ts) * 1.5, t_lo * 10.0) if finite_ts else 60000.0
+            pfnet_curve = predict_pfnet_uptake_curve(
+                coords[0], coords[1], pfnet_result, t_min=t_lo, t_max=t_hi
+            )
+        allowed_confs = set(
+            (pfnet_result.get("options") or {}).get("include_confidences")
+            or ["high", "medium", "low"]
+        )
+        for r in rows:
+            pf_obj = r["envelope"].get("pfnet")
+            r_conf = r["measurement"]["confidence"]
+            if (
+                pf_obj is not None
+                and pf_obj.get("ae") is not None
+                and r_conf != "excluded"
+                and r_conf in allowed_confs
+            ):
+                row_aes.append(float(pf_obj["ae"]))
+
+    pfnet_mean_ae = round(float(np.mean(row_aes)), 4) if row_aes else None
+    pfnet_max_ae = round(float(np.max(row_aes)), 4) if row_aes else None
 
     return {
         "peptide": dataclasses.asdict(target),
         "peptide_qc": peptide_qc,
         "peptide_qc_manual": peptide_qc_manual,
+        "pfnet_mean_ae": pfnet_mean_ae,
+        "pfnet_max_ae": pfnet_max_ae,
+        "pfnet_summary": summarize_pfnet_result(raw_pfnet_result),
         "config": dataclasses.asdict(cfg),
         "shared_rt_range": [float(shared_rt_min), float(shared_rt_max)],
         "shared_mz_range": [float(shared_mz_min), float(shared_mz_max)],
+        "project_time_range": project_time_range,
         "ref_centroid_mz": float(ref_centroid_mz),
         "ref_apex_rt": ref_apex_rt,
         "input_rt_min": target.input_rt_min,
@@ -400,6 +544,7 @@ def _build_peptide_detail(
         "raw_uptake": {
             "points": [dataclasses.asdict(p) for p in raw_pts],
             "summaries": [dataclasses.asdict(s) for s in raw_summaries],
+            "pfnet_curve": pfnet_curve,
         },
         "confidence_counts": db.confidence_summary(),
     }
@@ -470,6 +615,13 @@ def build_analysis_router() -> APIRouter:
             peptides = db.list_peptides()
             all_meas = db.get_all_measurements()
             meas_by_key = {(m.peptide_id, m.file_id): m for m in all_meas}
+            pfnet_result = db.get_meta("pfnet_result")
+            pfnet_ae_map = (
+                pfnet_result.get("peptide_ae", {})
+                if isinstance(pfnet_result, dict)
+                else {}
+            )
+            _, pfnet_py = resolve_pfnet_environment()
 
             peptide_items = []
             for p in peptides:
@@ -493,6 +645,7 @@ def build_analysis_router() -> APIRouter:
                         }
                     )
                 pep_qc, pep_qc_manual = derive_peptide_qc(p, pep_meas, files_by_id)
+                ae_info = pfnet_ae_map.get(str(p.peptide_id)) or {}
                 peptide_items.append(
                     {
                         "peptide_id": p.peptide_id,
@@ -504,6 +657,8 @@ def build_analysis_router() -> APIRouter:
                         "monoisotopic_mz": p.monoisotopic_mz,
                         "peptide_qc": pep_qc,
                         "peptide_qc_manual": pep_qc_manual,
+                        "pfnet_mean_ae": ae_info.get("mean_ae"),
+                        "pfnet_max_ae": ae_info.get("max_ae"),
                         "statuses": statuses,
                     }
                 )
@@ -515,6 +670,8 @@ def build_analysis_router() -> APIRouter:
                 "protein_name": db.get_meta("protein_name"),
                 "config": dataclasses.asdict(db.load_config()),
                 "confidence_counts": db.confidence_summary(),
+                "pfnet_available": pfnet_py is not None and pfnet_py.exists(),
+                "pfnet_summary": summarize_pfnet_result(pfnet_result),
                 "files": [
                     {**dataclasses.asdict(f), "label": file_labels.get(f.file_id, _format_tp_label(f))}
                     for f in files
@@ -611,8 +768,26 @@ def build_analysis_router() -> APIRouter:
             raw_pts, raw_summaries = build_raw_uptake_series(
                 list(meas_by_fid.values()), files_by_id, include_low_confidence=True
             )
+            pfnet_result = db.get_meta("pfnet_result")
+            protein_seq = str(db.get_meta("protein_sequence") or "")
+            ref_file, _ = _find_linked_reference(file_spec, files, meas_by_fid)
+            t0_env = (
+                _normalized_t0_from_slice(
+                    target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
+                )
+                if (ref_file is not None and not is_ref)
+                else None
+            )
             env = _envelope_payload(
-                target, slc, new_m, is_reference=is_ref, include_raw_spectrum=False
+                target,
+                slc,
+                new_m,
+                is_reference=is_ref,
+                include_raw_spectrum=False,
+                pfnet_result=pfnet_result if isinstance(pfnet_result, dict) else None,
+                protein_sequence=protein_seq,
+                file_spec=file_spec,
+                t0_env=t0_env,
             )
             return {
                 "preview": True,
@@ -756,7 +931,7 @@ def build_analysis_router() -> APIRouter:
         temperature_k: float = 293.15,
         ph_read: float = 6.17,
         d2o_saturation: Optional[float] = None,
-        include_confidences: str = "high,medium",
+        include_confidences: str = "high,medium,low",
         respect_peptide_qc: bool = True,
         envelope_source: Literal["observed", "fitted"] = "observed",
     ) -> StreamingResponse:
@@ -771,7 +946,7 @@ def build_analysis_router() -> APIRouter:
             c.strip().lower()
             for c in include_confidences.split(",")
             if c.strip().lower() in valid_levels
-        ) or ("high", "medium")
+        ) or ("high", "medium", "low")
 
         opts = HxmsExportOptions(
             protein_name=protein_name,

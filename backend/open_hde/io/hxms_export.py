@@ -14,7 +14,9 @@ from typing import Literal, Optional
 
 import numpy as np
 
+from open_hde.core.chemistry import DEUTERIUM_SHIFT
 from open_hde.core.fitting import fit_deuterated_envelope, fit_natural_envelope
+from open_hde.core.isotopes import C13_SHIFT
 from open_hde.core.xic import sum_slice_in_rt_window
 from open_hde.models import ConfidenceLevel, MSFileSpec, MeasurementResult, PeptideTarget
 from open_hde.storage.project_db import ProjectDB, derive_peptide_qc
@@ -30,7 +32,7 @@ class HxmsExportOptions:
     temperature_k: float = 293.15
     ph_read: float = 6.17
     d2o_saturation: Optional[float] = None
-    include_confidences: tuple[ConfidenceLevel, ...] = ("high", "medium")
+    include_confidences: tuple[ConfidenceLevel, ...] = ("high", "medium", "low")
     respect_peptide_qc: bool = True
     include_peptide_qcs: tuple[ConfidenceLevel, ...] = ("high", "medium", "low")
     envelope_source: Literal["observed", "fitted"] = "observed"
@@ -77,7 +79,9 @@ def _compute_normalized_envelope(
             return [float(v / s) for v in p0] if s > 0 else []
         return []
 
-    ch_sum, _, _ = sum_slice_in_rt_window(slc, meas.rt_start_min, meas.rt_end_min)
+    ch_sum, _, _ = sum_slice_in_rt_window(
+        slc, meas.rt_start_min, meas.rt_end_min, target=target, is_reference=is_reference
+    )
     obs = np.maximum(np.asarray(ch_sum, dtype=np.float64), 0.0)
 
     if envelope_source == "fitted":
@@ -95,9 +99,31 @@ def _compute_normalized_envelope(
         arr = np.maximum(np.asarray(fit.fitted_intensities, dtype=np.float64), 0.0)
     else:
         arr = obs.copy()
-        for ch_idx in meas.masked_channels:
-            if 0 <= ch_idx < len(arr):
-                arr[ch_idx] = 0.0
+        has_core_ref_mask = is_reference and any(k < len(p0) for k in meas.masked_channels)
+        if is_reference and (has_core_ref_mask or meas.r2 < 0.70):
+            # Reconstruct masked/corrupted core natural reference peaks from theoretical P0
+            fit_ref = fit_natural_envelope(obs, slc.isotope_mzs, p0, masked_channels=meas.masked_channels)
+            arr = np.maximum(np.asarray(fit_ref.fitted_intensities, dtype=np.float64), 0.0)
+        else:
+            for ch_idx in meas.masked_channels:
+                if 0 <= ch_idx < len(arr):
+                    arr[ch_idx] = 0.0
+        # Zero sub-0.2% baseline fuzz strictly outside the main contiguous envelope island
+        arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+        tot_pre = float(np.sum(arr))
+        if tot_pre > 0.0 and len(arr) >= 4:
+            peak_k = int(np.argmax(arr))
+            valley = float(arr[peak_k]) * 0.015
+            lo_k = peak_k
+            while lo_k > 0 and arr[lo_k - 1] >= valley:
+                lo_k -= 1
+            hi_k = peak_k
+            while hi_k < len(arr) - 1 and arr[hi_k + 1] >= valley:
+                hi_k += 1
+            for k in range(len(arr)):
+                if k < lo_k - 1 or k > hi_k + 1:
+                    if arr[k] < tot_pre * 0.004:
+                        arr[k] = 0.0
 
     # Trim trailing NaN/Inf safely
     arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
@@ -172,6 +198,14 @@ def build_hxms_text(
 
     # Collect eligible rows ordered by rep -> role -> timepoint -> start -> end -> charge
     candidates: list[tuple[tuple, PeptideTarget, MSFileSpec, MeasurementResult, ConfidenceLevel, bool]] = []
+    included_ref_keys: set[tuple[int, int]] = set()
+    needed_ref_groups: dict[tuple[int, int], tuple[PeptideTarget, str, ConfidenceLevel, bool]] = {}
+    ref_meas_by_pid_group: dict[tuple[int, str], tuple[MSFileSpec, MeasurementResult]] = {}
+    for m in all_meas:
+        f = files_by_id.get(m.file_id)
+        if f is not None and f.role == "reference":
+            ref_meas_by_pid_group.setdefault((m.peptide_id, f.reference_group), (f, m))
+
     skipped_no_coords = 0
     for m in all_meas:
         p = peptides_by_id.get(m.peptide_id)
@@ -190,6 +224,12 @@ def build_hxms_text(
             continue
         start_pos, end_pos = coords
         rep_idx = rep_map[(f.state, f.replicate)]
+        if f.role == "reference":
+            included_ref_keys.add((p.peptide_id, rep_idx))
+        else:
+            needed_ref_groups.setdefault(
+                (p.peptide_id, rep_idx), (p, f.reference_group, pep_qc, pep_qc_manual)
+            )
         sort_key = (
             rep_idx,
             role_rank.get(f.role, 3),
@@ -201,6 +241,32 @@ def build_hxms_text(
             p.peptide_id,
         )
         candidates.append((sort_key, p, f, m, pep_qc, pep_qc_manual))
+
+    # Ensure every peptide/rep with exported deuterated/FD rows has a t=0 reference row
+    # (required by PFNet and PIGEON-FEATHER even when the 0s Ref measurement scored Low)
+    for (pid, rep_idx), (p, ref_grp, pep_qc, pep_qc_manual) in needed_ref_groups.items():
+        if (pid, rep_idx) in included_ref_keys:
+            continue
+        ref_pair = ref_meas_by_pid_group.get((pid, ref_grp))
+        if ref_pair is None:
+            continue
+        rf, rm = ref_pair
+        coords = _resolve_start_end(p, protein_sequence)
+        if coords is None:
+            continue
+        start_pos, end_pos = coords
+        sort_key = (
+            rep_idx,
+            0,
+            0.0,
+            rf.file_id,
+            start_pos,
+            end_pos,
+            p.charge,
+            p.peptide_id,
+        )
+        candidates.append((sort_key, p, rf, rm, pep_qc, pep_qc_manual))
+        included_ref_keys.add((pid, rep_idx))
 
     candidates.sort(key=lambda item: item[0])
 
@@ -227,7 +293,7 @@ def build_hxms_text(
         f"REMARK      REP                 {rep_desc or '0=default'}",
         "REMARK      BASELINE            Each_rep_uses_its_own_0s_reference_per_peptide_and_charge",
         "REMARK      UPTAKE              Active_centroid_minus_own_reference_centroid;no_backexchange_correction",
-        "REMARK      TIME                Nominal_labeling_seconds;0=reference;inf=FD",
+        "REMARK      TIME                Labeling_seconds_as_configured_in_project;0=reference;inf=FD",
         f"REMARK      ENVELOPE            {opts.envelope_source}_isotope_envelope_masked_and_normalized_to_sum_1",
         "REMARK      MERGE               TP_rows_concatenated_without_averaging;duplicate_charges_and_FDs_retained",
     ]
@@ -235,6 +301,7 @@ def build_hxms_text(
     row_remarks: list[str] = []
     tp_lines: list[str] = []
     exported_peptides: set[int] = set()
+    ref_mean_bin_by_key: dict[tuple[int, int], float] = {}
     n_ref = 0
     n_deut = 0
     n_fd = 0
@@ -254,11 +321,18 @@ def build_hxms_text(
         row_idx = len(tp_lines)
         rep_idx = rep_map[(f.state, f.replicate)]
         time_str = _format_time_sec(f)
+        mean_bin = float(sum(k * v for k, v in enumerate(env)))
         if is_ref:
+            ref_mean_bin_by_key[(p.peptide_id, rep_idx)] = mean_bin
             uptake_str = "0"
             n_ref += 1
         else:
-            u_val = float(m.uptake_da) if m.uptake_da is not None else 0.0
+            ref_mb = ref_mean_bin_by_key.get((p.peptide_id, rep_idx))
+            if ref_mb is not None:
+                # Guarantee UPTAKE is 100% consistent with the exported ENV and own t=0 ENV
+                u_val = mean_bin * DEUTERIUM_SHIFT - ref_mb * C13_SHIFT
+            else:
+                u_val = float(m.uptake_da) if m.uptake_da is not None else 0.0
             uptake_str = _format_num(u_val)
             if f.role == "fully_deuterated":
                 n_fd += 1

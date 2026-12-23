@@ -280,11 +280,25 @@ class ProjectDB:
     def save_file(self, spec: MSFileSpec, run_drift_min: float = 0.0) -> None:
         self.conn.execute(
             """
-            INSERT OR REPLACE INTO ms_files(
+            INSERT INTO ms_files(
                 file_id, path, name, role, state, timepoint_sec, replicate,
                 reference_group, rt_min_start, rt_min_end, ms1_count, ms2_count,
                 is_centroided, run_drift_min
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_id) DO UPDATE SET
+                path = excluded.path,
+                name = excluded.name,
+                role = excluded.role,
+                state = excluded.state,
+                timepoint_sec = excluded.timepoint_sec,
+                replicate = excluded.replicate,
+                reference_group = excluded.reference_group,
+                rt_min_start = excluded.rt_min_start,
+                rt_min_end = excluded.rt_min_end,
+                ms1_count = excluded.ms1_count,
+                ms2_count = excluded.ms2_count,
+                is_centroided = excluded.is_centroided,
+                run_drift_min = excluded.run_drift_min
             """,
             (
                 spec.file_id,

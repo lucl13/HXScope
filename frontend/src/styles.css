@@ -29,6 +29,9 @@
   --red: #d36151;
   --red-soft: rgba(211, 97, 81, 0.13);
   --red-border: rgba(211, 97, 81, 0.30);
+  --purple: #a449ab;
+  --purple-soft: rgba(164, 73, 171, 0.12);
+  --purple-border: rgba(164, 73, 171, 0.32);
   --gray: #8c8d91;
   --gray-soft: rgba(140, 141, 145, 0.15);
   --gray-border: rgba(140, 141, 145, 0.30);
@@ -69,6 +72,9 @@
   --red: #d07277;
   --red-soft: rgba(208, 114, 119, 0.16);
   --red-border: rgba(208, 114, 119, 0.32);
+  --purple: #c678dd;
+  --purple-soft: rgba(198, 120, 221, 0.16);
+  --purple-border: rgba(198, 120, 221, 0.36);
   --gray: #6c717d;
   --gray-soft: rgba(108, 113, 125, 0.18);
   --gray-border: rgba(108, 113, 125, 0.32);
@@ -455,6 +461,38 @@ body,
 }
 .pep-qc-pill.manual {
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+.pfnet-toggle {
+  border: 1px solid var(--purple-border);
+  background: var(--purple-soft);
+  color: var(--purple);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+.pfnet-toggle.off {
+  opacity: 0.5;
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--fg-muted);
+}
+
+.kv-pfnet-good {
+  color: var(--green);
+}
+.kv-pfnet-med {
+  color: var(--amber);
+}
+.kv-pfnet-bad {
+  color: var(--red);
 }
 
 .pep-r1,

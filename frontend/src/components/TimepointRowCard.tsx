@@ -12,6 +12,7 @@ interface TimepointRowCardProps {
   refCentroidMz: number;
   refApexRt: number | null;
   inputRtMin: number | null;
+  showPfnet?: boolean;
   theme: 'light' | 'dark';
   onFocus: () => void;
   onDragRt: (rtStart: number, rtEnd: number, commit: boolean) => void;
@@ -29,6 +30,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
   refCentroidMz,
   refApexRt,
   inputRtMin,
+  showPfnet = true,
   theme,
   onFocus,
   onDragRt,
@@ -72,6 +74,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
           envelope={row.envelope}
           mzRange={mzRange}
           refCentroidMz={refCentroidMz}
+          showPfnet={showPfnet}
           theme={theme}
           onToggleMaskChannel={onToggleMask}
           onFocusRow={onFocus}
@@ -95,12 +98,16 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
           <div className="kv">
             <span className="kv-k">RT</span>
             <span className="kv-v">
-              {m.rt_start_min.toFixed(2)}–{m.rt_end_min.toFixed(2)}m
+              {row.xic.rts.length > 0
+                ? `${m.rt_start_min.toFixed(2)}–${m.rt_end_min.toFixed(2)}m`
+                : '—'}
             </span>
           </div>
           <div className="kv">
             <span className="kv-k">Fit R²</span>
-            <span className="kv-v">{m.r2.toFixed(3)}</span>
+            <span className="kv-v">
+              {m.fit_mode === 'centroid' && row.xic.rts.length === 0 ? '—' : m.r2.toFixed(3)}
+            </span>
           </div>
           <div className="kv">
             <span className="kv-k">Uptake</span>
@@ -110,6 +117,30 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
             <span className="kv-k">Mask</span>
             <span className="kv-v">{maskText}</span>
           </div>
+          {showPfnet && row.envelope.pfnet && (
+            <div
+              className="kv"
+              title={`PFNet predicted uptake: ${row.envelope.pfnet.uptake_da.toFixed(2)} D | L1 envelope error (AE): ${row.envelope.pfnet.ae?.toFixed(3) ?? 'N/A'}`}
+            >
+              <span className="kv-k" style={{ color: 'var(--purple)' }}>
+                PFNet
+              </span>
+              <span
+                className={`kv-v ${
+                  (row.envelope.pfnet.ae ?? 0) <= 0.25
+                    ? 'kv-pfnet-good'
+                    : (row.envelope.pfnet.ae ?? 0) <= 0.5
+                      ? 'kv-pfnet-med'
+                      : 'kv-pfnet-bad'
+                }`}
+              >
+                AE {row.envelope.pfnet.ae !== null ? row.envelope.pfnet.ae.toFixed(2) : 'N/A'}
+                {row.envelope.pfnet.delta_d !== null
+                  ? ` · Δ${row.envelope.pfnet.delta_d >= 0 ? '+' : ''}${row.envelope.pfnet.delta_d.toFixed(2)}D`
+                  : ''}
+              </span>
+            </div>
+          )}
           {m.fit_mode === 'bimodal' &&
             row.envelope.bimodal_low_d !== null &&
             row.envelope.bimodal_high_d !== null && (

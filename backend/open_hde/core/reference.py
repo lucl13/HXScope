@@ -6,7 +6,7 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.fitting import fit_natural_envelope
+from open_hde.core.fitting import detect_isolated_interference_channels, fit_natural_envelope
 from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio
 from open_hde.core.xic import (
     PeptideSlice,
@@ -57,8 +57,13 @@ def _select_best_reference_candidate(
 
     max_area = max((c.area for c in candidates), default=1.0)
     for cand in candidates:
-        ch_sum, al_sum, _ = sum_slice_in_rt_window(slc, cand.rt_start_min, cand.rt_end_min)
-        fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0)
+        ch_sum, al_sum, _ = sum_slice_in_rt_window(
+            slc, cand.rt_start_min, cand.rt_end_min, target=target, is_reference=True
+        )
+        auto_masked = detect_isolated_interference_channels(
+            ch_sum, p0, target.max_exchangeable, is_reference=True
+        )
+        fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0, masked_channels=auto_masked)
         alias = compute_aliasing_ratio(ch_sum, al_sum)
 
         # Composite score favoring clean natural envelope & tight proximity to MS/MS input RT
@@ -163,7 +168,9 @@ def analyze_reference_peptide(
         half = max(config.min_rt_width_min, 0.1)
         rt_s = max(float(rts[0]), center - half)
         rt_e = min(float(rts[-1]), center + half)
-        ch_sum, al_sum, _ = sum_slice_in_rt_window(slc, rt_s, rt_e)
+        ch_sum, al_sum, _ = sum_slice_in_rt_window(
+            slc, rt_s, rt_e, target=target, is_reference=True
+        )
         fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0)
         alias = compute_aliasing_ratio(ch_sum, al_sum)
         baseline, noise = estimate_xic_baseline_and_noise(xic)
@@ -222,7 +229,7 @@ def analyze_reference_peptide(
         apex_rt_min=best_cand.apex_rt_min,
         expected_rt_min=expected_rt,
         fit_mode="unimodal",
-        masked_channels=[],
+        masked_channels=list(best_fit.masked_channels),
         observed_centroid_mz=best_fit.observed_centroid_mz,
         fitted_centroid_mz=best_fit.fitted_centroid_mz,
         uptake_da=0.0,
