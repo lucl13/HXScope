@@ -5,14 +5,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from open_hde.core.chemistry import (
+from hxscope.core.chemistry import (
     clean_sequence,
     max_exchangeable_amides,
     monoisotopic_mz,
     neutral_monoisotopic_mass,
     peptide_formula,
 )
-from open_hde.core.isotopes import natural_isotope_distribution, theoretical_natural_centroid_mz
+from hxscope.core.isotopes import natural_isotope_distribution, theoretical_natural_centroid_mz
 
 
 def test_clean_sequence_handles_flanks_and_mods():

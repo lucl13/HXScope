@@ -7,13 +7,13 @@ from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from open_hde.core.pfnet_runner import (
+from hxscope.core.pfnet_runner import (
     PfnetRunOptions,
     resolve_pfnet_environment,
     run_pfnet_for_project,
     summarize_pfnet_result,
 )
-from open_hde.models import ConfidenceLevel
+from hxscope.models import ConfidenceLevel
 
 
 class RunPfnetRequest(BaseModel):
@@ -60,7 +60,7 @@ def build_pfnet_router() -> APIRouter:
         if py is None or not py.exists():
             raise HTTPException(
                 status_code=400,
-                detail=f"PFNet environment not found (checked {root}). Set OPEN_HDE_PFNET_ROOT.",
+                detail=f"PFNet environment not found (checked {root}). Set HXSCOPE_PFNET_ROOT.",
             )
 
         valid_confs = tuple(

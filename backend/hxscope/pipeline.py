@@ -8,18 +8,18 @@ import multiprocessing
 from pathlib import Path
 from typing import Callable, Optional
 
-from open_hde.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift
-from open_hde.core.reference import analyze_reference_peptide
-from open_hde.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
-from open_hde.io.fasta import parse_fasta
-from open_hde.io.peptide_list import (
+from hxscope.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift
+from hxscope.core.reference import analyze_reference_peptide
+from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
+from hxscope.io.fasta import parse_fasta
+from hxscope.io.peptide_list import (
     PeptideColumnMapping,
     PeptideImportReport,
     load_peptide_list,
 )
-from open_hde.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 
 ProgressCallback = Callable[[str, int, int, str], None]
 

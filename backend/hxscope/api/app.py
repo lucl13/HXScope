@@ -11,12 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from open_hde import __version__
-from open_hde.api.analysis import build_analysis_router
-from open_hde.api.imports import build_import_router
-from open_hde.api.pfnet import build_pfnet_router
-from open_hde.api.state import ProjectSession
-from open_hde.jobs.runner import JobManager
+from hxscope import __version__
+from hxscope.api.analysis import build_analysis_router
+from hxscope.api.imports import build_import_router
+from hxscope.api.pfnet import build_pfnet_router
+from hxscope.api.state import ProjectSession
+from hxscope.jobs.runner import JobManager
 
 
 def _resolve_default_frontend_dist() -> Optional[Path]:
@@ -36,7 +36,7 @@ def create_app(
     project_dir: Optional[str | Path] = None,
     frontend_dist: Optional[str | Path] = None,
 ) -> FastAPI:
-    app = FastAPI(title="OpenHDE API", version=__version__)
+    app = FastAPI(title="HXScope API", version=__version__)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -45,7 +45,7 @@ def create_app(
         allow_headers=["*"],
     )
 
-    initial_proj = project_dir or os.environ.get("OPEN_HDE_PROJECT")
+    initial_proj = project_dir or os.environ.get("HXSCOPE_PROJECT")
     app.state.session = ProjectSession(initial_proj)
     app.state.jobs = JobManager()
 

@@ -6,7 +6,7 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.models import AnalysisConfig, ConfidenceLevel
+from hxscope.models import AnalysisConfig, ConfidenceLevel
 
 
 def rt_interval_iou(

@@ -8,11 +8,11 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from open_hde.api.app import create_app
-from open_hde.cli import main as cli_main
-from open_hde.core.deuterated import evaluate_window_override
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.api.app import create_app
+from hxscope.cli import main as cli_main
+from hxscope.core.deuterated import evaluate_window_override
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 from tests.synthetic_ms import SyntheticPeptideSignal, write_synthetic_mzml, write_synthetic_mzxml
 
 

@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "open-hde"
+name = "hxscope"
 version = "0.1.0"
-description = "Open-source interactive HDX-MS analysis and manual curation engine inspired by HDExaminer"
+description = "Interactive HDX-MS spectral analysis, peak curation, and isotopic envelope review studio"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
@@ -28,10 +28,11 @@ dev = [
 ]
 
 [project.scripts]
-open-hde = "open_hde.cli:main"
+hxscope = "hxscope.cli:main"
+open-hde = "hxscope.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["open_hde"]
+packages = ["hxscope"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

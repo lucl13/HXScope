@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from open_hde.io.peptide_list import (
+from hxscope.io.peptide_list import (
     PeptideColumnMapping,
     load_peptide_list,
     preview_peptide_list,

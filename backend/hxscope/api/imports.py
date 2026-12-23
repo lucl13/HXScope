@@ -12,15 +12,15 @@ from typing import Literal, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
-from open_hde.io.hxms_import import load_hxms_to_project
-from open_hde.io.peptide_list import (
+from hxscope.io.hxms_import import load_hxms_to_project
+from hxscope.io.peptide_list import (
     DuplicatePolicy,
     PeptideColumnMapping,
     RTUnit,
     preview_peptide_list,
 )
-from open_hde.models import AnalysisConfig, FileRole, FitMode
-from open_hde.pipeline import InputFileEntry, build_project
+from hxscope.models import AnalysisConfig, FileRole, FitMode
+from hxscope.pipeline import InputFileEntry, build_project
 
 _UPLOAD_DIR = Path(tempfile.gettempdir()) / "openhde_uploads"
 _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

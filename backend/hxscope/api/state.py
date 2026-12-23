@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 
 
 class ProjectSession:

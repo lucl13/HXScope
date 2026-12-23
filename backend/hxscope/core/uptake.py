@@ -8,7 +8,7 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.models import MSFileSpec, MeasurementResult
+from hxscope.models import MSFileSpec, MeasurementResult
 
 
 @dataclass
@@ -25,6 +25,7 @@ class RawUptakePoint:
     uptake_pct: Optional[float]
     confidence: str
     is_manual: bool
+    r2: Optional[float] = None
 
 
 @dataclass
@@ -95,6 +96,7 @@ def build_raw_uptake_series(
             uptake_pct=m.uptake_pct,
             confidence=m.confidence,
             is_manual=m.is_manual,
+            r2=m.r2,
         )
         points.append(pt)
         if f.role != "deuterated":

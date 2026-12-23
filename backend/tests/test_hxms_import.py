@@ -1,4 +1,4 @@
-"""Unit and API tests for loading existing .hxms files directly into OpenHDE."""
+"""Unit and API tests for loading existing .hxms files directly into HXScope."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from open_hde.api.app import create_app
+from hxscope.api.app import create_app
 
 
 _SAMPLE_HXMS = """\
@@ -71,3 +71,27 @@ def test_load_and_upload_hxms_preserves_duplicates_and_supports_curation(tmp_pat
     )
     assert up_resp.status_code == 200
     assert up_resp.json()["measurements_count"] == 5
+
+    # 4. Standard HXMS MATCH section round-trip (restores Z, RT, CONF, and raw fine m/z)
+    hxms_with_match = (
+        _SAMPLE_HXMS
+        + "PTM         0000    NAN\n"
+        + "TITLE_MATCH TP_ID   CONF    RT(min) Z    MONO_M          M/Z\n"
+        + "MATCH       0       0.99    4.125   2    756.322473      379.1670:100.0;379.1685:900.0,379.6690:350.0\n"
+        + "MATCH       1       0.97    4.130   2    756.322473      379.1670:500.0,379.6690:510.0\n"
+    )
+    m_file = tmp_path / "with_match.hxms"
+    m_file.write_text(hxms_with_match, encoding="utf-8")
+    m_proj = tmp_path / "with_match.hdxproj"
+    r_m = client.post(
+        "/api/import/load-hxms",
+        json={"hxms_path": str(m_file), "output_dir": str(m_proj), "auto_open": True},
+    )
+    assert r_m.status_code == 200
+    proj_m = client.get("/api/project").json()
+    p_z2 = next(p for p in proj_m["peptides"] if p["charge"] == 2)
+    det_m = client.get(f"/api/peptides/{p_z2['peptide_id']}").json()
+    ref_m = next(r for r in det_m["rows"] if r["file"]["role"] == "reference")
+    assert abs(ref_m["measurement"]["apex_rt_min"] - 4.125) < 1e-3
+    assert abs(ref_m["measurement"]["r2"] - 0.99) < 1e-3
+    assert len(ref_m["envelope"]["raw_mz"]) == 3

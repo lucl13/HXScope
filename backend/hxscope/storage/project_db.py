@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from open_hde.models import (
+from hxscope.models import (
     AnalysisConfig,
     ConfidenceLevel,
     MSFileSpec,
@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS peptides (
     max_exchangeable INTEGER NOT NULL,
     natural_envelope_json TEXT NOT NULL,
     natural_centroid_mz REAL NOT NULL,
-    qc_status TEXT DEFAULT NULL
+    qc_status TEXT DEFAULT NULL,
+    reviewed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ms_files (
@@ -134,7 +135,7 @@ def derive_peptide_qc(
 
 
 class ProjectDB:
-    """SQLite persistence layer for an OpenHDE `.hdxproj` bundle."""
+    """SQLite persistence layer for an HXScope `.hdxproj` bundle."""
 
     def __init__(self, project_dir: str | Path) -> None:
         self.project_dir = Path(project_dir)
@@ -153,6 +154,10 @@ class ProjectDB:
         }
         if "qc_status" not in cols:
             self.conn.execute("ALTER TABLE peptides ADD COLUMN qc_status TEXT DEFAULT NULL")
+        if "reviewed" not in cols:
+            self.conn.execute(
+                "ALTER TABLE peptides ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0"
+            )
 
     def close(self) -> None:
         self.conn.close()
@@ -198,8 +203,8 @@ class ProjectDB:
             INSERT INTO peptides(
                 peptide_id, sequence, charge, start_pos, end_pos, input_rt_min,
                 protein, monoisotopic_mz, max_exchangeable,
-                natural_envelope_json, natural_centroid_mz, qc_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                natural_envelope_json, natural_centroid_mz, qc_status, reviewed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -215,6 +220,7 @@ class ProjectDB:
                     json.dumps(t.natural_envelope),
                     t.natural_centroid_mz,
                     t.qc_status,
+                    int(bool(t.reviewed)),
                 )
                 for t in targets
             ],
@@ -239,6 +245,7 @@ class ProjectDB:
                 natural_envelope=json.loads(r["natural_envelope_json"]),
                 natural_centroid_mz=float(r["natural_centroid_mz"]),
                 qc_status=r["qc_status"],
+                reviewed=bool(r["reviewed"]),
             )
             for r in rows
         ]
@@ -262,6 +269,7 @@ class ProjectDB:
             natural_envelope=json.loads(r["natural_envelope_json"]),
             natural_centroid_mz=float(r["natural_centroid_mz"]),
             qc_status=r["qc_status"],
+            reviewed=bool(r["reviewed"]),
         )
 
     def set_peptide_qc(
@@ -271,6 +279,44 @@ class ProjectDB:
         cur = self.conn.execute(
             "UPDATE peptides SET qc_status = ? WHERE peptide_id = ?",
             (qc_status, peptide_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_peptide_reviewed(self, peptide_id: int, reviewed: bool) -> bool:
+        """Mark or unmark a peptide as explicitly reviewed by the user."""
+        cur = self.conn.execute(
+            "UPDATE peptides SET reviewed = ? WHERE peptide_id = ?",
+            (int(bool(reviewed)), peptide_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def update_file_metadata(
+        self,
+        file_id: int,
+        *,
+        role: str,
+        state: str,
+        timepoint_sec: float,
+        replicate: int,
+        reference_group: str,
+    ) -> bool:
+        """Update editable sample metadata in place without triggering cascade deletes."""
+        cur = self.conn.execute(
+            """
+            UPDATE ms_files
+            SET role = ?, state = ?, timepoint_sec = ?, replicate = ?, reference_group = ?
+            WHERE file_id = ?
+            """,
+            (
+                role,
+                state,
+                float(timepoint_sec),
+                int(replicate),
+                reference_group,
+                int(file_id),
+            ),
         )
         self.conn.commit()
         return cur.rowcount > 0

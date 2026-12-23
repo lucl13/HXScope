@@ -5,19 +5,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from open_hde.core.chemistry import (
+from hxscope.core.chemistry import (
     DEUTERIUM_SHIFT,
     isotope_channel_mzs,
     max_exchangeable_amides,
     monoisotopic_mz,
 )
-from open_hde.core.fitting import (
+from hxscope.core.fitting import (
     _binomial_pmf,
     _convolve_template,
     fit_deuterated_envelope,
     fit_natural_envelope,
 )
-from open_hde.core.isotopes import C13_SHIFT, natural_isotope_distribution
+from hxscope.core.isotopes import C13_SHIFT, natural_isotope_distribution
 
 
 def test_unimodal_nnls_centroid_recover_exact_uptake():
@@ -120,7 +120,7 @@ def test_natural_reference_fit():
 
 
 def test_reference_ratio_anomaly_auto_masks_corrupted_m2():
-    from open_hde.core.fitting import detect_isolated_interference_channels
+    from hxscope.core.fitting import detect_isolated_interference_channels
 
     seq = "KFADEMAK"
     charge = 2
@@ -139,7 +139,7 @@ def test_reference_ratio_anomaly_auto_masks_corrupted_m2():
 
 
 def test_aliasing_ratio_handles_high_deuteration_fd_envelopes():
-    from open_hde.core.scoring import compute_aliasing_ratio
+    from hxscope.core.scoring import compute_aliasing_ratio
 
     # Long FD peptide whose envelope shifted completely into M10..M16 (M0..M7 are zero)
     ch = np.zeros(20, dtype=np.float64)
@@ -150,7 +150,7 @@ def test_aliasing_ratio_handles_high_deuteration_fd_envelopes():
 
 
 def test_overdispersed_broadened_unimodal_and_baseline_snr():
-    from open_hde.core.xic import estimate_xic_baseline_and_noise
+    from hxscope.core.xic import estimate_xic_baseline_and_noise
 
     # Broadened long-peptide envelope (mixture of 2 close rates) should fit cleanly with Beta-Binomial unimodal
     seq = "GSHMTQVHVDGVTYTFSNPEEAKKFADE"
@@ -187,7 +187,7 @@ def test_overdispersed_broadened_unimodal_and_baseline_snr():
 
 
 def test_detect_isolated_interference_masks_spikes_but_preserves_bimodal_ex1():
-    from open_hde.core.fitting import detect_isolated_interference_channels
+    from hxscope.core.fitting import detect_isolated_interference_channels
 
     # Case 1: 1-7 GSHMTQV (max 5 D) with an unreachable M10 interference spike
     seq = "GSHMTQV"

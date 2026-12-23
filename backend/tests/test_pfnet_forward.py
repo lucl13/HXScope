@@ -8,12 +8,12 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from open_hde.api.app import create_app
-from open_hde.core.chemistry import isotope_channel_mzs, monoisotopic_mz
-from open_hde.core.isotopes import natural_isotope_distribution
-from open_hde.core.pfnet_runner import predict_pfnet_uptake_curve, reconstruct_pfnet_envelope
-from open_hde.demo import create_demo_project
-from open_hde.storage.project_db import ProjectDB
+from hxscope.api.app import create_app
+from hxscope.core.chemistry import isotope_channel_mzs, monoisotopic_mz
+from hxscope.core.isotopes import natural_isotope_distribution
+from hxscope.core.pfnet_runner import predict_pfnet_uptake_curve, reconstruct_pfnet_envelope
+from hxscope.demo import create_demo_project
+from hxscope.storage.project_db import ProjectDB
 
 
 def test_pfnet_forward_envelope_reconstruction_and_curve():

@@ -8,7 +8,7 @@ import numpy as np
 from scipy.optimize import minimize, minimize_scalar, nnls
 from scipy.special import gammaln
 
-from open_hde.models import EnvelopeFitResult, FitMode
+from hxscope.models import EnvelopeFitResult, FitMode
 
 
 def _binomial_pmf(n: int, p: float) -> np.ndarray:

@@ -11,17 +11,17 @@ from typing import Literal, Optional
 import numpy as np
 import pandas as pd
 
-from open_hde.core.chemistry import (
+from hxscope.core.chemistry import (
     clean_sequence,
     max_exchangeable_amides,
     monoisotopic_mz,
 )
-from open_hde.core.isotopes import (
+from hxscope.core.isotopes import (
     natural_isotope_distribution,
     theoretical_natural_centroid_mz,
 )
-from open_hde.io.fasta import locate_peptide_in_protein
-from open_hde.models import PeptideTarget
+from hxscope.io.fasta import locate_peptide_in_protein
+from hxscope.models import PeptideTarget
 
 RTUnit = Literal["min", "sec", "auto"]
 DuplicatePolicy = Literal["keep_first", "average_rt", "keep_all"]

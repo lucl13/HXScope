@@ -19,17 +19,17 @@ from typing import Callable, Literal, Optional
 
 import numpy as np
 
-from open_hde.io.hxms_export import HxmsExportOptions, export_hxms_file
-from open_hde.models import ConfidenceLevel, MSFileSpec, MeasurementResult, PeptideTarget
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
+from hxscope.models import ConfidenceLevel, MSFileSpec, MeasurementResult, PeptideTarget
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 
 DEFAULT_PFNET_ROOT = ""
 
 
 @dataclass
 class PfnetRunOptions:
-    """Configuration for launching PFNet prediction from an OpenHDE project."""
+    """Configuration for launching PFNet prediction from an HXScope project."""
 
     protein_name: Optional[str] = None
     protein_state: str = "APO"
@@ -44,8 +44,8 @@ class PfnetRunOptions:
 
 def resolve_pfnet_environment(pfnet_root: Optional[str] = None) -> tuple[Optional[Path], Optional[Path]]:
     """Locate the PFNet root directory and its Python interpreter."""
-    env_python = os.environ.get("OPEN_HDE_PFNET_PYTHON")
-    root_str = pfnet_root or os.environ.get("OPEN_HDE_PFNET_ROOT") or DEFAULT_PFNET_ROOT
+    env_python = os.environ.get("HXSCOPE_PFNET_PYTHON")
+    root_str = pfnet_root or os.environ.get("HXSCOPE_PFNET_ROOT") or DEFAULT_PFNET_ROOT
     root = Path(root_str) if root_str else None
 
     if env_python and Path(env_python).exists():
@@ -349,13 +349,13 @@ def run_pfnet_for_project(
     if pfnet_python is None or not pfnet_python.exists():
         raise RuntimeError(
             f"PFNet Python environment not found (checked {pfnet_root}). "
-            "Set OPEN_HDE_PFNET_ROOT or OPEN_HDE_PFNET_PYTHON."
+            "Set HXSCOPE_PFNET_ROOT or HXSCOPE_PFNET_PYTHON."
         )
 
     emit("export", 1, 3, "Exporting curated HXMS input for PFNet")
     slice_store = SliceStore(project_dir)
 
-    with tempfile.TemporaryDirectory(prefix="openhde_pfnet_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="hxscope_pfnet_") as tmpdir:
         tmp_path = Path(tmpdir)
         hxms_path = tmp_path / "input.hxms"
         out_json = tmp_path / "pfnet_out.json"
@@ -371,6 +371,7 @@ def run_pfnet_for_project(
             include_confidences=opts.include_confidences,
             respect_peptide_qc=opts.respect_peptide_qc,
             envelope_source="observed",
+            match_mode="none",
         )
         with ProjectDB(project_dir) as db:
             _, export_stats = export_hxms_file(db, slice_store, hxms_path, options=hxms_opts)
@@ -466,7 +467,7 @@ def compute_peptide_pfnet_ae_summary(
     protein_sequence: str = "",
 ) -> Optional[dict]:
     """Compute mean/max PFNet L1 envelope error across finite deuterated rows of one peptide."""
-    from open_hde.core.xic import sum_slice_in_rt_window
+    from hxscope.core.xic import sum_slice_in_rt_window
 
     start_pos = target.start
     end_pos = target.end
@@ -561,7 +562,7 @@ def compute_project_pfnet_peptide_ae(
     for m in all_meas:
         meas_by_pid.setdefault(m.peptide_id, []).append(m)
 
-    from open_hde.storage.project_db import derive_peptide_qc
+    from hxscope.storage.project_db import derive_peptide_qc
 
     files_by_id = {f.file_id: f for f in files}
     respect_pep = bool((pfnet_result.get("options") or {}).get("respect_peptide_qc", True))

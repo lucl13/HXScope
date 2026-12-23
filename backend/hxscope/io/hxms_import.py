@@ -1,7 +1,7 @@
-"""Lossless HXMS v1.0 importer that converts any .hxms file into an OpenHDE .hdxproj.
+"""Lossless HXMS v1.0 importer that converts any .hxms file into an HXScope .hdxproj.
 
 Enables direct visualization, QC curation, peak masking, PFNet prediction, and
-re-export of existing .hxms datasets inside the standard OpenHDE UI even when
+re-export of existing .hxms datasets inside the standard HXScope UI even when
 raw LC-MS chromatograms (XICs) are not available.
 """
 
@@ -16,17 +16,17 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.chemistry import (
+from hxscope.core.chemistry import (
     DEUTERIUM_SHIFT,
     isotope_channel_mzs,
     max_exchangeable_amides,
     monoisotopic_mz,
 )
-from open_hde.core.isotopes import natural_isotope_distribution, theoretical_natural_centroid_mz
-from open_hde.core.xic import PeptideSlice
-from open_hde.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult, PeptideTarget
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.core.isotopes import natural_isotope_distribution, theoretical_natural_centroid_mz
+from hxscope.core.xic import PeptideSlice
+from hxscope.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult, PeptideTarget
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 
 
 def _parse_rep_labels(remark_val: str) -> dict[int, str]:
@@ -66,6 +66,7 @@ def parse_hxms_file(hxms_path: str | Path) -> dict:
 
     metadata: dict[str, str] = {}
     row_remarks: dict[int, dict] = {}
+    match_rows: dict[int, dict] = {}
     rep_labels: dict[int, str] = {}
     rows: list[dict] = []
 
@@ -137,6 +138,42 @@ def parse_hxms_file(hxms_path: str | Path) -> dict:
                     "envelope": env_vals,
                 }
             )
+        elif line.startswith("MATCH"):
+            # Standard HXMS v1.0 MATCH section: MATCH TP_ID CONF RT(min) Z MONO_M M/Z
+            parts = line.split(None, 6)
+            if len(parts) < 6:
+                continue
+            try:
+                tp_id = int(parts[1])
+                conf = float(parts[2])
+                rt_min = float(parts[3])
+                z = max(1, int(parts[4]))
+                mono_m = float(parts[5])
+                mz_raw = parts[6].strip() if len(parts) >= 7 else ""
+                raw_mzs: list[float] = []
+                raw_ints: list[float] = []
+                if mz_raw:
+                    for peak_tok in mz_raw.split(","):
+                        for sub_tok in peak_tok.split(";"):
+                            sub_tok = sub_tok.strip()
+                            if ":" not in sub_tok:
+                                continue
+                            m_s, i_s = sub_tok.split(":", 1)
+                            mv = float(m_s)
+                            iv = float(i_s)
+                            if math.isfinite(mv) and math.isfinite(iv) and iv > 0.0:
+                                raw_mzs.append(mv)
+                                raw_ints.append(iv)
+                match_rows[tp_id] = {
+                    "conf": conf,
+                    "rt_min": rt_min,
+                    "charge": z,
+                    "mono_m": mono_m,
+                    "raw_mz": raw_mzs,
+                    "raw_intensity": raw_ints,
+                }
+            except Exception:
+                continue
 
     protein_seq = metadata.get("PROTEIN_SEQUENCE", "").strip().upper()
     if not protein_seq:
@@ -147,6 +184,7 @@ def parse_hxms_file(hxms_path: str | Path) -> dict:
     return {
         "metadata": metadata,
         "row_remarks": row_remarks,
+        "match_rows": match_rows,
         "rep_labels": rep_labels,
         "protein_sequence": protein_seq,
         "rows": rows,
@@ -163,12 +201,13 @@ def load_hxms_to_project(
     Preserves all TP records (including duplicate observations/charges and FDs)
     losslessly, stores each envelope as a 1-scan slice (no XIC trace), and uses
     ``fit_mode='centroid'`` so raw HXMS envelopes and uptakes display directly
-    in OpenHDE without synthetic curve overrides.
+    in HXScope without synthetic curve overrides.
     """
     hxms_p = Path(hxms_path).expanduser().resolve()
     parsed = parse_hxms_file(hxms_p)
     meta = parsed["metadata"]
     row_remarks: dict[int, dict] = parsed["row_remarks"]
+    match_rows: dict[int, dict] = parsed.get("match_rows") or {}
     rep_labels: dict[int, str] = parsed["rep_labels"]
     protein_seq: str = parsed["protein_sequence"]
     tp_rows: list[dict] = parsed["rows"]
@@ -207,7 +246,13 @@ def load_hxms_to_project(
             continue
         seq = protein_seq[s_pos - 1 : e_pos]
         prov = row_remarks.get(r["index"]) or {}
-        charge = int(prov.get("charge", 1)) if str(prov.get("charge", "")).isdigit() else 1
+        m_info = match_rows.get(r["index"]) or {}
+        if "charge" in m_info:
+            charge = int(m_info["charge"])
+        elif str(prov.get("charge", "")).isdigit():
+            charge = int(prov["charge"])
+        else:
+            charge = 1
         charge = max(1, charge)
 
         rep_num = int(r["rep"])
@@ -230,6 +275,10 @@ def load_hxms_to_project(
                 "state": state_lbl,
                 "sample_name": str(prov.get("sample") or hxms_p.name),
                 "ref_group": state_lbl,
+                "match_rt_min": float(m_info["rt_min"]) if "rt_min" in m_info else 0.0,
+                "match_conf": float(m_info["conf"]) if "conf" in m_info else None,
+                "match_raw_mz": m_info.get("raw_mz") or [],
+                "match_raw_intensity": m_info.get("raw_intensity") or [],
             }
         )
 
@@ -331,17 +380,24 @@ def load_hxms_to_project(
                 dtype=np.float64,
             )
             env_cent = float(np.sum(env * mzs))
+            raw_mzs = np.asarray(r.get("match_raw_mz") or [], dtype=np.float32)
+            raw_ints = np.asarray(r.get("match_raw_intensity") or [], dtype=np.float32)
+            if len(raw_ints) > 0 and float(np.sum(raw_ints)) > 0.0:
+                env_max = float(np.max(env)) if len(env) > 0 else 1.0
+                raw_max = float(np.max(raw_ints))
+                if raw_max > 0.0:
+                    raw_ints = (raw_ints / raw_max * env_max).astype(np.float32)
             slc = PeptideSlice(
                 peptide_id=pid,
                 file_id=fid,
                 charge=t.charge,
                 isotope_mzs=mzs,
-                scan_rts=np.array([0.0], dtype=np.float32),
+                scan_rts=np.array([float(r.get("match_rt_min") or 0.0)], dtype=np.float32),
                 channel_intensities=env.reshape(1, n_bins).astype(np.float32),
                 aliasing_intensities=np.zeros((1, 0), dtype=np.float32),
-                raw_offsets=np.array([0, 0], dtype=np.int32),
-                raw_mz=np.empty(0, dtype=np.float32),
-                raw_intensity=np.empty(0, dtype=np.float32),
+                raw_offsets=np.array([0, len(raw_mzs)], dtype=np.int32),
+                raw_mz=raw_mzs,
+                raw_intensity=raw_ints,
             )
         else:
             mzs = np.asarray([], dtype=np.float64)
@@ -393,13 +449,16 @@ def load_hxms_to_project(
             else:
                 uptake_pct = None
 
+        match_rt = float(r.get("match_rt_min") or 0.0)
+        match_conf = r.get("match_conf")
+        r2_val = float(match_conf) if match_conf is not None else (1.0 if n_bins > 0 else 0.0)
         measurements.append(
             MeasurementResult(
                 peptide_id=pid,
                 file_id=fid,
-                rt_start_min=0.0,
-                rt_end_min=0.0,
-                apex_rt_min=0.0,
+                rt_start_min=match_rt,
+                rt_end_min=match_rt,
+                apex_rt_min=match_rt,
                 expected_rt_min=None,
                 fit_mode="centroid",
                 masked_channels=[],
@@ -407,15 +466,15 @@ def load_hxms_to_project(
                 fitted_centroid_mz=float(obs_cent),
                 uptake_da=uptake_da,
                 uptake_pct=uptake_pct,
-                r2=1.0 if n_bins > 0 else 0.0,
-                cosine=1.0 if n_bins > 0 else 0.0,
+                r2=r2_val,
+                cosine=r2_val,
                 snr=0.0,
                 rt_delta_min=None,
                 rt_iou=None,
                 aliasing_ratio=0.0,
                 confidence="high",
                 is_manual=False,
-                status_note="Imported from HXMS (no XIC)",
+                status_note="Imported from HXMS (MATCH)" if match_conf is not None else "Imported from HXMS (no XIC)",
             )
         )
 

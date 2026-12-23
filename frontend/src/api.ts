@@ -12,7 +12,7 @@ import type {
 
 declare global {
   interface Window {
-    openHde?: {
+    hxscope?: {
       backendBaseUrl?: string;
       pickFiles?: (options?: {
         title?: string;
@@ -25,8 +25,8 @@ declare global {
 }
 
 function getBaseUrl(): string {
-  if (typeof window !== 'undefined' && window.openHde?.backendBaseUrl) {
-    return window.openHde.backendBaseUrl.replace(/\/$/, '');
+  if (typeof window !== 'undefined' && window.hxscope?.backendBaseUrl) {
+    return window.hxscope.backendBaseUrl.replace(/\/$/, '');
   }
   return '';
 }
@@ -137,6 +137,55 @@ export function syncRtAcrossPeptide(
   });
 }
 
+export function syncMaskAcrossPeptide(
+  peptideId: number,
+  maskedChannels: number[],
+  referenceGroup?: string,
+  includeReference = false,
+): Promise<PeptideDetailResponse> {
+  return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}/sync-mask`, {
+    method: 'POST',
+    body: JSON.stringify({
+      masked_channels: maskedChannels,
+      reference_group: referenceGroup ?? null,
+      include_reference: includeReference,
+    }),
+  });
+}
+
+export function setPeptideReviewed(
+  peptideId: number,
+  reviewed: boolean,
+): Promise<PeptideDetailResponse> {
+  return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}/reviewed`, {
+    method: 'POST',
+    body: JSON.stringify({ reviewed }),
+  });
+}
+
+export interface SampleMetadataUpdatePayload {
+  file_id: number;
+  role: 'reference' | 'deuterated' | 'fully_deuterated';
+  state: string;
+  timepoint_sec: number;
+  replicate: number;
+  reference_group: string;
+}
+
+export function updateProjectSettings(body: {
+  name?: string;
+  protein_name?: string;
+  protein_sequence?: string;
+  d2o_fraction?: number;
+  ppm_tolerance?: number;
+  files?: SampleMetadataUpdatePayload[];
+}): Promise<ProjectSummary> {
+  return jsonFetch<ProjectSummary>('/api/project/settings', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
 export function resetAllPeptideRows(peptideId: number): Promise<PeptideDetailResponse> {
   return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}/reset`, {
     method: 'POST',
@@ -172,6 +221,7 @@ export interface HxmsExportParams {
   include_confidences?: string[];
   respect_peptide_qc?: boolean;
   envelope_source?: 'observed' | 'fitted';
+  match_mode?: 'fine' | 'centroid' | 'none';
 }
 
 export function getExportHxmsUrl(params: HxmsExportParams = {}): string {
@@ -188,6 +238,7 @@ export function getExportHxmsUrl(params: HxmsExportParams = {}): string {
     qs.set('respect_peptide_qc', String(params.respect_peptide_qc));
   }
   if (params.envelope_source) qs.set('envelope_source', params.envelope_source);
+  if (params.match_mode) qs.set('match_mode', params.match_mode);
   const query = qs.toString();
   return `${getBaseUrl()}/api/export/hxms${query ? `?${query}` : ''}`;
 }

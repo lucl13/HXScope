@@ -56,6 +56,7 @@ export interface PeptideSummaryItem {
   monoisotopic_mz: number;
   peptide_qc: ConfidenceLevel;
   peptide_qc_manual: boolean;
+  reviewed: boolean;
   pfnet_mean_ae?: number | null;
   pfnet_max_ae?: number | null;
   statuses: PeptideStatusDot[];
@@ -83,6 +84,7 @@ export interface ProjectSummary {
   name?: string;
   project_dir: string | null;
   protein_name?: string | null;
+  protein_sequence?: string;
   config?: {
     ppm_tolerance: number;
     d2o_fraction: number;
@@ -90,6 +92,7 @@ export interface ProjectSummary {
     default_fit_mode: FitMode;
   };
   confidence_counts?: Record<string, number>;
+  reviewed_count?: number;
   pfnet_available?: boolean;
   pfnet_summary?: PfnetSummary | null;
   files?: MSFileSpec[];
@@ -169,6 +172,7 @@ export interface RawUptakePoint {
   uptake_pct: number | null;
   confidence: ConfidenceLevel;
   is_manual: boolean;
+  r2?: number | null;
 }
 
 export interface RawUptakeSummary {
@@ -195,6 +199,7 @@ export interface PeptideDetailResponse {
   };
   peptide_qc: ConfidenceLevel;
   peptide_qc_manual: boolean;
+  reviewed: boolean;
   pfnet_mean_ae?: number | null;
   pfnet_max_ae?: number | null;
   pfnet_summary?: PfnetSummary | null;

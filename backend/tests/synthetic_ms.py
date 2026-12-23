@@ -10,9 +10,9 @@ from pathlib import Path
 
 import numpy as np
 
-from open_hde.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides, monoisotopic_mz
-from open_hde.core.fitting import _binomial_pmf, _convolve_template
-from open_hde.core.isotopes import C13_SHIFT, natural_isotope_distribution
+from hxscope.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides, monoisotopic_mz
+from hxscope.core.fitting import _binomial_pmf, _convolve_template
+from hxscope.core.isotopes import C13_SHIFT, natural_isotope_distribution
 
 
 @dataclass

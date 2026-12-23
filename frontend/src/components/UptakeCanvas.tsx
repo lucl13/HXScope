@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { PfnetCurvePoint, RawUptakePoint } from '../types';
 
 interface UptakeCanvasProps {
@@ -15,6 +15,20 @@ interface UptakeCanvasProps {
   scale: 'log' | 'linear';
   theme: 'light' | 'dark';
   onSelectFile?: (fileId: number) => void;
+}
+
+interface HitPoint {
+  fileId: number;
+  x: number;
+  y: number;
+  point: RawUptakePoint;
+  color: string;
+}
+
+function formatTimeShort(t: number): string {
+  if (t >= 1000 && t % 1000 === 0) return `${t / 1000}ks`;
+  if (Number.isInteger(t)) return `${t}s`;
+  return `${t.toFixed(1)}s`;
 }
 
 export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
@@ -34,7 +48,8 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const hitPointsRef = useRef<Array<{ fileId: number; x: number; y: number }>>([]);
+  const hitPointsRef = useRef<HitPoint[]>([]);
+  const [hoveredFileId, setHoveredFileId] = useState<number | null>(null);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -59,6 +74,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
       const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
       const border = style.getPropertyValue('--border').trim() || '#3c424e';
+      const surface2 = style.getPropertyValue('--surface-2').trim() || '#282c33';
       const orange = style.getPropertyValue('--orange').trim() || '#d19a66';
       const orangeGlow = style.getPropertyValue('--orange-glow').trim() || 'rgba(209, 154, 102, 0.22)';
       const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
@@ -232,13 +248,19 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       }
 
       // Individual raw points
-      const hits: Array<{ fileId: number; x: number; y: number }> = [];
+      const hits: HitPoint[] = [];
+      let hoveredHit: HitPoint | null = null;
       finite.forEach((p) => {
         const val = unit === 'da' ? (p.uptake_da ?? 0) : (p.uptake_pct ?? 0);
         const x = xOf(p.timepoint_sec);
         const y = yOf(val);
         const col = stateColors.get(p.state) || orange;
-        hits.push({ fileId: p.file_id, x, y });
+        const hp: HitPoint = { fileId: p.file_id, x, y, point: p, color: col };
+        hits.push(hp);
+
+        if (p.file_id === hoveredFileId) {
+          hoveredHit = hp;
+        }
 
         if (p.file_id === activeFileId) {
           ctx.fillStyle = orangeGlow;
@@ -250,11 +272,17 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           ctx.beginPath();
           ctx.arc(x, y, 8, 0, Math.PI * 2);
           ctx.stroke();
+        } else if (p.file_id === hoveredFileId) {
+          ctx.strokeStyle = fg;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(x, y, 7.5, 0, Math.PI * 2);
+          ctx.stroke();
         }
 
         ctx.fillStyle = col;
         ctx.beginPath();
-        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.arc(x, y, p.file_id === hoveredFileId ? 6 : 5, 0, Math.PI * 2);
         ctx.fill();
       });
       hitPointsRef.current = hits;
@@ -271,7 +299,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           : [0, 0.25, 0.5, 0.75, 1.0].map((f) => Math.round(linMin + f * (linMax - linMin)));
       const tickList = xTicks.length ? xTicks : Array.from(new Set(times));
       tickList.forEach((t) => {
-        const lbl = t >= 1000 && t % 1000 === 0 ? `${t / 1000}ks` : `${t}s`;
+        const lbl = formatTimeShort(t);
         ctx.fillText(lbl, xOf(t), pad.t + ph + 18);
       });
 
@@ -313,35 +341,116 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           ctx.fillText('PFNet', lx + 15, ly);
         }
       }
+
+      // Hover tooltip overlay
+      if (hoveredHit !== null) {
+        const hp: HitPoint = hoveredHit;
+        const p = hp.point;
+        const daTxt = p.uptake_da !== null ? `${p.uptake_da.toFixed(2)} D` : '—';
+        const pctTxt = p.uptake_pct !== null ? ` (${p.uptake_pct.toFixed(1)}%)` : '';
+        const r2Txt =
+          p.r2 !== undefined && p.r2 !== null && Number.isFinite(p.r2)
+            ? ` · R² ${p.r2.toFixed(3)}`
+            : '';
+        const line1 = `${p.state} · ${formatTimeShort(p.timepoint_sec)} · ${p.confidence.toUpperCase()}`;
+        const line2 = `${daTxt}${pctTxt}${r2Txt}`;
+
+        ctx.save();
+        ctx.font = '600 10.5px ui-monospace, monospace';
+        const w1 = ctx.measureText(line1).width;
+        ctx.font = '500 10.5px ui-monospace, monospace';
+        const w2 = ctx.measureText(line2).width;
+        const boxW = Math.max(w1, w2) + 18;
+        const boxH = 38;
+
+        let bx = hp.x + 12;
+        if (bx + boxW > w - 8) bx = hp.x - boxW - 12;
+        bx = Math.max(pad.l + 4, bx);
+        let by = hp.y - boxH / 2;
+        by = Math.max(pad.t + 4, Math.min(pad.t + ph - boxH - 4, by));
+
+        ctx.fillStyle = surface2;
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = hp.color;
+        ctx.beginPath();
+        ctx.arc(bx + 9, by + 13, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = fg;
+        ctx.font = '600 10.5px ui-monospace, monospace';
+        ctx.fillText(line1, bx + 16, by + 16);
+
+        ctx.fillStyle = muted;
+        ctx.font = '500 10.5px ui-monospace, monospace';
+        ctx.fillText(line2, bx + 9, by + 30);
+        ctx.restore();
+      }
     };
 
     draw();
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [points, pfnetCurve, showPfnet, projectTimeRange, maxExchangeable, d2oFraction, fdUptakeDa, fdUptakePct, activeFileId, unit, scale, theme]);
+  }, [
+    points,
+    pfnetCurve,
+    showPfnet,
+    projectTimeRange,
+    maxExchangeable,
+    d2oFraction,
+    fdUptakeDa,
+    fdUptakePct,
+    activeFileId,
+    hoveredFileId,
+    unit,
+    scale,
+    theme,
+  ]);
 
-  const handleClick = (evt: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!onSelectFile || !canvasRef.current) return;
+  const findNearestHit = (evt: React.MouseEvent<HTMLCanvasElement>): HitPoint | null => {
+    if (!canvasRef.current) return null;
     const rect = canvasRef.current.getBoundingClientRect();
     const x = evt.clientX - rect.left;
     const y = evt.clientY - rect.top;
-    let best: { fileId: number; dist: number } | null = null;
+    let best: { hp: HitPoint; dist: number } | null = null;
     for (const pt of hitPointsRef.current) {
       const d = Math.hypot(pt.x - x, pt.y - y);
-      if (d <= 15 && (!best || d < best.dist)) {
-        best = { fileId: pt.fileId, dist: d };
+      if (d <= 16 && (!best || d < best.dist)) {
+        best = { hp: pt, dist: d };
       }
     }
-    if (best) onSelectFile(best.fileId);
+    return best ? best.hp : null;
+  };
+
+  const handleClick = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!onSelectFile) return;
+    const hit = findNearestHit(evt);
+    if (hit) onSelectFile(hit.fileId);
+  };
+
+  const handleMouseMove = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    const hit = findNearestHit(evt);
+    const nextId = hit ? hit.fileId : null;
+    if (nextId !== hoveredFileId) setHoveredFileId(nextId);
   };
 
   return (
     <div ref={hostRef} className="canvas-host">
       <canvas
         ref={canvasRef}
-        style={{ cursor: onSelectFile ? 'pointer' : 'default' }}
+        style={{
+          cursor: hoveredFileId !== null && onSelectFile ? 'pointer' : 'default',
+        }}
         onClick={handleClick}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHoveredFileId(null)}
       />
     </div>
   );

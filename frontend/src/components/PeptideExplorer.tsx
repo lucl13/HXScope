@@ -1,6 +1,14 @@
-import React, { useMemo } from 'react';
-import { ChevronDown, Lock, Search } from 'lucide-react';
-import type { ConfidenceLevel, PeptideSummaryItem } from '../types';
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowUpDown,
+  Check,
+  ChevronDown,
+  Lock,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type { ConfidenceLevel, MSFileSpec, PeptideSummaryItem } from '../types';
 
 const PEP_QC_SHORT: Record<ConfidenceLevel, string> = {
   high: 'H',
@@ -9,10 +17,22 @@ const PEP_QC_SHORT: Record<ConfidenceLevel, string> = {
   excluded: 'REJ',
 };
 
-export type FilterMode = 'all' | 'review' | 'manual';
+const QC_ORDER: ConfidenceLevel[] = ['high', 'medium', 'low', 'excluded'];
+const QC_RANK: Record<ConfidenceLevel, number> = {
+  excluded: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+};
+
+export type FilterMode = 'all' | 'unreviewed' | 'review' | 'manual';
+type TpFlagFilter = 'any' | 'has_low_tp' | 'has_rej_tp' | 'missing_fd';
+type SortMode = 'position' | 'min_r2' | 'qc_asc' | 'charge' | 'pfnet_ae';
 
 interface PeptideExplorerProps {
   peptides: PeptideSummaryItem[];
+  files?: MSFileSpec[];
+  hasPfnet?: boolean;
   activePeptideId: number | null;
   search: string;
   filter: FilterMode;
@@ -24,6 +44,8 @@ interface PeptideExplorerProps {
 
 export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   peptides,
+  files = [],
+  hasPfnet = false,
   activePeptideId,
   search,
   filter,
@@ -32,16 +54,135 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   onFilterChange,
   onSelectPeptide,
 }) => {
+  const [selectedQcs, setSelectedQcs] = useState<ConfidenceLevel[]>([]);
+  const [tpFlag, setTpFlag] = useState<TpFlagFilter>('any');
+  const [selectedState, setSelectedState] = useState<string>('all');
+  const [selectedCharge, setSelectedCharge] = useState<number | 'all'>('all');
+  const [resFrom, setResFrom] = useState<string>('');
+  const [resTo, setResTo] = useState<string>('');
+  const [sortBy, setSortBy] = useState<SortMode>('position');
+  const [moreOpen, setMoreOpen] = useState<boolean>(false);
+
+  const fileStateById = useMemo(() => {
+    const m = new Map<number, string>();
+    files.forEach((f) => m.set(f.file_id, f.state));
+    return m;
+  }, [files]);
+
+  const availableStates = useMemo(() => {
+    const s = new Set<string>();
+    files.forEach((f) => {
+      if (f.state) s.add(f.state);
+    });
+    return Array.from(s);
+  }, [files]);
+
+  const availableCharges = useMemo(() => {
+    const zs = new Set<number>();
+    peptides.forEach((p) => zs.add(p.charge));
+    return Array.from(zs).sort((a, b) => a - b);
+  }, [peptides]);
+
+  const qcCounts = useMemo(() => {
+    const counts: Record<ConfidenceLevel, number> = {
+      high: 0,
+      medium: 0,
+      low: 0,
+      excluded: 0,
+    };
+    peptides.forEach((p) => {
+      counts[p.peptide_qc] = (counts[p.peptide_qc] || 0) + 1;
+    });
+    return counts;
+  }, [peptides]);
+
+  const toggleQc = (qc: ConfidenceLevel) => {
+    setSelectedQcs((prev) =>
+      prev.includes(qc) ? prev.filter((x) => x !== qc) : [...prev, qc],
+    );
+  };
+
+  const extraActiveCount = useMemo(() => {
+    let n = 0;
+    if (tpFlag !== 'any') n++;
+    if (selectedState !== 'all') n++;
+    if (selectedCharge !== 'all') n++;
+    if (resFrom.trim() !== '' || resTo.trim() !== '') n++;
+    return n;
+  }, [tpFlag, selectedState, selectedCharge, resFrom, resTo]);
+
+  const anyFilterActive =
+    filter !== 'all' ||
+    selectedQcs.length > 0 ||
+    extraActiveCount > 0 ||
+    search.trim() !== '' ||
+    sortBy !== 'position';
+
+  const resetAllFilters = () => {
+    onSearchChange('');
+    onFilterChange('all');
+    setSelectedQcs([]);
+    setTpFlag('any');
+    setSelectedState('all');
+    setSelectedCharge('all');
+    setResFrom('');
+    setResTo('');
+    setSortBy('position');
+  };
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return peptides.filter((p) => {
+    const fromNum = resFrom.trim() !== '' ? Number(resFrom) : null;
+    const toNum = resTo.trim() !== '' ? Number(resTo) : null;
+    const validFrom = fromNum !== null && Number.isFinite(fromNum) ? fromNum : null;
+    const validTo = toNum !== null && Number.isFinite(toNum) ? toNum : null;
+
+    const list = peptides.filter((p) => {
       const needsReview =
         p.peptide_qc === 'medium' ||
         p.peptide_qc === 'low' ||
         p.statuses.some((s) => s.confidence === 'medium' || s.confidence === 'low');
       const hasManual = p.peptide_qc_manual || p.statuses.some((s) => s.is_manual);
+      if (filter === 'unreviewed' && p.reviewed) return false;
       if (filter === 'review' && !needsReview) return false;
       if (filter === 'manual' && !hasManual) return false;
+
+      if (selectedQcs.length > 0 && !selectedQcs.includes(p.peptide_qc)) {
+        return false;
+      }
+
+      if (tpFlag === 'has_low_tp' && !p.statuses.some((s) => s.confidence === 'low')) {
+        return false;
+      }
+      if (tpFlag === 'has_rej_tp' && !p.statuses.some((s) => s.confidence === 'excluded')) {
+        return false;
+      }
+      if (
+        tpFlag === 'missing_fd' &&
+        p.statuses.some((s) => s.role === 'fully_deuterated' && s.confidence !== 'excluded')
+      ) {
+        return false;
+      }
+
+      if (selectedState !== 'all') {
+        const hasState = p.statuses.some((s) => fileStateById.get(s.file_id) === selectedState);
+        if (!hasState) return false;
+      }
+
+      if (selectedCharge !== 'all' && p.charge !== selectedCharge) {
+        return false;
+      }
+
+      if (validFrom !== null || validTo !== null) {
+        if (p.start == null || p.end == null) return false;
+        const lo = validFrom ?? validTo!;
+        const hi = validTo ?? validFrom!;
+        const rMin = Math.min(lo, hi);
+        const rMax = Math.max(lo, hi);
+        // Overlap match: peptide covers at least one residue in [rMin, rMax]
+        if (p.end < rMin || p.start > rMax) return false;
+      }
+
       if (q) {
         const rangeStr = p.start != null && p.end != null ? `${p.start}-${p.end}` : '';
         if (!p.sequence.toLowerCase().includes(q) && !rangeStr.includes(q)) {
@@ -50,17 +191,103 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
       }
       return true;
     });
-  }, [peptides, search, filter]);
+
+    const minR2 = (p: PeptideSummaryItem) => {
+      const vals = p.statuses
+        .filter((s) => s.confidence !== 'excluded' && Number.isFinite(s.r2))
+        .map((s) => s.r2);
+      return vals.length ? Math.min(...vals) : 1.0;
+    };
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (sortBy === 'min_r2') {
+        const diff = minR2(a) - minR2(b);
+        if (Math.abs(diff) > 1e-6) return diff;
+      } else if (sortBy === 'qc_asc') {
+        const diff = QC_RANK[a.peptide_qc] - QC_RANK[b.peptide_qc];
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'charge') {
+        if (a.charge !== b.charge) return a.charge - b.charge;
+      } else if (sortBy === 'pfnet_ae') {
+        const av = a.pfnet_max_ae ?? -1;
+        const bv = b.pfnet_max_ae ?? -1;
+        if (Math.abs(bv - av) > 1e-6) return bv - av;
+      }
+      const as = a.start ?? 999999;
+      const bs = b.start ?? 999999;
+      if (as !== bs) return as - bs;
+      const ae = a.end ?? 999999;
+      const be = b.end ?? 999999;
+      if (ae !== be) return ae - be;
+      return a.charge - b.charge;
+    });
+    return sorted;
+  }, [
+    peptides,
+    search,
+    filter,
+    selectedQcs,
+    tpFlag,
+    selectedState,
+    selectedCharge,
+    resFrom,
+    resTo,
+    sortBy,
+    fileStateById,
+  ]);
+
+  const reviewedCount = useMemo(
+    () => peptides.filter((p) => p.reviewed).length,
+    [peptides],
+  );
+  const reviewedPct = peptides.length > 0 ? Math.round((reviewedCount / peptides.length) * 100) : 0;
 
   return (
     <aside className="sidebar">
       <div className="sidebar-top">
         <div className="sidebar-label">
           <span>Peptide Explorer</span>
-          <span>
-            {filtered.length}/{peptides.length}
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {anyFilterActive && (
+              <button
+                type="button"
+                className="filter-reset-btn"
+                onClick={resetAllFilters}
+                title="Reset all sidebar filters and sorting"
+              >
+                <RotateCcw size={10} />
+                <span>Reset</span>
+              </button>
+            )}
+            <span>
+              {filtered.length}/{peptides.length}
+            </span>
           </span>
         </div>
+
+        {/* Review progress bar */}
+        <div
+          className="review-progress-wrap"
+          title={`Explicitly reviewed peptides: ${reviewedCount} of ${peptides.length} (${reviewedPct}%). Press V to mark Reviewed & Next.`}
+        >
+          <div className="review-progress-meta">
+            <span>
+              Reviewed{' '}
+              <strong>
+                {reviewedCount}/{peptides.length}
+              </strong>
+            </span>
+            <span>{reviewedPct}%</span>
+          </div>
+          <div className="review-progress-track">
+            <div
+              className="review-progress-fill"
+              style={{ width: `${reviewedPct}%` }}
+            />
+          </div>
+        </div>
+
         <div className="search-wrap">
           <span className="search-icon">
             <Search size={13} />
@@ -73,17 +300,166 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
             placeholder="Filter sequence or range..."
           />
         </div>
+
+        {/* Row 1: Primary curation scope */}
         <div className="filter-pills">
-          {(['all', 'review', 'manual'] as FilterMode[]).map((mode) => (
+          {(['all', 'unreviewed', 'review', 'manual'] as FilterMode[]).map((mode) => (
             <button
               key={mode}
               className={`f-pill${filter === mode ? ' active' : ''}`}
               onClick={() => onFilterChange(mode)}
             >
-              {mode === 'all' ? 'All' : mode === 'review' ? 'Review' : 'Locked'}
+              {mode === 'all'
+                ? 'All'
+                : mode === 'unreviewed'
+                  ? 'Unrev'
+                  : mode === 'review'
+                    ? 'Review'
+                    : 'Locked'}
             </button>
           ))}
         </div>
+
+        {/* Row 2: Peptide confidence multi-toggle chips */}
+        <div className="qc-filter-row" role="group" aria-label="Filter by peptide confidence">
+          {QC_ORDER.map((qc) => {
+            const active = selectedQcs.includes(qc);
+            const cnt = qcCounts[qc] || 0;
+            return (
+              <button
+                key={qc}
+                type="button"
+                className={`qc-chip st-${qc}${active ? ' active' : ''}`}
+                onClick={() => toggleQc(qc)}
+                title={`Filter peptides with ${qc.toUpperCase()} peptide confidence (${cnt})`}
+              >
+                <span className="qc-chip-lbl">{PEP_QC_SHORT[qc]}</span>
+                <span className="qc-chip-cnt">{cnt}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Row 3: Compact sort selector + expandable extra filters */}
+        <div className="filter-tools-row">
+          <label className="sort-select-wrap" title="Sort peptide list">
+            <ArrowUpDown size={11} />
+            <select
+              className="sort-select"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortMode)}
+            >
+              <option value="position">Pos (Start)</option>
+              <option value="min_r2">Lowest R²</option>
+              <option value="qc_asc">Confidence</option>
+              <option value="charge">Charge (z)</option>
+              {hasPfnet && <option value="pfnet_ae">PFNet Max AE</option>}
+            </select>
+          </label>
+          <button
+            type="button"
+            className={`more-filter-btn${moreOpen || extraActiveCount > 0 ? ' active' : ''}`}
+            onClick={() => setMoreOpen((v) => !v)}
+            title="Toggle additional filters (timepoint flags, state, charge, residue overlap)"
+          >
+            <SlidersHorizontal size={11} />
+            <span>Filters{extraActiveCount > 0 ? ` (${extraActiveCount})` : ''}</span>
+          </button>
+        </div>
+
+        {/* Collapsible extra filters drawer */}
+        {moreOpen && (
+          <div className="extra-filters-box">
+            <div className="ef-row">
+              <span className="ef-lbl">TP Flag</span>
+              <select
+                className="ef-select"
+                value={tpFlag}
+                onChange={(e) => setTpFlag(e.target.value as TpFlagFilter)}
+              >
+                <option value="any">Any timepoints</option>
+                <option value="has_low_tp">Has Low TP</option>
+                <option value="has_rej_tp">Has Rej TP</option>
+                <option value="missing_fd">Missing valid FD</option>
+              </select>
+            </div>
+
+            {availableStates.length > 1 && (
+              <div className="ef-row">
+                <span className="ef-lbl">State</span>
+                <div className="ef-chips">
+                  <button
+                    type="button"
+                    className={`ef-chip${selectedState === 'all' ? ' active' : ''}`}
+                    onClick={() => setSelectedState('all')}
+                  >
+                    All
+                  </button>
+                  {availableStates.map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      className={`ef-chip${selectedState === st ? ' active' : ''}`}
+                      onClick={() => setSelectedState(st)}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {availableCharges.length > 1 && (
+              <div className="ef-row">
+                <span className="ef-lbl">Charge</span>
+                <div className="ef-chips">
+                  <button
+                    type="button"
+                    className={`ef-chip${selectedCharge === 'all' ? ' active' : ''}`}
+                    onClick={() => setSelectedCharge('all')}
+                  >
+                    All
+                  </button>
+                  {availableCharges.map((z) => (
+                    <button
+                      key={z}
+                      type="button"
+                      className={`ef-chip${selectedCharge === z ? ' active' : ''}`}
+                      onClick={() => setSelectedCharge(z)}
+                    >
+                      +{z}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="ef-row">
+              <span className="ef-lbl">Residue</span>
+              <div className="ef-range">
+                <input
+                  type="number"
+                  className="ef-num"
+                  min={1}
+                  placeholder="From"
+                  value={resFrom}
+                  onChange={(e) => setResFrom(e.target.value)}
+                  title="Match peptides overlapping residue range (start)"
+                />
+                <span className="ef-dash">–</span>
+                <input
+                  type="number"
+                  className="ef-num"
+                  min={1}
+                  placeholder="To"
+                  value={resTo}
+                  onChange={(e) => setResTo(e.target.value)}
+                  title="Match peptides overlapping residue range (end)"
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="tree-group-hdr">
@@ -92,53 +468,64 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
       </div>
 
       <div className="pep-tree">
-        {filtered.map((p) => {
-          const rangeText =
-            p.start != null && p.end != null
-              ? `${p.start}–${p.end}`
-              : `max ${p.max_exchangeable} D`;
-          return (
-            <div
-              key={p.peptide_id}
-              className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
-                p.peptide_qc === 'excluded' ? ' rejected' : ''
-              }`}
-              onClick={() => onSelectPeptide(p.peptide_id)}
-            >
-              <div className="pep-r1">
-                <span className="pep-seq" title={p.sequence}>
-                  {p.sequence}
-                </span>
-                <span className="pep-tags">
-                  <span
-                    className={`pep-qc-pill st-${p.peptide_qc}${
-                      p.peptide_qc_manual ? ' manual' : ''
-                    }`}
-                    title={`Peptide QC: ${p.peptide_qc.toUpperCase()} (${
-                      p.peptide_qc_manual ? 'Manual' : 'Auto'
-                    })`}
-                  >
-                    {PEP_QC_SHORT[p.peptide_qc]}
-                    {p.peptide_qc_manual && <Lock size={8} strokeWidth={2.5} />}
+        {filtered.length === 0 ? (
+          <div className="empty-filter-note">
+            No peptides match current filters.
+          </div>
+        ) : (
+          filtered.map((p) => {
+            const rangeText =
+              p.start != null && p.end != null
+                ? `${p.start}–${p.end}`
+                : `max ${p.max_exchangeable} D`;
+            return (
+              <div
+                key={p.peptide_id}
+                className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
+                  p.peptide_qc === 'excluded' ? ' rejected' : ''
+                }`}
+                onClick={() => onSelectPeptide(p.peptide_id)}
+              >
+                <div className="pep-r1">
+                  <span className="pep-seq" title={p.sequence}>
+                    {p.reviewed && (
+                      <span className="pep-rev-check" title="Reviewed">
+                        <Check size={11} strokeWidth={2.8} />
+                      </span>
+                    )}
+                    {p.sequence}
                   </span>
-                  <span className="z-tag">+{p.charge}</span>
-                </span>
-              </div>
-              <div className="pep-r2">
-                <span className="range-txt">{rangeText}</span>
-                <span className="tp-strip">
-                  {p.statuses.map((st) => (
+                  <span className="pep-tags">
                     <span
-                      key={st.file_id}
-                      className={`tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
-                      title={`${st.label} · ${st.confidence.toUpperCase()} · R²=${st.r2.toFixed(3)}`}
-                    />
-                  ))}
-                </span>
+                      className={`pep-qc-pill st-${p.peptide_qc}${
+                        p.peptide_qc_manual ? ' manual' : ''
+                      }`}
+                      title={`Peptide QC: ${p.peptide_qc.toUpperCase()} (${
+                        p.peptide_qc_manual ? 'Manual' : 'Auto'
+                      })`}
+                    >
+                      {PEP_QC_SHORT[p.peptide_qc]}
+                      {p.peptide_qc_manual && <Lock size={8} strokeWidth={2.5} />}
+                    </span>
+                    <span className="z-tag">+{p.charge}</span>
+                  </span>
+                </div>
+                <div className="pep-r2">
+                  <span className="range-txt">{rangeText}</span>
+                  <span className="tp-strip">
+                    {p.statuses.map((st) => (
+                      <span
+                        key={st.file_id}
+                        className={`tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
+                        title={`${st.label} · ${st.confidence.toUpperCase()} · R²=${st.r2.toFixed(3)}`}
+                      />
+                    ))}
+                  </span>
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })
+        )}
       </div>
     </aside>
   );

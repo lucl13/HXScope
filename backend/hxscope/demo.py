@@ -1,4 +1,4 @@
-"""Built-in realistic synthetic HDX-MS demo project generator (`open-hde demo`)."""
+"""Built-in realistic synthetic HDX-MS demo project generator (`hxscope demo`)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides, monoisotopic_mz
-from open_hde.core.fitting import _binomial_pmf, _convolve_template
-from open_hde.core.isotopes import C13_SHIFT, natural_isotope_distribution
-from open_hde.io.peptide_list import PeptideColumnMapping
-from open_hde.models import AnalysisConfig
-from open_hde.pipeline import BuildSummary, InputFileEntry, build_project
+from hxscope.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides, monoisotopic_mz
+from hxscope.core.fitting import _binomial_pmf, _convolve_template
+from hxscope.core.isotopes import C13_SHIFT, natural_isotope_distribution
+from hxscope.io.peptide_list import PeptideColumnMapping
+from hxscope.models import AnalysisConfig
+from hxscope.pipeline import BuildSummary, InputFileEntry, build_project
 
 
 @dataclass

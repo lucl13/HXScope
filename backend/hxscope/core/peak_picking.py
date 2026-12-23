@@ -22,8 +22,8 @@ import numpy as np
 from scipy.optimize import nnls
 from scipy.signal import find_peaks
 
-from open_hde.core.chemistry import DEUTERIUM_SHIFT
-from open_hde.core.isotopes import C13_SHIFT
+from hxscope.core.chemistry import DEUTERIUM_SHIFT
+from hxscope.core.isotopes import C13_SHIFT
 
 # Uniform relative-ppm grid centered on each theoretical isotope channel m/z
 PROFILE_GRID_HALF_PPM: float = 40.0

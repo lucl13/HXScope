@@ -1,4 +1,4 @@
-"""Command-line interface for OpenHDE."""
+"""Command-line interface for HXScope."""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ import os
 import sys
 from pathlib import Path
 
-from open_hde.demo import create_demo_project
-from open_hde.io.hxms_export import HxmsExportOptions, export_hxms_file
-from open_hde.io.hxms_import import load_hxms_to_project
-from open_hde.io.peptide_list import PeptideColumnMapping, preview_peptide_list
-from open_hde.models import AnalysisConfig
-from open_hde.pipeline import InputFileEntry, build_project
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.demo import create_demo_project
+from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
+from hxscope.io.hxms_import import load_hxms_to_project
+from hxscope.io.peptide_list import PeptideColumnMapping, preview_peptide_list
+from hxscope.models import AnalysisConfig
+from hxscope.pipeline import InputFileEntry, build_project
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 
 
 def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
@@ -112,6 +112,7 @@ def _cmd_export_hxms(args: argparse.Namespace) -> int:
         include_confidences=confs,  # type: ignore[arg-type]
         respect_peptide_qc=not args.ignore_peptide_qc,
         envelope_source=args.envelope_source,
+        match_mode=args.match_mode,
     )
     store = SliceStore(args.project)
     with ProjectDB(args.project) as db:
@@ -134,9 +135,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     if args.project:
-        os.environ["OPEN_HDE_PROJECT"] = str(Path(args.project).resolve())
+        os.environ["HXSCOPE_PROJECT"] = str(Path(args.project).resolve())
     uvicorn.run(
-        "open_hde.api.app:app",
+        "hxscope.api.app:app",
         host=args.host,
         port=args.port,
         reload=args.reload,
@@ -145,7 +146,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="open-hde", description="OpenHDE CLI")
+    parser = argparse.ArgumentParser(prog="hxscope", description="HXScope CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_insp = sub.add_parser(
@@ -182,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     p_hxms.add_argument("--d2o", type=float, default=None)
     p_hxms.add_argument("--include-confidences", default="high,medium,low")
     p_hxms.add_argument("--envelope-source", choices=["observed", "fitted"], default="observed")
+    p_hxms.add_argument("--match-mode", choices=["fine", "centroid", "none"], default="fine")
     p_hxms.add_argument("--ignore-peptide-qc", action="store_true")
     p_hxms.set_defaults(func=_cmd_export_hxms)
 

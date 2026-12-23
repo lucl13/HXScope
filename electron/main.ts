@@ -9,11 +9,11 @@ let mainWindow: BrowserWindow | null = null;
 let backendProc: ChildProcess | null = null;
 let backendPort = 8765;
 
-const DEV_URL = process.env.OPEN_HDE_DEV_URL;
+const DEV_URL = process.env.HXSCOPE_DEV_URL;
 
 function findFreePort(): Promise<number> {
-  if (process.env.OPEN_HDE_PORT) {
-    return Promise.resolve(parseInt(process.env.OPEN_HDE_PORT, 10));
+  if (process.env.HXSCOPE_PORT) {
+    return Promise.resolve(parseInt(process.env.HXSCOPE_PORT, 10));
   }
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -28,8 +28,8 @@ function findFreePort(): Promise<number> {
 }
 
 function resolvePythonExecutable(): string {
-  if (process.env.OPEN_HDE_PYTHON) {
-    return process.env.OPEN_HDE_PYTHON;
+  if (process.env.HXSCOPE_PYTHON) {
+    return process.env.HXSCOPE_PYTHON;
   }
   const repoRoot = path.resolve(__dirname, '../..');
   const unixVenv = path.join(repoRoot, 'backend', '.venv', 'bin', 'python');
@@ -55,7 +55,7 @@ function waitForBackendReady(port: number, timeoutMs = 15000): Promise<void> {
       });
       req.on('error', () => {
         if (Date.now() - start > timeoutMs) {
-          reject(new Error('Timed out waiting for OpenHDE Python backend'));
+          reject(new Error('Timed out waiting for HXScope Python backend'));
         } else {
           setTimeout(poll, 200);
         }
@@ -67,13 +67,13 @@ function waitForBackendReady(port: number, timeoutMs = 15000): Promise<void> {
 
 function startPythonBackend(port: number): void {
   const pythonBin = resolvePythonExecutable();
-  const args = ['-m', 'open_hde.cli', 'serve', '--host', '127.0.0.1', '--port', String(port)];
-  if (process.env.OPEN_HDE_PROJECT) {
-    args.push('--project', process.env.OPEN_HDE_PROJECT);
+  const args = ['-m', 'hxscope.cli', 'serve', '--host', '127.0.0.1', '--port', String(port)];
+  if (process.env.HXSCOPE_PROJECT) {
+    args.push('--project', process.env.HXSCOPE_PROJECT);
   }
   backendProc = spawn(pythonBin, args, {
     stdio: 'inherit',
-    env: { ...process.env, OPEN_HDE_PORT: String(port) },
+    env: { ...process.env, HXSCOPE_PORT: String(port) },
   });
   backendProc.on('exit', (code) => {
     console.log(`Python backend exited with code ${code}`);
@@ -83,7 +83,7 @@ function startPythonBackend(port: number): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle(
-    'openhde:pick-files',
+    'hxscope:pick-files',
     async (
       _evt,
       options?: { title?: string; multiple?: boolean; extensions?: string[] },
@@ -104,7 +104,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
-    'openhde:pick-directory',
+    'hxscope:pick-directory',
     async (_evt, options?: { title?: string }): Promise<string | null> => {
       const result = await dialog.showOpenDialog({
         title: options?.title || 'Select Directory',
@@ -116,13 +116,13 @@ function registerIpcHandlers(): void {
 }
 
 function createWindow(port: number): void {
-  process.env.OPEN_HDE_PORT = String(port);
+  process.env.HXSCOPE_PORT = String(port);
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
     minWidth: 1024,
     minHeight: 680,
-    title: 'OpenHDE',
+    title: 'HXScope',
     backgroundColor: '#282c33',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -145,7 +145,7 @@ function createWindow(port: number): void {
 app.whenReady().then(async () => {
   registerIpcHandlers();
   backendPort = await findFreePort();
-  if (!process.env.OPEN_HDE_EXTERNAL_BACKEND) {
+  if (!process.env.HXSCOPE_EXTERNAL_BACKEND) {
     startPythonBackend(backendPort);
     try {
       await waitForBackendReady(backendPort);

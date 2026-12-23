@@ -13,23 +13,23 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from open_hde.core.deuterated import evaluate_window_override
-from open_hde.core.fitting import fit_deuterated_envelope, fit_natural_envelope
-from open_hde.core.pfnet_runner import (
+from hxscope.core.deuterated import evaluate_window_override
+from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
+from hxscope.core.pfnet_runner import (
     predict_pfnet_uptake_curve,
     reconstruct_pfnet_envelope,
     resolve_pfnet_environment,
     summarize_pfnet_result,
 )
-from open_hde.core.uptake import build_raw_uptake_series, compute_raw_uptake
-from open_hde.io.hxms_export import HxmsExportOptions, build_hxms_text
-from open_hde.core.xic import (
+from hxscope.core.uptake import build_raw_uptake_series, compute_raw_uptake
+from hxscope.io.hxms_export import HxmsExportOptions, build_hxms_text
+from hxscope.core.xic import (
     PeptideSlice,
     slice_xic_trace,
     sum_raw_spectrum_in_rt_window,
     sum_slice_in_rt_window,
 )
-from open_hde.models import (
+from hxscope.models import (
     AnalysisConfig,
     ConfidenceLevel,
     EnvelopeFitResult,
@@ -38,8 +38,8 @@ from open_hde.models import (
     MeasurementResult,
     PeptideTarget,
 )
-from open_hde.storage.project_db import ProjectDB, derive_peptide_qc
-from open_hde.storage.slice_store import SliceStore
+from hxscope.storage.project_db import ProjectDB, derive_peptide_qc
+from hxscope.storage.slice_store import SliceStore
 
 
 class OpenProjectRequest(BaseModel):
@@ -67,6 +67,34 @@ class SyncRTRequest(BaseModel):
     rt_start_min: float
     rt_end_min: float
     reference_group: Optional[str] = None
+
+
+class SyncMaskRequest(BaseModel):
+    masked_channels: list[int] = Field(default_factory=list)
+    reference_group: Optional[str] = None
+    include_reference: bool = False
+
+
+class PeptideReviewedRequest(BaseModel):
+    reviewed: bool
+
+
+class SampleMetadataUpdate(BaseModel):
+    file_id: int
+    role: Literal["reference", "deuterated", "fully_deuterated"]
+    state: str
+    timepoint_sec: float
+    replicate: int = 1
+    reference_group: str = "default"
+
+
+class ProjectSettingsRequest(BaseModel):
+    name: Optional[str] = None
+    protein_name: Optional[str] = None
+    protein_sequence: Optional[str] = None
+    d2o_fraction: Optional[float] = None
+    ppm_tolerance: Optional[float] = None
+    files: Optional[list[SampleMetadataUpdate]] = None
 
 
 def _sort_files(files: list[MSFileSpec]) -> list[MSFileSpec]:
@@ -527,6 +555,7 @@ def _build_peptide_detail(
         "peptide": dataclasses.asdict(target),
         "peptide_qc": peptide_qc,
         "peptide_qc_manual": peptide_qc_manual,
+        "reviewed": bool(target.reviewed),
         "pfnet_mean_ae": pfnet_mean_ae,
         "pfnet_max_ae": pfnet_max_ae,
         "pfnet_summary": summarize_pfnet_result(raw_pfnet_result),
@@ -657,6 +686,7 @@ def build_analysis_router() -> APIRouter:
                         "monoisotopic_mz": p.monoisotopic_mz,
                         "peptide_qc": pep_qc,
                         "peptide_qc_manual": pep_qc_manual,
+                        "reviewed": bool(p.reviewed),
                         "pfnet_mean_ae": ae_info.get("mean_ae"),
                         "pfnet_max_ae": ae_info.get("max_ae"),
                         "statuses": statuses,
@@ -668,8 +698,10 @@ def build_analysis_router() -> APIRouter:
                 "name": db.get_meta("name", Path(session.project_dir).stem),
                 "project_dir": str(session.project_dir),
                 "protein_name": db.get_meta("protein_name"),
+                "protein_sequence": db.get_meta("protein_sequence", ""),
                 "config": dataclasses.asdict(db.load_config()),
                 "confidence_counts": db.confidence_summary(),
+                "reviewed_count": sum(1 for p in peptides if p.reviewed),
                 "pfnet_available": pfnet_py is not None and pfnet_py.exists(),
                 "pfnet_summary": summarize_pfnet_result(pfnet_result),
                 "files": [
@@ -686,6 +718,58 @@ def build_analysis_router() -> APIRouter:
             session.open(payload.project_dir)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return get_project(request)
+
+    @router.put("/project/settings")
+    def update_project_settings(
+        payload: ProjectSettingsRequest, request: Request
+    ) -> dict:
+        session = request.app.state.session
+        session.require_open()
+        with session.open_db() as db:
+            if payload.name is not None and payload.name.strip():
+                db.set_meta("name", payload.name.strip())
+            if payload.protein_name is not None:
+                db.set_meta("protein_name", payload.protein_name.strip())
+            if payload.protein_sequence is not None:
+                seq_clean = "".join(payload.protein_sequence.upper().split())
+                db.set_meta("protein_sequence", seq_clean)
+
+            cfg = db.load_config()
+            d2o_changed = False
+            if payload.d2o_fraction is not None and 0.01 <= payload.d2o_fraction <= 1.0:
+                if abs(cfg.d2o_fraction - payload.d2o_fraction) > 1e-6:
+                    cfg.d2o_fraction = float(payload.d2o_fraction)
+                    d2o_changed = True
+            if payload.ppm_tolerance is not None and 0.5 <= payload.ppm_tolerance <= 100.0:
+                cfg.ppm_tolerance = float(payload.ppm_tolerance)
+            db.save_config(cfg)
+
+            if payload.files:
+                for item in payload.files:
+                    t_sec = (
+                        0.0
+                        if item.role == "reference"
+                        else (-1.0 if item.role == "fully_deuterated" else float(item.timepoint_sec))
+                    )
+                    db.update_file_metadata(
+                        item.file_id,
+                        role=item.role,
+                        state=item.state.strip() or "default",
+                        timepoint_sec=t_sec,
+                        replicate=max(1, int(item.replicate)),
+                        reference_group=item.reference_group.strip() or "default",
+                    )
+
+            if d2o_changed:
+                files = _sort_files(db.list_files())
+                for target in db.list_peptides():
+                    ref_files = [f for f in files if f.role == "reference"]
+                    for rf in ref_files:
+                        _recompute_group_uptake_after_ref_or_fd_change(
+                            db, target, rf, files, cfg
+                        )
+
         return get_project(request)
 
     @router.get("/peptides/{peptide_id}")
@@ -884,6 +968,70 @@ def build_analysis_router() -> APIRouter:
                     db.apply_manual_override(new_m, action="sync_rt")
             return _build_peptide_detail(db, slice_store, peptide_id)
 
+    @router.post("/peptides/{peptide_id}/sync-mask")
+    def sync_mask_across_peptide(
+        peptide_id: int, payload: SyncMaskRequest, request: Request
+    ) -> dict:
+        session = request.app.state.session
+        _, slice_store = session.require_open()
+        with session.open_db() as db:
+            target = db.get_peptide(peptide_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail="Peptide not found")
+            files = _sort_files(db.list_files())
+            cfg = db.load_config()
+            clean_mask = sorted({int(k) for k in payload.masked_channels if int(k) >= 0})
+            phases = (
+                ("reference", "fully_deuterated", "deuterated")
+                if payload.include_reference
+                else ("fully_deuterated", "deuterated")
+            )
+            for role_phase in phases:
+                meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(peptide_id)}
+                for f in files:
+                    if f.role != role_phase:
+                        continue
+                    if payload.reference_group and f.reference_group != payload.reference_group:
+                        continue
+                    slc = slice_store.read_slice(f.file_id, peptide_id)
+                    cur_m = meas_by_fid.get(f.file_id)
+                    if slc is None or cur_m is None:
+                        continue
+                    _, ref_m = _find_linked_reference(f, files, meas_by_fid)
+                    fd_cent = (
+                        None
+                        if f.role in {"reference", "fully_deuterated"}
+                        else _find_linked_fd_centroid(f, files, meas_by_fid)
+                    )
+                    new_m, _ = evaluate_window_override(
+                        target=target,
+                        slc=slc,
+                        rt_start_min=cur_m.rt_start_min,
+                        rt_end_min=cur_m.rt_end_min,
+                        fit_mode=cur_m.fit_mode,
+                        masked_channels=clean_mask,
+                        ref_result=ref_m,
+                        expected_rt_min=cur_m.expected_rt_min,
+                        config=cfg,
+                        fd_centroid_mz=fd_cent,
+                        is_reference=(f.role == "reference"),
+                        is_manual=True,
+                    )
+                    db.apply_manual_override(new_m, action="sync_mask")
+            return _build_peptide_detail(db, slice_store, peptide_id)
+
+    @router.post("/peptides/{peptide_id}/reviewed")
+    def set_peptide_reviewed(
+        peptide_id: int, payload: PeptideReviewedRequest, request: Request
+    ) -> dict:
+        session = request.app.state.session
+        _, slice_store = session.require_open()
+        with session.open_db() as db:
+            ok = db.set_peptide_reviewed(peptide_id, payload.reviewed)
+            if not ok:
+                raise HTTPException(status_code=404, detail="Peptide not found")
+            return _build_peptide_detail(db, slice_store, peptide_id)
+
     @router.post("/peptides/{peptide_id}/qc")
     def set_peptide_qc(
         peptide_id: int, payload: PeptideQCRequest, request: Request
@@ -934,6 +1082,7 @@ def build_analysis_router() -> APIRouter:
         include_confidences: str = "high,medium,low",
         respect_peptide_qc: bool = True,
         envelope_source: Literal["observed", "fitted"] = "observed",
+        match_mode: Literal["fine", "centroid", "none"] = "fine",
     ) -> StreamingResponse:
         session = request.app.state.session
         try:
@@ -957,6 +1106,7 @@ def build_analysis_router() -> APIRouter:
             include_confidences=parsed_confs,  # type: ignore[arg-type]
             respect_peptide_qc=respect_peptide_qc,
             envelope_source=envelope_source,
+            match_mode=match_mode,
         )
 
         with session.open_db() as db:

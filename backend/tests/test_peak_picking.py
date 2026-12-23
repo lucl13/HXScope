@@ -7,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from open_hde.core.chemistry import isotope_channel_mzs, max_exchangeable_amides, monoisotopic_mz
-from open_hde.core.isotopes import natural_isotope_distribution
-from open_hde.core.peak_picking import (
+from hxscope.core.chemistry import isotope_channel_mzs, max_exchangeable_amides, monoisotopic_mz
+from hxscope.core.isotopes import natural_isotope_distribution
+from hxscope.core.peak_picking import (
     PROFILE_GRID_LEN,
     PROFILE_GRID_PPM,
     deconvolve_profile_envelope,
@@ -18,9 +18,9 @@ from open_hde.core.peak_picking import (
     extract_scan_local_profiles,
     resample_local_profile_gap_aware,
 )
-from open_hde.core.xic import PeptideSlice, sum_slice_in_rt_window, trim_slice_to_rt_window
-from open_hde.models import PeptideTarget
-from open_hde.storage.slice_store import SliceStore
+from hxscope.core.xic import PeptideSlice, sum_slice_in_rt_window, trim_slice_to_rt_window
+from hxscope.models import PeptideTarget
+from hxscope.storage.slice_store import SliceStore
 
 
 def test_gap_aware_resampling_eliminates_tof_comb_and_preserves_gaps():

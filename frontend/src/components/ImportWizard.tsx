@@ -230,13 +230,13 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
     extensions?: string[];
     onSelect: (paths: string[]) => void;
   }) => {
-    if (cfg.mode === 'directory' && window.openHde?.pickDirectory) {
-      const dir = await window.openHde.pickDirectory({ title: cfg.title });
+    if (cfg.mode === 'directory' && window.hxscope?.pickDirectory) {
+      const dir = await window.hxscope.pickDirectory({ title: cfg.title });
       if (dir) cfg.onSelect([dir]);
       return;
     }
-    if ((cfg.mode === 'file' || cfg.mode === 'files') && window.openHde?.pickFiles) {
-      const picked = await window.openHde.pickFiles({
+    if ((cfg.mode === 'file' || cfg.mode === 'files') && window.hxscope?.pickFiles) {
+      const picked = await window.hxscope.pickFiles({
         title: cfg.title,
         multiple: cfg.mode === 'files',
         extensions: cfg.extensions?.map((e) => e.replace(/^\./, '')),

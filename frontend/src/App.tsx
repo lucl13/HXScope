@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Download,
   Eye,
   EyeOff,
   FileText,
-  FlaskConical,
+  FilterX,
   FolderOpen,
   Link2,
   Lock,
   Moon,
   Plus,
   RotateCcw,
+  Settings,
   Sparkles,
   Sun,
   Undo2,
@@ -31,13 +33,16 @@ import {
   resetRowToAuto,
   runPfnetPrediction,
   setPeptideQc,
+  setPeptideReviewed,
   setRowConfidence,
+  syncMaskAcrossPeptide,
   syncRtAcrossPeptide,
   undoPeptideOverride,
   uploadHxmsFile,
 } from './api';
 import { ImportWizard } from './components/ImportWizard';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
+import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
@@ -80,8 +85,10 @@ export default function App() {
   const [hxmsIncludeLow, setHxmsIncludeLow] = useState(true);
   const [hxmsRespectPepQc, setHxmsRespectPepQc] = useState(true);
   const [hxmsEnvSource, setHxmsEnvSource] = useState<'observed' | 'fitted'>('observed');
+  const [hxmsMatchMode, setHxmsMatchMode] = useState<'fine' | 'centroid' | 'none'>('fine');
   const [showPfnet, setShowPfnet] = useState(true);
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
+  const [settingsModalVisible, setSettingsModalVisible] = useState(false);
   const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
   const [pfnetJobStatus, setPfnetJobStatus] = useState<{
     running: boolean;
@@ -142,32 +149,35 @@ export default function App() {
     setProject((prev) => {
       if (!prev || !prev.peptides) return prev;
       const pid = updated.peptide.peptide_id;
+      const nextPeptides = prev.peptides.map((p) =>
+        p.peptide_id !== pid
+          ? p
+          : {
+              ...p,
+              peptide_qc: updated.peptide_qc,
+              peptide_qc_manual: updated.peptide_qc_manual,
+              reviewed: updated.reviewed,
+              pfnet_mean_ae:
+                updated.pfnet_mean_ae !== undefined ? updated.pfnet_mean_ae : p.pfnet_mean_ae,
+              pfnet_max_ae:
+                updated.pfnet_max_ae !== undefined ? updated.pfnet_max_ae : p.pfnet_max_ae,
+              statuses: updated.rows.map((r) => ({
+                file_id: r.file.file_id,
+                label: r.label,
+                role: r.file.role,
+                timepoint_sec: r.file.timepoint_sec,
+                confidence: r.measurement.confidence,
+                is_manual: r.measurement.is_manual,
+                r2: r.measurement.r2,
+                uptake_da: r.measurement.uptake_da,
+              })),
+            },
+      );
       return {
         ...prev,
         confidence_counts: updated.confidence_counts,
-        peptides: prev.peptides.map((p) =>
-          p.peptide_id !== pid
-            ? p
-            : {
-                ...p,
-                peptide_qc: updated.peptide_qc,
-                peptide_qc_manual: updated.peptide_qc_manual,
-                pfnet_mean_ae:
-                  updated.pfnet_mean_ae !== undefined ? updated.pfnet_mean_ae : p.pfnet_mean_ae,
-                pfnet_max_ae:
-                  updated.pfnet_max_ae !== undefined ? updated.pfnet_max_ae : p.pfnet_max_ae,
-                statuses: updated.rows.map((r) => ({
-                  file_id: r.file.file_id,
-                  label: r.label,
-                  role: r.file.role,
-                  timepoint_sec: r.file.timepoint_sec,
-                  confidence: r.measurement.confidence,
-                  is_manual: r.measurement.is_manual,
-                  r2: r.measurement.r2,
-                  uptake_da: r.measurement.uptake_da,
-                })),
-              },
-        ),
+        reviewed_count: nextPeptides.filter((p) => p.reviewed).length,
+        peptides: nextPeptides,
       };
     });
   }, []);
@@ -191,6 +201,40 @@ export default function App() {
     [detail, applyUpdatedDetail],
   );
 
+  const handleToggleReviewed = useCallback(() => {
+    if (!detail) return;
+    setPeptideReviewed(detail.peptide.peptide_id, !detail.reviewed)
+      .then(applyUpdatedDetail)
+      .catch((err) => setError(String(err)));
+  }, [detail, applyUpdatedDetail]);
+
+  const handleMarkReviewedAndNext = useCallback(() => {
+    if (!detail || !project?.peptides) return;
+    const pid = detail.peptide.peptide_id;
+    const list = project.peptides;
+    const curIdx = list.findIndex((p) => p.peptide_id === pid);
+    // Find next unreviewed peptide after current index (wrapping around)
+    let nextId: number | null = null;
+    for (let offset = 1; offset < list.length; offset++) {
+      const cand = list[(curIdx + offset) % list.length];
+      if (!cand.reviewed) {
+        nextId = cand.peptide_id;
+        break;
+      }
+    }
+    if (nextId === null && curIdx >= 0 && curIdx + 1 < list.length) {
+      nextId = list[curIdx + 1].peptide_id;
+    }
+    setPeptideReviewed(pid, true)
+      .then((updated) => {
+        applyUpdatedDetail(updated);
+        if (nextId !== null && nextId !== pid) {
+          setActivePeptideId(nextId);
+        }
+      })
+      .catch((err) => setError(String(err)));
+  }, [detail, project, applyUpdatedDetail]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -208,13 +252,21 @@ export default function App() {
         return;
       }
 
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'j' || e.key === 'k') {
         e.preventDefault();
         const list = project.peptides;
         const idx = list.findIndex((p) => p.peptide_id === activePeptideId);
         if (idx < 0) return;
-        const next = e.key === 'ArrowDown' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+        const stepDown = e.key === 'ArrowDown' || e.key === 'j';
+        const next = stepDown ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
         setActivePeptideId(list[next].peptide_id);
+      } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleToggleReviewed();
+        } else {
+          handleMarkReviewedAndNext();
+        }
       } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault();
         const rows = detail.rows;
@@ -250,7 +302,17 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [project, detail, activePeptideId, activeFileId, applyUpdatedDetail, handleUndo, handlePeptideQc]);
+  }, [
+    project,
+    detail,
+    activePeptideId,
+    activeFileId,
+    applyUpdatedDetail,
+    handleUndo,
+    handlePeptideQc,
+    handleToggleReviewed,
+    handleMarkReviewedAndNext,
+  ]);
 
   const handleDragRt = useCallback(
     (fileId: number, rtStart: number, rtEnd: number, commit: boolean) => {
@@ -407,6 +469,20 @@ export default function App() {
       .catch((err) => setError(String(err)));
   }, [detail, activeFileId, applyUpdatedDetail]);
 
+  const handleSyncMask = useCallback(() => {
+    if (!detail || activeFileId === null) return;
+    const activeRow = detail.rows.find((r) => r.file.file_id === activeFileId);
+    if (!activeRow) return;
+    syncMaskAcrossPeptide(
+      detail.peptide.peptide_id,
+      activeRow.measurement.masked_channels,
+      activeRow.file.reference_group,
+      activeRow.file.role === 'reference',
+    )
+      .then(applyUpdatedDetail)
+      .catch((err) => setError(String(err)));
+  }, [detail, activeFileId, applyUpdatedDetail]);
+
   const handleResetPeptide = useCallback(() => {
     if (!detail) return;
     resetAllPeptideRows(detail.peptide.peptide_id)
@@ -434,8 +510,8 @@ export default function App() {
   }, []);
 
   const handleOpenProjectClick = useCallback(async () => {
-    if (window.openHde?.pickDirectory) {
-      const dir = await window.openHde.pickDirectory({ title: 'Open .hdxproj Directory' });
+    if (window.hxscope?.pickDirectory) {
+      const dir = await window.hxscope.pickDirectory({ title: 'Open .hdxproj Directory' });
       if (dir) {
         await handleOpenProjectPath(dir);
       }
@@ -626,6 +702,7 @@ export default function App() {
         include_confidences: hxmsConfs.length ? hxmsConfs : ['high', 'medium', 'low'],
         respect_peptide_qc: hxmsRespectPepQc,
         envelope_source: hxmsEnvSource,
+        match_mode: hxmsMatchMode,
       }),
     [
       hxmsProteinName,
@@ -636,6 +713,7 @@ export default function App() {
       hxmsConfs,
       hxmsRespectPepQc,
       hxmsEnvSource,
+      hxmsMatchMode,
     ],
   );
 
@@ -651,10 +729,7 @@ export default function App() {
       <header className="titlebar">
         <div className="tb-left">
           <div className="app-logo">
-            <span className="logo-mark">
-              <FlaskConical size={14} strokeWidth={2.4} />
-            </span>
-            <span>OpenHDE</span>
+            <span>HXScope</span>
           </div>
           <span className="tb-divider" />
           <span className="proj-chip" title={project?.project_dir || ''}>
@@ -708,6 +783,16 @@ export default function App() {
           </button>
           {project?.loaded && (
             <button
+              className="btn-ghost"
+              onClick={() => setSettingsModalVisible(true)}
+              title="Edit project parameters, protein sequence, and actual sample timepoints"
+            >
+              <Settings size={13} />
+              <span>Settings</span>
+            </button>
+          )}
+          {project?.loaded && (
+            <button
               className={
                 project.pfnet_summary && showPfnet ? 'pfnet-toggle' : 'btn-ghost'
               }
@@ -733,11 +818,11 @@ export default function App() {
 
       {!project?.loaded ? (
         <div className="empty-state">
-          <h2 style={{ margin: 0 }}>Welcome to OpenHDE</h2>
+          <h2 style={{ margin: 0 }}>Welcome to HXScope</h2>
           <p style={{ color: 'var(--fg-muted)', maxWidth: 460, margin: 0 }}>
             Open an existing <code>.hdxproj</code> archive built from your Peptide List and{' '}
             <code>.mzXML</code> / <code>.mzML</code> files, or generate one with{' '}
-            <code>open-hde demo</code>.
+            <code>hxscope demo</code>.
           </p>
           {error && <div className="error-banner">{error}</div>}
           <div style={{ display: 'flex', gap: 10 }}>
@@ -766,6 +851,8 @@ export default function App() {
           {/* Left Sidebar: VS Code Peptide Explorer */}
           <PeptideExplorer
             peptides={project.peptides || []}
+            files={project.files || []}
+            hasPfnet={Boolean(project.pfnet_summary)}
             activePeptideId={activePeptideId}
             search={search}
             filter={filter}
@@ -825,6 +912,16 @@ export default function App() {
                     </div>
                   </div>
                 )}
+                {detail && (
+                  <button
+                    className={`btn-reviewed${detail.reviewed ? ' active' : ''}`}
+                    onClick={handleToggleReviewed}
+                    title="Toggle Reviewed status (Shift+V). Press V to mark Reviewed and jump to next unreviewed peptide."
+                  >
+                    <Check size={13} strokeWidth={2.5} />
+                    <span>{detail.reviewed ? 'Reviewed' : 'Mark Reviewed'}</span>
+                  </button>
+                )}
                 <button
                   className="btn-ghost"
                   onClick={handleUndo}
@@ -838,10 +935,19 @@ export default function App() {
                   className="btn-ghost"
                   onClick={handleSyncRt}
                   disabled={!detail || activeFileId === null}
-                  title="Apply the active timepoint RT window to all timepoints of this peptide"
+                  title="Apply the active timepoint RT window to all timepoints in the same group"
                 >
                   <Link2 size={13} />
                   <span>Sync RT</span>
+                </button>
+                <button
+                  className="btn-ghost"
+                  onClick={handleSyncMask}
+                  disabled={!detail || activeFileId === null}
+                  title="Apply the active timepoint masked isotope channels to all timepoints in the same group"
+                >
+                  <FilterX size={13} />
+                  <span>Sync Mask</span>
                 </button>
                 <button
                   className="btn-ghost"
@@ -1081,7 +1187,7 @@ export default function App() {
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Load HXMS File</h3>
             <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
-              Opens any standard <code>.hxms</code> file directly in OpenHDE with raw uptake,
+              Opens any standard <code>.hxms</code> file directly in HXScope with raw uptake,
               isotopic envelopes, QC controls, PFNet overlay, and HXMS re-export (XIC traces are
               omitted).
             </p>
@@ -1198,6 +1304,20 @@ export default function App() {
         <ImportWizard
           onClose={() => setWizardVisible(false)}
           onProjectBuilt={(dir) => handleOpenProjectPath(dir)}
+        />
+      )}
+
+      {/* Project Settings & Sample Table Modal */}
+      {settingsModalVisible && project?.loaded && (
+        <ProjectSettingsModal
+          project={project}
+          onSaved={(updated) => {
+            setProject(updated);
+            if (activePeptideId !== null) {
+              loadPeptide(activePeptideId);
+            }
+          }}
+          onClose={() => setSettingsModalVisible(false)}
         />
       )}
 
@@ -1496,6 +1616,21 @@ export default function App() {
                 </select>
               </label>
             </div>
+
+            <label className="export-field" style={{ marginTop: 10 }}>
+              <span>MATCH Section (Raw m/z Spectra)</span>
+              <select
+                className="mode-select"
+                value={hxmsMatchMode}
+                onChange={(e) =>
+                  setHxmsMatchMode(e.target.value as 'fine' | 'centroid' | 'none')
+                }
+              >
+                <option value="fine">Uncentroided fine profile (mz:int;... per peak)</option>
+                <option value="centroid">Centroided peaks (mz:int per peak)</option>
+                <option value="none">Omit MATCH section</option>
+              </select>
+            </label>
 
             <div className="export-checks">
               <span className="export-checks-lbl">Include Timepoint QC:</span>

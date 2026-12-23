@@ -9,14 +9,14 @@ from typing import Optional
 import numpy as np
 from scipy.signal import find_peaks, savgol_filter
 
-from open_hde.core.chemistry import isotope_channel_mzs
-from open_hde.core.peak_picking import (
+from hxscope.core.chemistry import isotope_channel_mzs
+from hxscope.core.peak_picking import (
     PROFILE_GRID_LEN,
     deconvolve_profile_envelope,
     extract_scan_local_profiles,
 )
-from open_hde.io.ms_reader import MS2Trigger, ScanRecord, iter_scans
-from open_hde.models import PeptideTarget
+from hxscope.io.ms_reader import MS2Trigger, ScanRecord, iter_scans
+from hxscope.models import PeptideTarget
 
 
 @dataclass

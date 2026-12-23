@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from open_hde.core.chemistry import monoisotopic_mz, peptide_formula
+from hxscope.core.chemistry import monoisotopic_mz, peptide_formula
 
 # IUPAC representative natural isotopic abundances indexed by nominal mass offset (0, +1, +2, ...)
 ELEMENT_ISOTOPES: dict[str, np.ndarray] = {

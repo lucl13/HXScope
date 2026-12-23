@@ -6,9 +6,9 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.fitting import detect_isolated_interference_channels, fit_natural_envelope
-from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio
-from open_hde.core.xic import (
+from hxscope.core.fitting import detect_isolated_interference_channels, fit_natural_envelope
+from hxscope.core.scoring import assign_confidence, compute_aliasing_ratio
+from hxscope.core.xic import (
     PeptideSlice,
     XicPeakCandidate,
     estimate_xic_baseline_and_noise,
@@ -16,8 +16,8 @@ from open_hde.core.xic import (
     slice_xic_trace,
     sum_slice_in_rt_window,
 )
-from open_hde.io.ms_reader import MS2Trigger
-from open_hde.models import AnalysisConfig, EnvelopeFitResult, MeasurementResult, PeptideTarget
+from hxscope.io.ms_reader import MS2Trigger
+from hxscope.models import AnalysisConfig, EnvelopeFitResult, MeasurementResult, PeptideTarget
 
 
 def find_matching_ms2_rts(

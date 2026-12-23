@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from open_hde.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides
-from open_hde.core.deuterated import evaluate_window_override
-from open_hde.core.uptake import build_raw_uptake_series
-from open_hde.core.xic import sum_raw_spectrum_in_rt_window
-from open_hde.io.peptide_list import PeptideColumnMapping
-from open_hde.models import AnalysisConfig
-from open_hde.pipeline import InputFileEntry, build_project
-from open_hde.storage.project_db import ProjectDB
-from open_hde.storage.slice_store import SliceStore
+from hxscope.core.chemistry import DEUTERIUM_SHIFT, max_exchangeable_amides
+from hxscope.core.deuterated import evaluate_window_override
+from hxscope.core.uptake import build_raw_uptake_series
+from hxscope.core.xic import sum_raw_spectrum_in_rt_window
+from hxscope.io.peptide_list import PeptideColumnMapping
+from hxscope.models import AnalysisConfig
+from hxscope.pipeline import InputFileEntry, build_project
+from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.slice_store import SliceStore
 from tests.synthetic_ms import (
     SyntheticPeptideSignal,
     write_synthetic_mzml,

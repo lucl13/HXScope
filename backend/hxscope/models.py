@@ -1,4 +1,4 @@
-"""Shared data models and configuration schemas for OpenHDE."""
+"""Shared data models and configuration schemas for HXScope."""
 
 from __future__ import annotations
 
@@ -51,6 +51,7 @@ class PeptideTarget:
     natural_envelope: list[float] = field(default_factory=list)
     natural_centroid_mz: float = 0.0
     qc_status: Optional[ConfidenceLevel] = None
+    reviewed: bool = False
 
 
 @dataclass

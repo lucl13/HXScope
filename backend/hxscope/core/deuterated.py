@@ -6,21 +6,21 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.fitting import (
+from hxscope.core.fitting import (
     detect_isolated_interference_channels,
     fit_deuterated_envelope,
     fit_natural_envelope,
 )
-from open_hde.core.scoring import assign_confidence, compute_aliasing_ratio, rt_interval_iou
-from open_hde.core.uptake import compute_raw_uptake
-from open_hde.core.xic import (
+from hxscope.core.scoring import assign_confidence, compute_aliasing_ratio, rt_interval_iou
+from hxscope.core.uptake import compute_raw_uptake
+from hxscope.core.xic import (
     PeptideSlice,
     estimate_xic_baseline_and_noise,
     find_xic_peaks,
     slice_xic_trace,
     sum_slice_in_rt_window,
 )
-from open_hde.models import (
+from hxscope.models import (
     AnalysisConfig,
     EnvelopeFitResult,
     FitMode,

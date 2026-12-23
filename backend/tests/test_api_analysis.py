@@ -6,8 +6,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from open_hde.api.app import create_app
-from open_hde.demo import create_demo_project
+from hxscope.api.app import create_app
+from hxscope.demo import create_demo_project
 
 
 def test_full_analysis_api_workflow(tmp_path: Path):
@@ -164,8 +164,13 @@ def test_full_analysis_api_workflow(tmp_path: Path):
     assert "METADATA    PROTEIN_NAME        DEMO" in hxms_text
     assert "METADATA    D2O_SATURATION      0.863" in hxms_text
     assert "TITLE_TP    INDEX" in hxms_text
+    assert "REMARK      ROW_" not in hxms_text
+    assert "PTM         0000    NAN" in hxms_text
+    assert "TITLE_MATCH TP_ID" in hxms_text
     tp_lines_all = [ln for ln in hxms_text.splitlines() if ln.startswith("TP ")]
+    match_lines_all = [ln for ln in hxms_text.splitlines() if ln.startswith("MATCH ")]
     assert len(tp_lines_all) > 0
+    assert len(match_lines_all) == len(tp_lines_all)
 
     # Rejecting a peptide excludes its TP rows from HXMS export
     client.post(f"/api/peptides/{pid}/qc", json={"confidence": "excluded"})
@@ -173,3 +178,54 @@ def test_full_analysis_api_workflow(tmp_path: Path):
     assert hxms_rej.status_code == 200
     tp_lines_after_rej = [ln for ln in hxms_rej.text.splitlines() if ln.startswith("TP ")]
     assert len(tp_lines_after_rej) < len(tp_lines_all)
+
+    # 11. Explicit peptide Reviewed flag (independent of Auto QC)
+    rev_on = client.post(f"/api/peptides/{pid}/reviewed", json={"reviewed": True})
+    assert rev_on.status_code == 200
+    assert rev_on.json()["reviewed"] is True
+    proj_after_rev = client.get("/api/project").json()
+    assert proj_after_rev["reviewed_count"] == 1
+    rev_off = client.post(f"/api/peptides/{pid}/reviewed", json={"reviewed": False})
+    assert rev_off.status_code == 200
+    assert rev_off.json()["reviewed"] is False
+
+    # 12. Sync Mask across deuterated/FD rows (leaves 0s Ref unmasked unless requested)
+    sm_resp = client.post(
+        f"/api/peptides/{pid}/sync-mask",
+        json={"masked_channels": [3], "include_reference": False},
+    )
+    assert sm_resp.status_code == 200
+    sm_rows = sm_resp.json()["rows"]
+    for row in sm_rows:
+        if row["file"]["role"] == "reference":
+            assert 3 not in row["measurement"]["masked_channels"]
+        else:
+            assert 3 in row["measurement"]["masked_channels"]
+
+    # 13. Project Settings & Sample Table update (actual labeling timepoints preserved in place)
+    deut_files = [f for f in proj_after_rev["files"] if f["role"] == "deuterated"]
+    target_f = deut_files[0]
+    new_time = float(target_f["timepoint_sec"]) + 12.0
+    upd_resp = client.put(
+        "/api/project/settings",
+        json={
+            "name": "Demo_Updated",
+            "d2o_fraction": 0.863,
+            "files": [
+                {
+                    "file_id": target_f["file_id"],
+                    "role": target_f["role"],
+                    "state": target_f["state"],
+                    "timepoint_sec": new_time,
+                    "replicate": target_f["replicate"],
+                    "reference_group": target_f["reference_group"],
+                }
+            ],
+        },
+    )
+    assert upd_resp.status_code == 200
+    upd_proj = upd_resp.json()
+    assert upd_proj["name"] == "Demo_Updated"
+    assert abs(upd_proj["config"]["d2o_fraction"] - 0.863) < 1e-6
+    matched_f = next(f for f in upd_proj["files"] if f["file_id"] == target_f["file_id"])
+    assert abs(matched_f["timepoint_sec"] - new_time) < 1e-6

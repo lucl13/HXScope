@@ -10,7 +10,7 @@ from typing import Optional
 
 import numpy as np
 
-from open_hde.core.xic import PeptideSlice
+from hxscope.core.xic import PeptideSlice
 
 _MAGIC_START = b"OHDESLC1"
 _MAGIC_END = b"OHDEEND1"
