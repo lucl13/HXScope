@@ -54,7 +54,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/lucl13/HXScope"
+Homepage = "https://hxscope.cl4354.workers.dev/"
 Repository = "https://github.com/lucl13/HXScope"
 Issues = "https://github.com/lucl13/HXScope/issues"
 
