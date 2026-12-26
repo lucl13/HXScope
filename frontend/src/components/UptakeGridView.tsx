@@ -107,7 +107,7 @@ interface MiniPlotProps {
   onSelectPeptide: (peptideId: number, focusFileId?: number) => void;
 }
 
-const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
+export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
   ({
     peptide,
     projectTimeRange,

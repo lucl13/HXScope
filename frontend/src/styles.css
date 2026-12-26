@@ -297,7 +297,8 @@ body,
   background: var(--accent-soft);
   border-color: var(--accent);
 }
-.btn-ghost:disabled {
+.btn-ghost:disabled,
+.btn-primary:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }

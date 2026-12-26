@@ -67,7 +67,7 @@ const peptideQcOptions = [
   { level: 'excluded', label: 'Rejected', key: '0' },
 ] as const;
 
-export default function App() {
+export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) {
   const [project, setProject] = useState<ProjectSummary | null>(null);
   const [detail, setDetail] = useState<PeptideDetailResponse | null>(null);
   const [activePeptideId, setActivePeptideId] = useState<number | null>(null);
@@ -1054,22 +1054,32 @@ export default function App() {
           <span className="tb-divider" />
           <button
             className={project?.loaded ? 'btn-ghost' : 'btn-primary'}
+            disabled={websiteDemo}
+            title={websiteDemo ? 'Use the installed app to import your own data' : undefined}
             onClick={() => setWizardVisible(true)}
           >
             <Plus size={13} />
             <span>New</span>
           </button>
-          <button className="btn-ghost" onClick={handleOpenProjectClick}>
+          <button
+            className="btn-ghost"
+            disabled={websiteDemo}
+            title={websiteDemo ? 'The website demo uses an isolated example project' : undefined}
+            onClick={handleOpenProjectClick}
+          >
             <FolderOpen size={13} />
             <span>Open</span>
           </button>
           <button
             className="btn-ghost"
+            disabled={websiteDemo}
             onClick={() => {
               setHxmsLoadError(null);
               setHxmsModalVisible(true);
             }}
-            title="Load an existing .hxms file directly for uptake, envelope, and PFNet QC"
+            title={websiteDemo
+              ? 'Use the installed app to load your own HXMS files'
+              : 'Load an existing .hxms file directly for uptake, envelope, and PFNet QC'}
           >
             <FileText size={13} />
             <span>Load HXMS</span>
@@ -1117,8 +1127,11 @@ export default function App() {
                 project.pfnet_summary && showPfnet ? 'pfnet-toggle' : 'btn-ghost'
               }
               onClick={openPfnetDialog}
+              disabled={websiteDemo}
               title={
-                project.pfnet_available
+                websiteDemo
+                  ? 'PFNet requires the installed app and a configured model environment'
+                  : project.pfnet_available
                   ? 'Open PFNet options, overlay controls, and prediction settings'
                   : 'Open PFNet options (PFNet environment not detected)'
               }

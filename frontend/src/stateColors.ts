@@ -28,8 +28,17 @@ export function buildStateColorMap(
   canonicalStates: string[],
   theme: 'light' | 'dark',
 ): Map<string, string> {
-  const palette = theme === 'light' ? STATE_PALETTE_LIGHT : STATE_PALETTE_DARK;
   const map = new Map<string, string>();
+  if (canonicalStates.length === 2) {
+    // Pair 2-state comparisons (e.g. Apo / Bound) in sky blue + sage green
+    // to match the website preview while keeping 3+ state projects canonical.
+    const twoState = theme === 'light'
+      ? ['#2563eb', '#2e7d32']
+      : ['#74ade8', '#a1c181'];
+    canonicalStates.forEach((st, idx) => map.set(st, twoState[idx]));
+    return map;
+  }
+  const palette = theme === 'light' ? STATE_PALETTE_LIGHT : STATE_PALETTE_DARK;
   canonicalStates.forEach((st, idx) => {
     map.set(st, palette[idx % palette.length]);
   });

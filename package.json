@@ -1,0 +1,13 @@
+{
+  "name": "hxscope-website",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node site/scripts/dev.mjs",
+    "build": "vite build site",
+    "preview": "node site/scripts/dev.mjs --preview"
+  },
+  "dependencies": { "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^1.95.0" },
+  "devDependencies": { "vite": "^6.4.1" }
+}
