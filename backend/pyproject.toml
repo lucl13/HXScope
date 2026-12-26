@@ -6,7 +6,33 @@ build-backend = "hatchling.build"
 name = "hxscope"
 version = "0.1.0"
 description = "Interactive HDX-MS spectral analysis, peak curation, and isotopic envelope review studio"
+dynamic = ["readme"]
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE*"]
+authors = [
+    { name = "Chenlin Lu" },
+]
+keywords = [
+    "hdx-ms",
+    "hydrogen-deuterium-exchange",
+    "mass-spectrometry",
+    "proteomics",
+    "structural-biology",
+    "bioinformatics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
@@ -30,6 +56,11 @@ dev = [
 [project.scripts]
 hxscope = "hxscope.cli:main"
 open-hde = "hxscope.cli:main"
+
+[tool.hatch.metadata.hooks.custom]
+
+[tool.hatch.build]
+artifacts = ["hxscope/_frontend_dist/**"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["hxscope"]

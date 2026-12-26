@@ -659,7 +659,7 @@ def build_analysis_router() -> APIRouter:
                 if isinstance(pfnet_result, dict)
                 else {}
             )
-            _, pfnet_py = resolve_pfnet_environment()
+            pfnet_root, pfnet_py = resolve_pfnet_environment()
 
             peptide_items = []
             for p in peptides:
@@ -712,6 +712,7 @@ def build_analysis_router() -> APIRouter:
                 "confidence_counts": db.confidence_summary(),
                 "reviewed_count": sum(1 for p in peptides if p.reviewed),
                 "pfnet_available": pfnet_py is not None and pfnet_py.exists(),
+                "pfnet_root": str(pfnet_root) if pfnet_root else None,
                 "pfnet_summary": summarize_pfnet_result(pfnet_result),
                 "files": [
                     {**dataclasses.asdict(f), "label": file_labels.get(f.file_id, _format_tp_label(f))}

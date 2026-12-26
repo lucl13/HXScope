@@ -14,6 +14,8 @@ build/
 # Node / Electron / Vite
 node_modules/
 frontend/dist/
+backend/hxscope/_frontend_dist/
+backend/LICENSE
 electron/dist/
 electron/release/
 *.log
@@ -30,6 +32,16 @@ pnpm-debug.log*
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal
+
+# Local benchmark/scratch outputs & agent memory notes
+/test/
+PLAN.md
+AGENTS.md
+AGENTS.*.md
+CLAUDE.md
+CLAUDE.*.md
+GEMINI.md
+GEMINI.*.md
 
 # OS / Editor
 .DS_Store

@@ -259,6 +259,7 @@ export function runPfnetPrediction(body: {
   include_confidences?: ConfidenceLevel[];
   respect_peptide_qc?: boolean;
   model_type?: 'envelope' | 'centroid';
+  pfnet_root?: string;
 }): Promise<{ job_id: string; status: string }> {
   return jsonFetch<{ job_id: string; status: string }>('/api/pfnet/run', {
     method: 'POST',

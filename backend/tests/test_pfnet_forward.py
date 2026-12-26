@@ -139,3 +139,25 @@ def test_pfnet_api_overlay_on_demo_project(tmp_path: Path):
     clr = client.delete("/api/pfnet")
     assert clr.status_code == 200
     assert client.get("/api/pfnet/status").json()["result"] is None
+    assert client.get("/api/pfnet/status").json()["pfnet_repo_url"] == "https://github.com/glasgowlab/PFNet"
+
+
+def test_pfnet_environment_discovery(tmp_path: Path, monkeypatch):
+    from hxscope.core.pfnet_runner import resolve_pfnet_environment
+
+    monkeypatch.delenv("HXSCOPE_PFNET_ROOT", raising=False)
+    monkeypatch.delenv("HXSCOPE_PFNET_PYTHON", raising=False)
+
+    fake_root = tmp_path / "PFNet"
+    fake_py = fake_root / ".pixi" / "envs" / "cuda" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    root, py = resolve_pfnet_environment(str(fake_root))
+    assert root == fake_root
+    assert py == fake_py
+
+    monkeypatch.setenv("HXSCOPE_PFNET_ROOT", str(fake_root))
+    root2, py2 = resolve_pfnet_environment()
+    assert root2 == fake_root
+    assert py2 == fake_py

@@ -108,6 +108,13 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
+  const [pfnetRootInput, setPfnetRootInput] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('hxscope_pfnet_root') || '';
+    } catch {
+      return '';
+    }
+  });
   const [pfnetJobStatus, setPfnetJobStatus] = useState<{
     running: boolean;
     message: string;
@@ -893,6 +900,7 @@ export default function App() {
   const openPfnetDialog = useCallback(() => {
     setHxmsProteinName(project?.protein_name || project?.name || 'PROTEIN');
     setHxmsD2o(String(project?.config?.d2o_fraction ?? 0.863));
+    setPfnetRootInput((prev) => prev || project?.pfnet_root || '');
     setPfnetJobStatus((prev) => ({ ...prev, error: null }));
     setPfnetModalVisible(true);
   }, [project]);
@@ -905,6 +913,16 @@ export default function App() {
       if (hxmsIncludeHigh) confs.push('high');
       if (hxmsIncludeMed) confs.push('medium');
       if (hxmsIncludeLow) confs.push('low');
+      const trimmedPfnetRoot = pfnetRootInput.trim();
+      try {
+        if (trimmedPfnetRoot) {
+          window.localStorage.setItem('hxscope_pfnet_root', trimmedPfnetRoot);
+        } else {
+          window.localStorage.removeItem('hxscope_pfnet_root');
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
       const { job_id } = await runPfnetPrediction({
         protein_name: hxmsProteinName.trim() || undefined,
         protein_state: hxmsProteinState.trim() || 'APO',
@@ -914,6 +932,7 @@ export default function App() {
         include_confidences: confs.length ? confs : ['high', 'medium', 'low'],
         respect_peptide_qc: hxmsRespectPepQc,
         model_type: pfnetModelType,
+        pfnet_root: trimmedPfnetRoot || undefined,
       });
 
       const poll = async () => {
@@ -957,6 +976,7 @@ export default function App() {
     hxmsIncludeLow,
     hxmsRespectPepQc,
     pfnetModelType,
+    pfnetRootInput,
     loadProjectSummary,
     loadPeptide,
     activePeptideId,
@@ -1812,7 +1832,45 @@ export default function App() {
                   <option value="centroid">Centroid</option>
                 </select>
               </label>
+              <label className="export-field" style={{ gridColumn: '1 / -1' }}>
+                <span>PFNet Directory (optional)</span>
+                <input
+                  className="search-input"
+                  style={{ paddingLeft: 10 }}
+                  placeholder="Auto-detected via HXSCOPE_PFNET_ROOT or ~/PFNet (e.g. /path/to/PFNet)"
+                  value={pfnetRootInput}
+                  onChange={(e) => setPfnetRootInput(e.target.value)}
+                  disabled={pfnetJobStatus.running}
+                />
+              </label>
             </div>
+
+            {!project?.pfnet_available && !pfnetRootInput.trim() && (
+              <div
+                style={{
+                  marginTop: 10,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--surface-2)',
+                  fontSize: 11.5,
+                  color: 'var(--fg-muted)',
+                  lineHeight: 1.5,
+                }}
+              >
+                Optional PFNet environment not detected. Install{' '}
+                <a
+                  href="https://github.com/glasgowlab/PFNet"
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: 'var(--accent)', textDecoration: 'underline' }}
+                >
+                  glasgowlab/PFNet
+                </a>{' '}
+                (<code>git clone https://github.com/glasgowlab/PFNet &amp;&amp; cd PFNet &amp;&amp; pixi install</code>),
+                then set <code>HXSCOPE_PFNET_ROOT</code> or enter the PFNet folder above.
+              </div>
+            )}
 
             <div className="export-checks">
               <span className="export-checks-lbl">Input Timepoint QC:</span>
@@ -1909,7 +1967,10 @@ export default function App() {
                 <button
                   className="btn-primary"
                   onClick={handleLaunchPfnet}
-                  disabled={pfnetJobStatus.running || !project?.pfnet_available}
+                  disabled={
+                    pfnetJobStatus.running ||
+                    (!project?.pfnet_available && !pfnetRootInput.trim())
+                  }
                 >
                   <Sparkles size={13} />
                   <span>

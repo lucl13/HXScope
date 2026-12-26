@@ -17,11 +17,27 @@ from tests.synthetic_ms import SyntheticPeptideSignal, write_synthetic_mzml, wri
 
 
 def test_fastapi_health():
-    client = TestClient(create_app())
-    resp = client.get("/api/health")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "ok"
+    with TestClient(create_app()) as client:
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert "ui_available" in body
+
+
+def test_frontend_dist_env_and_bundled_resolution(tmp_path: Path, monkeypatch):
+    from hxscope.api.app import _resolve_default_frontend_dist
+
+    custom_dist = tmp_path / "custom_ui"
+    custom_dist.mkdir()
+    (custom_dist / "index.html").write_text("<html><body>HXScope</body></html>", encoding="utf-8")
+
+    monkeypatch.setenv("HXSCOPE_FRONTEND_DIST", str(custom_dist))
+    assert _resolve_default_frontend_dist() == custom_dist
+
+    with TestClient(create_app()) as client:
+        assert client.get("/api/health").json()["ui_available"] is True
+        assert "HXScope" in client.get("/").text
 
 
 def test_cli_inspect_build_export_and_live_refit_latency(tmp_path: Path, capsys):

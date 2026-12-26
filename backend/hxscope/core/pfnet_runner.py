@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from typing import Callable, Literal, Optional
 
@@ -24,7 +26,7 @@ from hxscope.models import ConfidenceLevel, MSFileSpec, MeasurementResult, Pepti
 from hxscope.storage.project_db import ProjectDB
 from hxscope.storage.slice_store import SliceStore
 
-DEFAULT_PFNET_ROOT = ""
+PFNET_REPO_URL = "https://github.com/glasgowlab/PFNet"
 
 
 @dataclass
@@ -42,25 +44,61 @@ class PfnetRunOptions:
     pfnet_root: Optional[str] = None
 
 
+def _find_python_in_pfnet_root(root: Path) -> Optional[Path]:
+    """Return the first existing Python executable inside a PFNet clone."""
+    if not root.exists():
+        return None
+    candidates = [
+        root / ".pixi" / "envs" / "default" / "bin" / "python",
+        root / ".pixi" / "envs" / "cuda" / "bin" / "python",
+        root / ".pixi" / "envs" / "default" / "python.exe",
+        root / ".pixi" / "envs" / "cuda" / "python.exe",
+        root / ".venv" / "bin" / "python",
+        root / ".venv" / "Scripts" / "python.exe",
+        root / "venv" / "bin" / "python",
+        root / "venv" / "Scripts" / "python.exe",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
 def resolve_pfnet_environment(pfnet_root: Optional[str] = None) -> tuple[Optional[Path], Optional[Path]]:
-    """Locate the PFNet root directory and its Python interpreter."""
-    env_python = os.environ.get("HXSCOPE_PFNET_PYTHON")
-    root_str = pfnet_root or os.environ.get("HXSCOPE_PFNET_ROOT") or DEFAULT_PFNET_ROOT
-    root = Path(root_str) if root_str else None
+    """Locate a PFNet clone (https://github.com/glasgowlab/PFNet) and its Python interpreter."""
+    explicit_root = (pfnet_root or "").strip()
+    if explicit_root:
+        root = Path(explicit_root).expanduser()
+        return root, _find_python_in_pfnet_root(root)
 
-    if env_python and Path(env_python).exists():
-        return root, Path(env_python)
+    env_root_str = (os.environ.get("HXSCOPE_PFNET_ROOT") or "").strip()
+    env_root = Path(env_root_str).expanduser() if env_root_str else None
+    env_python_str = (os.environ.get("HXSCOPE_PFNET_PYTHON") or "").strip()
+    if env_python_str:
+        py_path = Path(env_python_str).expanduser()
+        if py_path.exists():
+            return env_root, py_path
 
-    if root is not None and root.exists():
-        candidates = [
-            root / ".pixi" / "envs" / "default" / "bin" / "python",
-            root / ".venv" / "bin" / "python",
-            root / "venv" / "bin" / "python",
-        ]
-        for cand in candidates:
-            if cand.exists():
-                return root, cand
-    return root, None
+    if env_root is not None:
+        return env_root, _find_python_in_pfnet_root(env_root)
+
+    # Probe common user clone locations for https://github.com/glasgowlab/PFNet
+    for candidate_root in (
+        Path.cwd() / "PFNet",
+        Path.home() / "PFNet",
+        Path.home() / "pfnet",
+        Path.home() / "src" / "PFNet",
+        Path.home() / "projects" / "PFNet",
+    ):
+        found_py = _find_python_in_pfnet_root(candidate_root)
+        if found_py is not None:
+            return candidate_root, found_py
+
+    # Fallback: PFNet installed directly in the current Python environment
+    if importlib.util.find_spec("pfnet") is not None:
+        return None, Path(sys.executable)
+
+    return None, None
 
 
 def _poisson_binomial_pmf(p: np.ndarray) -> np.ndarray:
@@ -347,9 +385,11 @@ def run_pfnet_for_project(
 
     pfnet_root, pfnet_python = resolve_pfnet_environment(opts.pfnet_root)
     if pfnet_python is None or not pfnet_python.exists():
+        checked = f" (checked {pfnet_root})" if pfnet_root is not None else ""
         raise RuntimeError(
-            f"PFNet Python environment not found (checked {pfnet_root}). "
-            "Set HXSCOPE_PFNET_ROOT or HXSCOPE_PFNET_PYTHON."
+            f"PFNet Python environment not found{checked}. "
+            f"Install PFNet from {PFNET_REPO_URL} (pixi install) and set "
+            "HXSCOPE_PFNET_ROOT, HXSCOPE_PFNET_PYTHON, or specify the PFNet directory."
         )
 
     emit("export", 1, 3, "Exporting curated HXMS input for PFNet")

@@ -5,8 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
+import tempfile
+import threading
+import time
+import webbrowser
 from pathlib import Path
+
+from hxscope import __version__
 
 from hxscope.demo import create_demo_project
 from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
@@ -131,11 +138,56 @@ def _cmd_import_hxms(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_demo_dir(explicit_project: str | None = None) -> Path:
+    if explicit_project:
+        return Path(explicit_project).resolve()
+    preferred = Path.home() / ".hxscope" / "demo_protein.hdxproj"
+    try:
+        preferred.parent.mkdir(parents=True, exist_ok=True)
+        return preferred
+    except OSError:
+        return Path(tempfile.gettempdir()) / "hxscope_demo.hdxproj"
+
+
+def _open_browser_when_ready(host: str, port: int, url: str, timeout_sec: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+                return
+        except OSError:
+            time.sleep(0.15)
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
-    if args.project:
+    if args.demo:
+        demo_dir = _resolve_demo_dir(args.project)
+        if (demo_dir / "project.sqlite").exists():
+            print(f"Opening demo project: {demo_dir}", flush=True)
+        else:
+            print(f"Generating synthetic demo project: {demo_dir}", flush=True)
+            create_demo_project(demo_dir)
+        os.environ["HXSCOPE_PROJECT"] = str(demo_dir)
+    elif args.project:
         os.environ["HXSCOPE_PROJECT"] = str(Path(args.project).resolve())
+
+    browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+    url = f"http://{browser_host}:{args.port}"
+    print(f"HXScope v{__version__} running at {url}", flush=True)
+
+    if args.open:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(browser_host, args.port, url),
+            daemon=True,
+        ).start()
+
     uvicorn.run(
         "hxscope.api.app:app",
         host=args.host,
@@ -195,6 +247,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_srv = sub.add_parser("serve", help="Run the FastAPI backend (and built UI if available)")
     p_srv.add_argument("--project", default=None, help="Optional .hdxproj directory to open on startup")
+    p_srv.add_argument(
+        "--demo",
+        action="store_true",
+        help="Generate (if needed) and open the built-in 6-peptide synthetic demo project",
+    )
+    p_srv.add_argument(
+        "--open",
+        action="store_true",
+        help="Automatically open HXScope in your default web browser once the server is ready",
+    )
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--reload", action="store_true")

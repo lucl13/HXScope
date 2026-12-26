@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from hxscope.core.pfnet_runner import (
+    PFNET_REPO_URL,
     PfnetRunOptions,
     resolve_pfnet_environment,
     run_pfnet_for_project,
@@ -45,6 +46,7 @@ def build_pfnet_router() -> APIRouter:
             "available": py is not None and py.exists(),
             "pfnet_root": str(root) if root else None,
             "pfnet_python": str(py) if py else None,
+            "pfnet_repo_url": PFNET_REPO_URL,
             "result": summary,
         }
 
@@ -58,9 +60,14 @@ def build_pfnet_router() -> APIRouter:
 
         root, py = resolve_pfnet_environment(payload.pfnet_root)
         if py is None or not py.exists():
+            checked = f" (checked {root})" if root else ""
             raise HTTPException(
                 status_code=400,
-                detail=f"PFNet environment not found (checked {root}). Set HXSCOPE_PFNET_ROOT.",
+                detail=(
+                    f"PFNet environment not found{checked}. "
+                    f"Install PFNet from {PFNET_REPO_URL} (pixi install) and set "
+                    "HXSCOPE_PFNET_ROOT or enter your PFNet directory path."
+                ),
             )
 
         valid_confs = tuple(

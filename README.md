@@ -28,24 +28,56 @@ An open-source, interactive HDX-MS spectral analysis, peak curation, and isotopi
 | `Ctrl/Cmd + Z` | Undo last manual edit on active peptide |
 | `Shift + Wheel` / Y-strip drag | Zoom Y-axis on XIC or Envelope plot (`Double-click` to reset) |
 
-## Quick Start (Browser Mode)
+## Quick Start (One-Line Install, Browser Mode)
+
+HXScope ships as a self-contained Python wheel (including the compiled React frontend — no Node.js required for end users):
 
 ```bash
-# 1. Build the frontend once
-cd frontend && npm install && npm run build
+# Install from a built wheel (local file, GitHub Release URL, or PyPI)
+uv tool install hxscope
+# or with pip:
+pip install hxscope
 
-# 2. Install the Python backend in editable mode
-cd ../backend && uv pip install --no-deps -e .
-
-# 3. Generate a synthetic 6-peptide demo .hdxproj
-.venv/bin/hxscope demo -o /tmp/demo_protein.hdxproj
-
-# 4. Launch the backend + built web UI (open http://127.0.0.1:8765)
-.venv/bin/hxscope serve --project /tmp/demo_protein.hdxproj --host 127.0.0.1 --port 8765
+# Launch immediately with the built-in 6-peptide synthetic demo project and open your browser
+hxscope serve --demo --open
 ```
 
-For remote Linux servers, forward port `8765` over SSH (`ssh -L 8765:127.0.0.1:8765 <server>`) and open `http://127.0.0.1:8765` locally.
+To open an existing `.hdxproj` project directly:
 
-## Documentation
+```bash
+hxscope serve --project /path/to/my_experiment.hdxproj --open
+```
 
-See [PLAN.md](./PLAN.md) for the architecture overview and scientific algorithm specifications.
+For remote Linux servers, run `hxscope serve --host 127.0.0.1 --port 8765`, forward port `8765` over SSH (`ssh -L 8765:127.0.0.1:8765 <server>`), and open `http://127.0.0.1:8765` locally.
+
+## Optional: PFNet Integration
+
+HXScope can invoke [PFNet](https://github.com/glasgowlab/PFNet) on demand from the toolbar `PFNet` dialog for residue-level protection factor prediction and reconstructed isotopic envelope overlays:
+
+```bash
+# Install PFNet once via Pixi (see https://github.com/glasgowlab/PFNet)
+git clone https://github.com/glasgowlab/PFNet.git ~/PFNet
+cd ~/PFNet && pixi install   # or: pixi install -e cuda
+```
+
+HXScope auto-detects `~/PFNet` and `./PFNet`, or you can set `HXSCOPE_PFNET_ROOT=/path/to/PFNet` (or enter the PFNet folder directly in the `PFNet` modal).
+
+## Development & Building a Release Wheel
+
+```bash
+# Build a self-contained wheel (frontend + backend) into dist/hxscope-*.whl
+./scripts/build_wheel.sh --verify
+
+# Editable dev setup
+cd frontend && npm install && npm run build
+cd ../backend && uv pip install --no-deps -e .
+.venv/bin/hxscope serve --demo
+```
+
+## Desktop Wrapper (Optional)
+
+An experimental Electron desktop shell lives in [`electron/`](./electron/); for most local and remote HPC workflows, the Python wheel + browser mode above is recommended.
+
+## License
+
+MIT License — Copyright (c) 2026 Chenlin Lu. See [LICENSE](./LICENSE) for details.

@@ -132,6 +132,7 @@ export interface ProjectSummary {
   confidence_counts?: Record<string, number>;
   reviewed_count?: number;
   pfnet_available?: boolean;
+  pfnet_root?: string | null;
   pfnet_summary?: PfnetSummary | null;
   files?: MSFileSpec[];
   peptides?: PeptideSummaryItem[];

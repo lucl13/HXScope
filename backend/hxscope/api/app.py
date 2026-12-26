@@ -20,15 +20,20 @@ from hxscope.jobs.runner import JobManager
 
 
 def _resolve_default_frontend_dist() -> Optional[Path]:
-    env_dir = os.environ.get("OPEN_HDE_FRONTEND_DIST")
-    if env_dir:
-        p = Path(env_dir)
-        if (p / "index.html").exists():
-            return p
-    # Check monorepo sibling: open_hde/frontend/dist
-    candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
-    if (candidate / "index.html").exists():
-        return candidate
+    for env_key in ("HXSCOPE_FRONTEND_DIST", "OPEN_HDE_FRONTEND_DIST"):
+        env_dir = os.environ.get(env_key)
+        if env_dir:
+            p = Path(env_dir)
+            if (p / "index.html").exists():
+                return p
+    # 1. Monorepo sibling (editable dev install): <repo>/frontend/dist
+    monorepo_candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    if (monorepo_candidate / "index.html").exists():
+        return monorepo_candidate
+    # 2. Bundled wheel static assets: hxscope/_frontend_dist
+    bundled_candidate = Path(__file__).resolve().parent.parent / "_frontend_dist"
+    if (bundled_candidate / "index.html").exists():
+        return bundled_candidate
     return None
 
 
@@ -49,20 +54,23 @@ def create_app(
     app.state.session = ProjectSession(initial_proj)
     app.state.jobs = JobManager()
 
+    dist_path = Path(frontend_dist) if frontend_dist else _resolve_default_frontend_dist()
+    ui_available = dist_path is not None and (dist_path / "index.html").exists()
+
     @app.get("/api/health")
     def health() -> dict[str, object]:
         return {
             "status": "ok",
             "version": __version__,
             "project_loaded": app.state.session.project_dir is not None,
+            "ui_available": ui_available,
         }
 
     app.include_router(build_analysis_router())
     app.include_router(build_import_router())
     app.include_router(build_pfnet_router())
 
-    dist_path = Path(frontend_dist) if frontend_dist else _resolve_default_frontend_dist()
-    if dist_path is not None and (dist_path / "index.html").exists():
+    if ui_available and dist_path is not None:
         assets_dir = dist_path / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
