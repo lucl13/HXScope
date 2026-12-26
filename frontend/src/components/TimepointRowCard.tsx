@@ -22,7 +22,7 @@ interface TimepointRowCardProps {
   onResetRow: () => void;
 }
 
-export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
+export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   row,
   isActive,
   rtRange,
@@ -41,10 +41,17 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
 }) => {
   const m = row.measurement;
   const isRef = row.file.role === 'reference';
+  const isFd = row.file.role === 'fully_deuterated';
   const uptakeText = isRef
     ? '0.00 D (Ref)'
     : m.uptake_da !== null
-      ? `${m.uptake_da.toFixed(2)} D${m.uptake_pct !== null ? ` (${m.uptake_pct.toFixed(0)}%)` : ''}`
+      ? `${m.uptake_da.toFixed(2)} D${
+          m.uptake_pct !== null
+            ? isFd
+              ? ` (${m.uptake_pct.toFixed(0)}% ret)`
+              : ` (${m.uptake_pct.toFixed(0)}%)`
+            : ''
+        }`
       : 'N/A';
   const maskText = m.masked_channels.length
     ? m.masked_channels.map((k) => `M${k}`).join(',')
@@ -84,14 +91,19 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
       {/* Column 3: Per-Timepoint Status & Controls */}
       <div className="tp-status-col">
         <div className="st-top">
-          <span className="tp-label" title={row.file.name}>
-            {row.label}
+          <span className="tp-label-wrap" title={`${row.file.name} · ${m.status_note}`}>
+            <span className={`tp-st-dot bg-${m.confidence}`} />
+            <span className="tp-label">{row.label}</span>
           </span>
-          <span className={`status-badge st-${m.confidence}`} title={m.status_note}>
-            <span className="bdot" />
-            <span>{m.confidence.toUpperCase()}</span>
-            {m.is_manual && <Lock size={9} strokeWidth={2.5} />}
-          </span>
+          {m.is_manual && (
+            <span
+              className="tp-lock-tag"
+              title={`Manually edited (${m.confidence.toUpperCase()}) · ${m.status_note}`}
+            >
+              <Lock size={9.5} strokeWidth={2.4} />
+              <span>Edited</span>
+            </span>
+          )}
         </div>
 
         <div className="st-metrics">
@@ -207,4 +219,16 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = ({
       </div>
     </div>
   );
-};
+}, (prev, next) => (
+  prev.row === next.row &&
+  prev.isActive === next.isActive &&
+  prev.rtRange[0] === next.rtRange[0] &&
+  prev.rtRange[1] === next.rtRange[1] &&
+  prev.mzRange[0] === next.mzRange[0] &&
+  prev.mzRange[1] === next.mzRange[1] &&
+  prev.refCentroidMz === next.refCentroidMz &&
+  prev.refApexRt === next.refApexRt &&
+  prev.inputRtMin === next.inputRtMin &&
+  prev.showPfnet === next.showPfnet &&
+  prev.theme === next.theme
+));

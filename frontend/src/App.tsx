@@ -7,6 +7,7 @@ import {
   FileText,
   FilterX,
   FolderOpen,
+  Grid3X3,
   Link2,
   Lock,
   Moon,
@@ -25,6 +26,7 @@ import {
   fetchJobStatus,
   fetchPeptideDetail,
   fetchProject,
+  fetchUptakeGrid,
   getExportCsvUrl,
   getExportHxmsUrl,
   loadHxmsFromPath,
@@ -46,11 +48,15 @@ import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
+import { UptakeGridView } from './components/UptakeGridView';
+import { getCanonicalStates } from './stateColors';
 import type {
   ConfidenceLevel,
   FitMode,
   PeptideDetailResponse,
   ProjectSummary,
+  RowPatchResponse,
+  UptakeGridResponse,
 } from './types';
 
 export default function App() {
@@ -89,6 +95,18 @@ export default function App() {
   const [showPfnet, setShowPfnet] = useState(true);
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(286);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [mainTab, setMainTab] = useState<'detail' | 'grid'>('detail');
+  const [gridData, setGridData] = useState<UptakeGridResponse | null>(null);
+  const [gridLoading, setGridLoading] = useState(false);
+  const [filteredPeptideIds, setFilteredPeptideIds] = useState<number[]>([]);
+  const gridDirtyRef = useRef(true);
+  const gridScrollPosRef = useRef(0);
+  const gridScrollElRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusFileIdRef = useRef<number | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
   const [pfnetJobStatus, setPfnetJobStatus] = useState<{
     running: boolean;
@@ -99,16 +117,34 @@ export default function App() {
 
   const previewTimerRef = useRef<number | null>(null);
   const previewInFlightRef = useRef(false);
+  const detailRef = useRef<PeptideDetailResponse | null>(null);
+  detailRef.current = detail;
+  const rowEditSeqRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  const loadUptakeGrid = useCallback(async (force = false) => {
+    if (!force && !gridDirtyRef.current) return;
+    setGridLoading(true);
+    try {
+      const data = await fetchUptakeGrid();
+      setGridData(data);
+      gridDirtyRef.current = false;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGridLoading(false);
+    }
+  }, []);
 
   const loadProjectSummary = useCallback(async (selectFirstIfUnset = true) => {
     try {
       setError(null);
       const proj = await fetchProject();
       setProject(proj);
+      gridDirtyRef.current = true;
       if (proj.loaded && proj.peptides && proj.peptides.length > 0 && selectFirstIfUnset) {
         setActivePeptideId((prev) => prev ?? proj.peptides![0].peptide_id);
       }
@@ -121,22 +157,38 @@ export default function App() {
     loadProjectSummary(true);
   }, [loadProjectSummary]);
 
+  const scrollToFileRow = useCallback((fid: number) => {
+    window.requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-file-id="${fid}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }, []);
+
   const loadPeptide = useCallback(async (peptideId: number) => {
     try {
       setError(null);
       const data = await fetchPeptideDetail(peptideId);
       setDetail(data);
-      setActiveFileId((prev) => {
-        if (prev !== null && data.rows.some((r) => r.file.file_id === prev)) {
-          return prev;
-        }
-        const firstDeut = data.rows.find((r) => r.file.role === 'deuterated');
-        return firstDeut ? firstDeut.file.file_id : (data.rows[0]?.file.file_id ?? null);
-      });
+      const pendingFid = pendingFocusFileIdRef.current;
+      pendingFocusFileIdRef.current = null;
+      if (pendingFid !== null && data.rows.some((r) => r.file.file_id === pendingFid)) {
+        setActiveFileId(pendingFid);
+        scrollToFileRow(pendingFid);
+      } else {
+        setActiveFileId((prev) => {
+          if (prev !== null && data.rows.some((r) => r.file.file_id === prev)) {
+            return prev;
+          }
+          const firstDeut = data.rows.find((r) => r.file.role === 'deuterated');
+          return firstDeut ? firstDeut.file.file_id : (data.rows[0]?.file.file_id ?? null);
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [scrollToFileRow]);
 
   useEffect(() => {
     if (activePeptideId !== null) {
@@ -144,8 +196,20 @@ export default function App() {
     }
   }, [activePeptideId, loadPeptide]);
 
+  useEffect(() => {
+    if (mainTab === 'grid' && project?.loaded) {
+      loadUptakeGrid(false);
+      window.requestAnimationFrame(() => {
+        if (gridScrollElRef.current) {
+          gridScrollElRef.current.scrollTop = gridScrollPosRef.current;
+        }
+      });
+    }
+  }, [mainTab, project?.loaded, project?.pfnet_summary, project?.name, loadUptakeGrid]);
+
   const applyUpdatedDetail = useCallback((updated: PeptideDetailResponse) => {
     setDetail(updated);
+    gridDirtyRef.current = true;
     setProject((prev) => {
       if (!prev || !prev.peptides) return prev;
       const pid = updated.peptide.peptide_id;
@@ -182,6 +246,102 @@ export default function App() {
     });
   }, []);
 
+  const applyDetailOrPatch = useCallback(
+    (
+      resp: PeptideDetailResponse | RowPatchResponse,
+      expected?: { key: string; seq: number },
+    ) => {
+      if (expected && rowEditSeqRef.current.get(expected.key) !== expected.seq) {
+        return;
+      }
+      if (!('patch' in resp)) {
+        applyUpdatedDetail(resp);
+        return;
+      }
+      gridDirtyRef.current = true;
+      const cascadedMap = resp.updated_measurements;
+      setDetail((prev) => {
+        if (!prev || prev.peptide.peptide_id !== resp.peptide_id) return prev;
+        return {
+          ...prev,
+          peptide_qc: resp.peptide_qc,
+          peptide_qc_manual: resp.peptide_qc_manual,
+          can_undo: resp.can_undo,
+          fd_uptake_da:
+            resp.fd_uptake_da !== undefined ? resp.fd_uptake_da : prev.fd_uptake_da,
+          fd_uptake_pct:
+            resp.fd_uptake_pct !== undefined ? resp.fd_uptake_pct : prev.fd_uptake_pct,
+          confidence_counts: resp.confidence_counts,
+          raw_uptake: {
+            ...prev.raw_uptake,
+            points: resp.raw_uptake.points,
+            summaries: resp.raw_uptake.summaries,
+          },
+          rows: prev.rows.map((r) => {
+            const isTarget = r.file.file_id === resp.file_id;
+            const cascadedM = cascadedMap ? cascadedMap[String(r.file.file_id)] : undefined;
+            const sameRefGroup =
+              resp.reference_group !== undefined &&
+              r.file.reference_group === resp.reference_group;
+            if (!isTarget && !cascadedM && !sameRefGroup) return r;
+            return {
+              ...r,
+              ref_centroid_mz:
+                sameRefGroup && resp.group_ref_centroid_mz != null
+                  ? resp.group_ref_centroid_mz
+                  : r.ref_centroid_mz,
+              ref_apex_rt:
+                sameRefGroup && resp.group_ref_apex_rt !== undefined
+                  ? resp.group_ref_apex_rt
+                  : r.ref_apex_rt,
+              measurement: isTarget ? resp.measurement : (cascadedM ?? r.measurement),
+              envelope:
+                isTarget && resp.envelope
+                  ? {
+                      ...resp.envelope,
+                      raw_mz: r.envelope.raw_mz,
+                      raw_intensity: r.envelope.raw_intensity,
+                    }
+                  : r.envelope,
+            };
+          }),
+        };
+      });
+      setProject((prev) => {
+        if (!prev || !prev.peptides) return prev;
+        const nextPeptides = prev.peptides.map((p) =>
+          p.peptide_id !== resp.peptide_id
+            ? p
+            : {
+                ...p,
+                peptide_qc: resp.peptide_qc,
+                peptide_qc_manual: resp.peptide_qc_manual,
+                statuses: p.statuses.map((st) => {
+                  const mUpd =
+                    st.file_id === resp.file_id
+                      ? resp.measurement
+                      : cascadedMap?.[String(st.file_id)];
+                  if (!mUpd) return st;
+                  return {
+                    ...st,
+                    confidence: mUpd.confidence,
+                    is_manual: mUpd.is_manual,
+                    r2: mUpd.r2,
+                    uptake_da: mUpd.uptake_da,
+                  };
+                }),
+              },
+        );
+        return {
+          ...prev,
+          confidence_counts: resp.confidence_counts,
+          peptides: nextPeptides,
+        };
+      });
+    },
+    [applyUpdatedDetail],
+  );
+
   const handleUndo = useCallback(() => {
     if (!detail || !detail.can_undo) return;
     undoPeptideOverride(detail.peptide.peptide_id)
@@ -201,18 +361,56 @@ export default function App() {
     [detail, applyUpdatedDetail],
   );
 
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  const handleStartSidebarResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = sidebarWidth;
+      setResizingSidebar(true);
+      const onMove = (mv: MouseEvent) => {
+        const nextW = Math.max(228, Math.min(460, startW + (mv.clientX - startX)));
+        setSidebarWidth(nextW);
+      };
+      const onUp = () => {
+        setResizingSidebar(false);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [sidebarWidth],
+  );
+
   const handleToggleReviewed = useCallback(() => {
     if (!detail) return;
-    setPeptideReviewed(detail.peptide.peptide_id, !detail.reviewed)
-      .then(applyUpdatedDetail)
+    const nextState = !detail.reviewed;
+    setPeptideReviewed(detail.peptide.peptide_id, nextState)
+      .then((updated) => {
+        applyUpdatedDetail(updated);
+        showToast(nextState ? 'Marked Reviewed' : 'Cleared Reviewed');
+      })
       .catch((err) => setError(String(err)));
-  }, [detail, applyUpdatedDetail]);
+  }, [detail, applyUpdatedDetail, showToast]);
 
   const handleMarkReviewedAndNext = useCallback(() => {
     if (!detail || !project?.peptides) return;
     const pid = detail.peptide.peptide_id;
     const list = project.peptides;
     const curIdx = list.findIndex((p) => p.peptide_id === pid);
+    const alreadyReviewed = detail.reviewed;
+    const newRevCount = list.filter((p) => p.reviewed).length + (alreadyReviewed ? 0 : 1);
     // Find next unreviewed peptide after current index (wrapping around)
     let nextId: number | null = null;
     for (let offset = 1; offset < list.length; offset++) {
@@ -228,12 +426,13 @@ export default function App() {
     setPeptideReviewed(pid, true)
       .then((updated) => {
         applyUpdatedDetail(updated);
+        showToast(`Reviewed · ${newRevCount}/${list.length}`);
         if (nextId !== null && nextId !== pid) {
           setActivePeptideId(nextId);
         }
       })
       .catch((err) => setError(String(err)));
-  }, [detail, project, applyUpdatedDetail]);
+  }, [detail, project, applyUpdatedDetail, showToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -249,6 +448,12 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         handleUndo();
+        return;
+      }
+
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setMainTab((prev) => (prev === 'grid' ? 'detail' : 'grid'));
         return;
       }
 
@@ -295,7 +500,7 @@ export default function App() {
         if (keyMap[e.key]) {
           e.preventDefault();
           setRowConfidence(activePeptideId, activeFileId, keyMap[e.key])
-            .then(applyUpdatedDetail)
+            .then((res) => applyDetailOrPatch(res))
             .catch((err) => setError(String(err)));
         }
       }
@@ -307,7 +512,7 @@ export default function App() {
     detail,
     activePeptideId,
     activeFileId,
-    applyUpdatedDetail,
+    applyDetailOrPatch,
     handleUndo,
     handlePeptideQc,
     handleToggleReviewed,
@@ -316,10 +521,11 @@ export default function App() {
 
   const handleDragRt = useCallback(
     (fileId: number, rtStart: number, rtEnd: number, commit: boolean) => {
-      if (!detail) return;
-      const row = detail.rows.find((r) => r.file.file_id === fileId);
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const row = curDetail.rows.find((r) => r.file.file_id === fileId);
       if (!row) return;
-      const pid = detail.peptide.peptide_id;
+      const pid = curDetail.peptide.peptide_id;
 
       setDetail((prev) => {
         if (!prev) return prev;
@@ -352,8 +558,11 @@ export default function App() {
           window.clearTimeout(previewTimerRef.current);
           previewTimerRef.current = null;
         }
+        const key = `${pid}:${fileId}`;
+        const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
+        rowEditSeqRef.current.set(key, seq);
         commitWindowOverride(pid, fileId, payload)
-          .then(applyUpdatedDetail)
+          .then((res) => applyDetailOrPatch(res, { key, seq }))
           .catch((err) => setError(String(err)));
         return;
       }
@@ -370,7 +579,11 @@ export default function App() {
             if (!prev || prev.peptide.peptide_id !== pid) return prev;
             return {
               ...prev,
-              raw_uptake: prevRes.raw_uptake,
+              raw_uptake: {
+                ...prev.raw_uptake,
+                points: prevRes.raw_uptake.points,
+                summaries: prevRes.raw_uptake.summaries,
+              },
               rows: prev.rows.map((r) =>
                 r.file.file_id !== fileId
                   ? r
@@ -393,66 +606,126 @@ export default function App() {
         }
       }, 35);
     },
-    [detail, applyUpdatedDetail],
+    [applyDetailOrPatch],
   );
 
   const handleToggleMask = useCallback(
     (fileId: number, channelIdx: number) => {
-      if (!detail) return;
-      const row = detail.rows.find((r) => r.file.file_id === fileId);
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const row = curDetail.rows.find((r) => r.file.file_id === fileId);
       if (!row) return;
+      const pid = curDetail.peptide.peptide_id;
       const cur = row.measurement.masked_channels;
       const next = cur.includes(channelIdx)
         ? cur.filter((k) => k !== channelIdx)
         : [...cur, channelIdx].sort((a, b) => a - b);
 
-      commitWindowOverride(detail.peptide.peptide_id, fileId, {
+      // Immediate 0ms optimistic UI update so masking feels instantaneous even on rapid multi-clicks
+      const nextRows = curDetail.rows.map((r) =>
+        r.file.file_id !== fileId
+          ? r
+          : {
+              ...r,
+              measurement: {
+                ...r.measurement,
+                masked_channels: next,
+                is_manual: true,
+              },
+              envelope: {
+                ...r.envelope,
+                masked_channels: next,
+              },
+            },
+      );
+      const optimisticDetail: PeptideDetailResponse = {
+        ...curDetail,
+        rows: nextRows,
+      };
+      detailRef.current = optimisticDetail;
+      setDetail(optimisticDetail);
+
+      const key = `${pid}:${fileId}`;
+      const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
+      rowEditSeqRef.current.set(key, seq);
+
+      commitWindowOverride(pid, fileId, {
         rt_start_min: row.measurement.rt_start_min,
         rt_end_min: row.measurement.rt_end_min,
         fit_mode: row.measurement.fit_mode,
         masked_channels: next,
       })
-        .then(applyUpdatedDetail)
+        .then((res) => applyDetailOrPatch(res, { key, seq }))
         .catch((err) => setError(String(err)));
     },
-    [detail, applyUpdatedDetail],
+    [applyDetailOrPatch],
   );
 
   const handleChangeFitMode = useCallback(
     (fileId: number, mode: FitMode) => {
-      if (!detail) return;
-      const row = detail.rows.find((r) => r.file.file_id === fileId);
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const row = curDetail.rows.find((r) => r.file.file_id === fileId);
       if (!row) return;
-      commitWindowOverride(detail.peptide.peptide_id, fileId, {
+      const pid = curDetail.peptide.peptide_id;
+      const key = `${pid}:${fileId}`;
+      const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
+      rowEditSeqRef.current.set(key, seq);
+      commitWindowOverride(pid, fileId, {
         rt_start_min: row.measurement.rt_start_min,
         rt_end_min: row.measurement.rt_end_min,
         fit_mode: mode,
         masked_channels: row.measurement.masked_channels,
       })
-        .then(applyUpdatedDetail)
+        .then((res) => applyDetailOrPatch(res, { key, seq }))
         .catch((err) => setError(String(err)));
     },
-    [detail, applyUpdatedDetail],
+    [applyDetailOrPatch],
   );
 
   const handleSetConfidence = useCallback(
     (fileId: number, conf: ConfidenceLevel) => {
-      if (!detail) return;
-      setRowConfidence(detail.peptide.peptide_id, fileId, conf)
-        .then(applyUpdatedDetail)
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const pid = curDetail.peptide.peptide_id;
+      // Instant optimistic confidence button switch
+      const optimisticDetail: PeptideDetailResponse = {
+        ...curDetail,
+        rows: curDetail.rows.map((r) =>
+          r.file.file_id !== fileId
+            ? r
+            : {
+                ...r,
+                measurement: {
+                  ...r.measurement,
+                  confidence: conf,
+                  is_manual: true,
+                },
+              },
+        ),
+      };
+      detailRef.current = optimisticDetail;
+      setDetail(optimisticDetail);
+
+      const key = `${pid}:${fileId}`;
+      const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
+      rowEditSeqRef.current.set(key, seq);
+      setRowConfidence(pid, fileId, conf)
+        .then((res) => applyDetailOrPatch(res, { key, seq }))
         .catch((err) => setError(String(err)));
     },
-    [detail, applyUpdatedDetail],
+    [applyDetailOrPatch],
   );
 
   const handleResetRow = useCallback(
     (fileId: number) => {
-      if (!detail) return;
-      resetRowToAuto(detail.peptide.peptide_id, fileId)
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      resetRowToAuto(curDetail.peptide.peptide_id, fileId)
         .then(applyUpdatedDetail)
         .catch((err) => setError(String(err)));
     },
-    [detail, applyUpdatedDetail],
+    [applyUpdatedDetail],
   );
 
   const handleSyncRt = useCallback(() => {
@@ -465,9 +738,12 @@ export default function App() {
       activeRow.measurement.rt_end_min,
       activeRow.file.reference_group,
     )
-      .then(applyUpdatedDetail)
+      .then((updated) => {
+        applyUpdatedDetail(updated);
+        showToast(`Synced RT (${activeRow.file.reference_group})`);
+      })
       .catch((err) => setError(String(err)));
-  }, [detail, activeFileId, applyUpdatedDetail]);
+  }, [detail, activeFileId, applyUpdatedDetail, showToast]);
 
   const handleSyncMask = useCallback(() => {
     if (!detail || activeFileId === null) return;
@@ -479,9 +755,12 @@ export default function App() {
       activeRow.file.reference_group,
       activeRow.file.role === 'reference',
     )
-      .then(applyUpdatedDetail)
+      .then((updated) => {
+        applyUpdatedDetail(updated);
+        showToast(`Synced Mask (${activeRow.file.reference_group})`);
+      })
       .catch((err) => setError(String(err)));
-  }, [detail, activeFileId, applyUpdatedDetail]);
+  }, [detail, activeFileId, applyUpdatedDetail, showToast]);
 
   const handleResetPeptide = useCallback(() => {
     if (!detail) return;
@@ -496,6 +775,9 @@ export default function App() {
       setError(null);
       const proj = await openProject(pathStr.trim());
       setProject(proj);
+      gridDirtyRef.current = true;
+      setGridData(null);
+      gridScrollPosRef.current = 0;
       setOpenModalVisible(false);
       setWizardVisible(false);
       if (proj.peptides && proj.peptides.length > 0) {
@@ -557,6 +839,16 @@ export default function App() {
       }
     },
     [handleOpenProjectPath],
+  );
+
+  const projectStates = useMemo(
+    () =>
+      getCanonicalStates(
+        (project?.files || [])
+          .filter((f) => f.role === 'deuterated')
+          .map((f) => f.state),
+      ),
+    [project?.files],
   );
 
   const availableStates = useMemo(
@@ -729,15 +1021,20 @@ export default function App() {
       <header className="titlebar">
         <div className="tb-left">
           <div className="app-logo">
-            <span>HXScope</span>
+            <span className="logo-hx">HX</span>
+            <span className="logo-scope">Scope</span>
           </div>
           <span className="tb-divider" />
           <span className="proj-chip" title={project?.project_dir || ''}>
             {project?.loaded ? `${project.name}.hdxproj` : 'No project open'}
           </span>
-          <button className="btn-primary" onClick={() => setWizardVisible(true)}>
+          <span className="tb-divider" />
+          <button
+            className={project?.loaded ? 'btn-ghost' : 'btn-primary'}
+            onClick={() => setWizardVisible(true)}
+          >
             <Plus size={13} />
-            <span>New Project</span>
+            <span>New</span>
           </button>
           <button className="btn-ghost" onClick={handleOpenProjectClick}>
             <FolderOpen size={13} />
@@ -853,30 +1150,64 @@ export default function App() {
             peptides={project.peptides || []}
             files={project.files || []}
             hasPfnet={Boolean(project.pfnet_summary)}
+            widthPx={sidebarWidth}
             activePeptideId={activePeptideId}
             search={search}
             filter={filter}
             projectLabel={project.name || 'Peptide Pool'}
             onSearchChange={setSearch}
             onFilterChange={setFilter}
-            onSelectPeptide={setActivePeptideId}
+            onFilteredIdsChange={setFilteredPeptideIds}
+            onSelectPeptide={(pid) => {
+              setActivePeptideId(pid);
+              setMainTab('detail');
+            }}
+          />
+          <div
+            className={`sidebar-resizer${resizingSidebar ? ' dragging' : ''}`}
+            onMouseDown={handleStartSidebarResize}
+            title="Drag to resize Peptide Explorer"
           />
 
           {/* Right Main Editor */}
           <main className="editor">
             <div className="tab-bar">
-              <div className="tab-active">
-                <span className="tab-name">
-                  {detail ? `${pepRange}${detail.peptide.sequence}` : 'Select a peptide'}
-                </span>
-                {detail && (
-                  <span className="tab-sub">
-                    +{detail.peptide.charge} · max {detail.peptide.max_exchangeable} D · m/z{' '}
-                    {detail.peptide.monoisotopic_mz.toFixed(2)}
+              <div className="tab-strip">
+                <button
+                  type="button"
+                  className={`tab-item tab-item-peptide${mainTab === 'detail' ? ' active' : ''}`}
+                  onClick={() => setMainTab('detail')}
+                  title={
+                    detail
+                      ? `${pepRange}${detail.peptide.sequence} (+${detail.peptide.charge} · max ${detail.peptide.max_exchangeable} D · m/z ${detail.peptide.monoisotopic_mz.toFixed(2)}) — shortcut: G to toggle grid`
+                      : 'Single-peptide spectrum curation view (shortcut: G to toggle)'
+                  }
+                >
+                  <span className="tab-name">
+                    {detail
+                      ? `${pepRange}${
+                          detail.peptide.sequence.length > 15
+                            ? `${detail.peptide.sequence.slice(0, 6)}...${detail.peptide.sequence.slice(-6)}`
+                            : detail.peptide.sequence
+                        }`
+                      : 'Select a peptide'}
                   </span>
-                )}
+                </button>
+                <button
+                  type="button"
+                  className={`tab-item tab-item-grid${mainTab === 'grid' ? ' active' : ''}`}
+                  onClick={() => setMainTab('grid')}
+                  title="Side-by-side uptake grid across all peptides (shortcut: G)"
+                >
+                  <Grid3X3 size={13} />
+                  <span>Uptake Grid</span>
+                  <span className="tab-grid-pill">
+                    {filteredPeptideIds.length || (project.peptides?.length ?? 0)}
+                  </span>
+                </button>
               </div>
-              <div className="tab-tools">
+              {mainTab === 'detail' && (
+                <div className="tab-tools">
                 {detail && (
                   <div
                     className="pep-qc-bar"
@@ -922,6 +1253,7 @@ export default function App() {
                     <span>{detail.reviewed ? 'Reviewed' : 'Mark Reviewed'}</span>
                   </button>
                 )}
+                <span className="tool-divider" />
                 <button
                   className="btn-ghost"
                   onClick={handleUndo}
@@ -958,9 +1290,51 @@ export default function App() {
                   <RotateCcw size={13} />
                   <span>Reset All</span>
                 </button>
-              </div>
+                </div>
+              )}
             </div>
 
+            {mainTab === 'grid' ? (
+              <div className="ug-pane">
+                {error && <div className="error-banner" style={{ margin: '10px 18px 0 18px' }}>{error}</div>}
+                <UptakeGridView
+                  gridData={gridData}
+                  projectStates={projectStates}
+                  loading={gridLoading}
+                  visiblePeptideIds={
+                    filteredPeptideIds.length > 0 || search.trim() !== '' || filter !== 'all'
+                      ? filteredPeptideIds
+                      : (project.peptides || []).map((p) => p.peptide_id)
+                  }
+                  activePeptideId={activePeptideId}
+                  unit={uptakeUnit}
+                  scale={timeScale}
+                  showPfnet={showPfnet}
+                  theme={theme}
+                  projectName={project.name || 'hxscope'}
+                  onChangeUnit={setUptakeUnit}
+                  onChangeScale={setTimeScale}
+                  onRefresh={() => loadUptakeGrid(true)}
+                  scrollRef={gridScrollElRef}
+                  onScroll={(top) => {
+                    gridScrollPosRef.current = top;
+                  }}
+                  onSelectPeptide={(pid, focusFid) => {
+                    if (focusFid !== undefined) {
+                      if (pid === activePeptideId && detail) {
+                        setActiveFileId(focusFid);
+                        setMainTab('detail');
+                        scrollToFileRow(focusFid);
+                        return;
+                      }
+                      pendingFocusFileIdRef.current = focusFid;
+                    }
+                    setActivePeptideId(pid);
+                    setMainTab('detail');
+                  }}
+                />
+              </div>
+            ) : (
             <div className="doc-scroll">
               {error && <div className="error-banner">{error}</div>}
 
@@ -1009,6 +1383,7 @@ export default function App() {
                     <div className="uptake-full">
                       <UptakeCanvas
                         points={visibleUptakePoints}
+                        projectStates={projectStates}
                         pfnetCurve={detail.raw_uptake.pfnet_curve}
                         showPfnet={showPfnet}
                         projectTimeRange={detail.project_time_range ?? null}
@@ -1135,8 +1510,8 @@ export default function App() {
 
                   <section className="tp-list">
                     {visibleRows.map((row) => (
+                      <div key={row.file.file_id} data-file-id={row.file.file_id}>
                       <TimepointRowCard
-                        key={row.file.file_id}
                         row={row}
                         isActive={row.file.file_id === activeFileId}
                         rtRange={row.rt_range ?? detail.shared_rt_range}
@@ -1155,11 +1530,13 @@ export default function App() {
                         onSetConfidence={(conf) => handleSetConfidence(row.file.file_id, conf)}
                         onResetRow={() => handleResetRow(row.file.file_id)}
                       />
+                      </div>
                     ))}
                   </section>
                 </>
               )}
             </div>
+            )}
           </main>
         </div>
       )}
@@ -1313,6 +1690,7 @@ export default function App() {
           project={project}
           onSaved={(updated) => {
             setProject(updated);
+            gridDirtyRef.current = true;
             if (activePeptideId !== null) {
               loadPeptide(activePeptideId);
             }
@@ -1700,6 +2078,12 @@ export default function App() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+      {toastMsg && (
+        <div className="toast-pill" role="status" aria-live="polite">
+          <span className="toast-dot" />
+          <span>{toastMsg}</span>
         </div>
       )}
     </div>

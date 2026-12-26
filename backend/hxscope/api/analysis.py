@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from hxscope.core.chemistry import max_exchangeable_amides
 from hxscope.core.deuterated import evaluate_window_override
 from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
 from hxscope.core.pfnet_runner import (
@@ -53,10 +54,12 @@ class EvaluateWindowRequest(BaseModel):
     masked_channels: list[int] = Field(default_factory=list)
     confidence_override: Optional[ConfidenceLevel] = None
     commit: bool = True
+    fast_patch: bool = False
 
 
 class ConfidenceRequest(BaseModel):
     confidence: ConfidenceLevel
+    fast_patch: bool = False
 
 
 class PeptideQCRequest(BaseModel):
@@ -94,6 +97,7 @@ class ProjectSettingsRequest(BaseModel):
     protein_sequence: Optional[str] = None
     d2o_fraction: Optional[float] = None
     ppm_tolerance: Optional[float] = None
+    nterm_fast_exchange: Optional[int] = None
     files: Optional[list[SampleMetadataUpdate]] = None
 
 
@@ -241,6 +245,7 @@ def _envelope_payload(
     protein_sequence: str = "",
     file_spec: Optional[MSFileSpec] = None,
     t0_env: Optional[np.ndarray] = None,
+    precomputed_fit: Optional[EnvelopeFitResult] = None,
 ) -> dict:
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
     if slc is None or len(slc.isotope_mzs) == 0:
@@ -263,22 +268,26 @@ def _envelope_payload(
             "pfnet": None,
         }
 
-    ch_sum, _, _ = sum_slice_in_rt_window(
-        slc, meas.rt_start_min, meas.rt_end_min, target=target, is_reference=is_reference
-    )
-    if is_reference and meas.fit_mode != "centroid":
-        fit: EnvelopeFitResult = fit_natural_envelope(
-            ch_sum, slc.isotope_mzs, p0, masked_channels=meas.masked_channels
-        )
+    if precomputed_fit is not None:
+        fit = precomputed_fit
+        ch_sum = np.asarray(fit.observed_intensities, dtype=np.float64)
     else:
-        fit = fit_deuterated_envelope(
-            ch_sum,
-            slc.isotope_mzs,
-            p0,
-            target.max_exchangeable,
-            fit_mode=meas.fit_mode,
-            masked_channels=meas.masked_channels,
+        ch_sum, _, _ = sum_slice_in_rt_window(
+            slc, meas.rt_start_min, meas.rt_end_min, target=target, is_reference=is_reference
         )
+        if is_reference and meas.fit_mode != "centroid":
+            fit = fit_natural_envelope(
+                ch_sum, slc.isotope_mzs, p0, masked_channels=meas.masked_channels
+            )
+        else:
+            fit = fit_deuterated_envelope(
+                ch_sum,
+                slc.isotope_mzs,
+                p0,
+                target.max_exchangeable,
+                fit_mode=meas.fit_mode,
+                masked_channels=meas.masked_channels,
+            )
 
     raw_mz: list[float] = []
     raw_int: list[float] = []
@@ -711,6 +720,136 @@ def build_analysis_router() -> APIRouter:
                 "peptides": peptide_items,
             }
 
+    @router.get("/uptake-grid")
+    def get_uptake_grid(request: Request) -> dict:
+        """Batch-return lightweight uptake curves for all peptides without touching SliceStore."""
+        session = request.app.state.session
+        session.require_open()
+        with session.open_db() as db:
+            files = _sort_files(db.list_files())
+            files_by_id = {f.file_id: f for f in files}
+            peptides = db.list_peptides()
+            all_meas = db.get_all_measurements()
+            meas_by_pep: dict[int, list[MeasurementResult]] = {}
+            for m in all_meas:
+                meas_by_pep.setdefault(m.peptide_id, []).append(m)
+
+            cfg = db.load_config()
+            protein_seq = str(db.get_meta("protein_sequence", "") or "")
+            raw_pfnet = db.get_meta("pfnet_result")
+            pfnet_ae_map = (
+                raw_pfnet.get("peptide_ae", {}) if isinstance(raw_pfnet, dict) else {}
+            )
+            has_pfnet = isinstance(raw_pfnet, dict) and bool(raw_pfnet.get("log_kex"))
+
+            project_finite_ts = [
+                float(f.timepoint_sec)
+                for f in files
+                if f.role == "deuterated" and f.timepoint_sec > 0
+            ]
+            project_time_range = (
+                [min(project_finite_ts), max(project_finite_ts)]
+                if project_finite_ts
+                else None
+            )
+            t_lo = max(1.0, min(project_finite_ts) * 0.6) if project_finite_ts else 10.0
+            t_hi = (
+                max(max(project_finite_ts) * 1.5, t_lo * 10.0)
+                if project_finite_ts
+                else 60000.0
+            )
+
+            seen_states: list[str] = []
+            for f in files:
+                if f.role == "deuterated" and f.state and f.state not in seen_states:
+                    seen_states.append(f.state)
+
+            sorted_peptides = sorted(
+                peptides,
+                key=lambda p: (
+                    p.start if p.start is not None else 999999,
+                    p.end if p.end is not None else 999999,
+                    p.charge,
+                    p.peptide_id,
+                ),
+            )
+
+            items = []
+            for p in sorted_peptides:
+                pep_meas = meas_by_pep.get(p.peptide_id, [])
+                pep_qc, pep_qc_manual = derive_peptide_qc(p, pep_meas, files_by_id)
+                fd_das: list[float] = []
+                fd_pcts: list[float] = []
+                pts: list[dict] = []
+                for m in pep_meas:
+                    f = files_by_id.get(m.file_id)
+                    if f is None or m.confidence == "excluded":
+                        continue
+                    if f.role == "fully_deuterated":
+                        if m.uptake_da is not None:
+                            fd_das.append(float(m.uptake_da))
+                        if m.uptake_pct is not None:
+                            fd_pcts.append(float(m.uptake_pct))
+                    elif f.role == "deuterated" and f.timepoint_sec > 0:
+                        if m.uptake_da is None and m.uptake_pct is None:
+                            continue
+                        pts.append(
+                            {
+                                "file_id": f.file_id,
+                                "state": f.state,
+                                "timepoint_sec": float(f.timepoint_sec),
+                                "replicate": int(f.replicate),
+                                "uptake_da": float(m.uptake_da) if m.uptake_da is not None else None,
+                                "uptake_pct": float(m.uptake_pct) if m.uptake_pct is not None else None,
+                                "confidence": m.confidence,
+                                "is_manual": bool(m.is_manual),
+                                "r2": float(m.r2),
+                            }
+                        )
+                pts.sort(key=lambda x: (x["state"], x["timepoint_sec"], x["replicate"], x["file_id"]))
+
+                pfnet_curve: list[dict] = []
+                if has_pfnet and pep_qc != "excluded":
+                    coords = _resolve_target_coords(p, protein_seq)
+                    if coords is not None:
+                        pfnet_curve = predict_pfnet_uptake_curve(
+                            coords[0],
+                            coords[1],
+                            raw_pfnet,
+                            t_min=t_lo,
+                            t_max=t_hi,
+                            n_points=24,
+                        )
+
+                ae_info = pfnet_ae_map.get(str(p.peptide_id)) or {}
+                items.append(
+                    {
+                        "peptide_id": p.peptide_id,
+                        "sequence": p.sequence,
+                        "charge": p.charge,
+                        "start": p.start,
+                        "end": p.end,
+                        "max_exchangeable": p.max_exchangeable,
+                        "peptide_qc": pep_qc,
+                        "peptide_qc_manual": pep_qc_manual,
+                        "reviewed": bool(p.reviewed),
+                        "pfnet_mean_ae": ae_info.get("mean_ae"),
+                        "pfnet_max_ae": ae_info.get("max_ae"),
+                        "fd_uptake_da": float(np.mean(fd_das)) if fd_das else None,
+                        "fd_uptake_pct": float(np.mean(fd_pcts)) if fd_pcts else None,
+                        "points": pts,
+                        "pfnet_curve": pfnet_curve,
+                    }
+                )
+
+            return {
+                "project_time_range": project_time_range,
+                "d2o_fraction": float(cfg.d2o_fraction),
+                "states": seen_states,
+                "has_pfnet": has_pfnet,
+                "peptides": items,
+            }
+
     @router.post("/project/open")
     def open_project(payload: OpenProjectRequest, request: Request) -> dict:
         session = request.app.state.session
@@ -736,14 +875,25 @@ def build_analysis_router() -> APIRouter:
                 db.set_meta("protein_sequence", seq_clean)
 
             cfg = db.load_config()
-            d2o_changed = False
+            uptake_params_changed = False
             if payload.d2o_fraction is not None and 0.01 <= payload.d2o_fraction <= 1.0:
                 if abs(cfg.d2o_fraction - payload.d2o_fraction) > 1e-6:
                     cfg.d2o_fraction = float(payload.d2o_fraction)
-                    d2o_changed = True
+                    uptake_params_changed = True
             if payload.ppm_tolerance is not None and 0.5 <= payload.ppm_tolerance <= 100.0:
                 cfg.ppm_tolerance = float(payload.ppm_tolerance)
+            nterm_changed = False
+            if payload.nterm_fast_exchange is not None and 0 <= payload.nterm_fast_exchange <= 4:
+                if int(cfg.nterm_fast_exchange) != int(payload.nterm_fast_exchange):
+                    cfg.nterm_fast_exchange = int(payload.nterm_fast_exchange)
+                    nterm_changed = True
+                    uptake_params_changed = True
             db.save_config(cfg)
+
+            if nterm_changed:
+                for p in db.list_peptides():
+                    new_max = max_exchangeable_amides(p.sequence, cfg.nterm_fast_exchange)
+                    db.update_peptide_max_exchangeable(p.peptide_id, new_max)
 
             if payload.files:
                 for item in payload.files:
@@ -761,7 +911,7 @@ def build_analysis_router() -> APIRouter:
                         reference_group=item.reference_group.strip() or "default",
                     )
 
-            if d2o_changed:
+            if uptake_params_changed:
                 files = _sort_files(db.list_files())
                 for target in db.list_peptides():
                     ref_files = [f for f in files if f.role == "reference"]
@@ -841,10 +991,105 @@ def build_analysis_router() -> APIRouter:
 
             if payload.commit:
                 db.apply_manual_override(new_m, action="evaluate_override")
+                cascaded = False
                 if file_spec.role in {"reference", "fully_deuterated"}:
                     _recompute_group_uptake_after_ref_or_fd_change(
                         db, target, file_spec, files, cfg
                     )
+                    cascaded = True
+                if payload.fast_patch:
+                    all_pep_meas = (
+                        db.get_peptide_measurements(peptide_id)
+                        if cascaded
+                        else [
+                            new_m if m.file_id == file_id else m
+                            for m in meas_by_fid.values()
+                        ]
+                    )
+                    if not any(m.file_id == file_id for m in all_pep_meas):
+                        all_pep_meas.append(new_m)
+                    cur_meas_by_fid = {m.file_id: m for m in all_pep_meas}
+                    raw_pts, raw_summaries = build_raw_uptake_series(
+                        all_pep_meas, files_by_id, include_low_confidence=True
+                    )
+                    pep_qc, pep_qc_manual = derive_peptide_qc(target, all_pep_meas, files_by_id)
+
+                    fd_das: list[float] = []
+                    fd_pcts: list[float] = []
+                    for m_item in all_pep_meas:
+                        f_item = files_by_id.get(m_item.file_id)
+                        if f_item and f_item.role == "fully_deuterated" and m_item.confidence != "excluded":
+                            if m_item.uptake_da is not None:
+                                fd_das.append(float(m_item.uptake_da))
+                            if m_item.uptake_pct is not None:
+                                fd_pcts.append(float(m_item.uptake_pct))
+                    fd_uptake_da = float(np.mean(fd_das)) if fd_das else None
+                    fd_uptake_pct = float(np.mean(fd_pcts)) if fd_pcts else None
+
+                    raw_pfnet = db.get_meta("pfnet_result")
+                    pfnet_result = (
+                        raw_pfnet
+                        if (isinstance(raw_pfnet, dict) and pep_qc != "excluded")
+                        else None
+                    )
+                    protein_seq = str(db.get_meta("protein_sequence") or "")
+                    ref_file, cur_ref_m = _find_linked_reference(file_spec, files, cur_meas_by_fid)
+                    t0_env = (
+                        _normalized_t0_from_slice(
+                            target, slice_store.read_slice(ref_file.file_id, peptide_id), cur_ref_m
+                        )
+                        if (
+                            not is_ref
+                            and ref_file is not None
+                            and file_spec.role == "deuterated"
+                            and isinstance(pfnet_result, dict)
+                            and pfnet_result.get("log_kex")
+                        )
+                        else None
+                    )
+                    env = _envelope_payload(
+                        target,
+                        slc,
+                        new_m,
+                        is_reference=is_ref,
+                        include_raw_spectrum=False,
+                        pfnet_result=pfnet_result,
+                        protein_sequence=protein_seq,
+                        file_spec=file_spec,
+                        t0_env=t0_env,
+                        precomputed_fit=fit,
+                    )
+                    patch_resp: dict = {
+                        "patch": True,
+                        "peptide_id": peptide_id,
+                        "file_id": file_id,
+                        "measurement": dataclasses.asdict(new_m),
+                        "envelope": env,
+                        "peptide_qc": pep_qc,
+                        "peptide_qc_manual": pep_qc_manual,
+                        "can_undo": db.has_undo_history(peptide_id),
+                        "fd_uptake_da": fd_uptake_da,
+                        "fd_uptake_pct": fd_uptake_pct,
+                        "raw_uptake": {
+                            "points": [dataclasses.asdict(p) for p in raw_pts],
+                            "summaries": [dataclasses.asdict(s) for s in raw_summaries],
+                        },
+                        "confidence_counts": db.confidence_summary(),
+                    }
+                    if cascaded:
+                        patch_resp["updated_measurements"] = {
+                            str(m_item.file_id): dataclasses.asdict(m_item)
+                            for m_item in all_pep_meas
+                        }
+                        if is_ref:
+                            patch_resp["reference_group"] = file_spec.reference_group
+                            patch_resp["group_ref_centroid_mz"] = (
+                                float(new_m.observed_centroid_mz)
+                                if new_m.observed_centroid_mz > 0
+                                else float(target.natural_centroid_mz)
+                            )
+                            patch_resp["group_ref_apex_rt"] = float(new_m.apex_rt_min)
+                    return patch_resp
                 return _build_peptide_detail(db, slice_store, peptide_id)
 
             # Fast preview mode: return updated row + preview uptake without writing SQLite
@@ -859,7 +1104,7 @@ def build_analysis_router() -> APIRouter:
                 _normalized_t0_from_slice(
                     target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
                 )
-                if (ref_file is not None and not is_ref)
+                if (ref_file is not None and not is_ref and isinstance(pfnet_result, dict) and pfnet_result.get("log_kex"))
                 else None
             )
             env = _envelope_payload(
@@ -872,6 +1117,7 @@ def build_analysis_router() -> APIRouter:
                 protein_sequence=protein_seq,
                 file_spec=file_spec,
                 t0_env=t0_env,
+                precomputed_fit=fit,
             )
             return {
                 "preview": True,
@@ -900,6 +1146,54 @@ def build_analysis_router() -> APIRouter:
             m.confidence = payload.confidence
             m.status_note = f"Manual confidence ({payload.confidence})"
             db.apply_manual_override(m, action="confidence_override")
+            files = _sort_files(db.list_files())
+            files_by_id = {f.file_id: f for f in files}
+            file_spec = files_by_id.get(file_id)
+            target = db.get_peptide(peptide_id)
+            cascaded = False
+            if target is not None and file_spec is not None and file_spec.role in {"reference", "fully_deuterated"}:
+                _recompute_group_uptake_after_ref_or_fd_change(
+                    db, target, file_spec, files, db.load_config()
+                )
+                cascaded = True
+            if payload.fast_patch and target is not None and file_spec is not None:
+                all_pep_meas = db.get_peptide_measurements(peptide_id)
+                raw_pts, raw_summaries = build_raw_uptake_series(
+                    all_pep_meas, files_by_id, include_low_confidence=True
+                )
+                pep_qc, pep_qc_manual = derive_peptide_qc(target, all_pep_meas, files_by_id)
+                fd_das: list[float] = []
+                fd_pcts: list[float] = []
+                for m_item in all_pep_meas:
+                    f_item = files_by_id.get(m_item.file_id)
+                    if f_item and f_item.role == "fully_deuterated" and m_item.confidence != "excluded":
+                        if m_item.uptake_da is not None:
+                            fd_das.append(float(m_item.uptake_da))
+                        if m_item.uptake_pct is not None:
+                            fd_pcts.append(float(m_item.uptake_pct))
+                resp_conf: dict = {
+                    "patch": True,
+                    "peptide_id": peptide_id,
+                    "file_id": file_id,
+                    "measurement": dataclasses.asdict(m),
+                    "envelope": None,
+                    "peptide_qc": pep_qc,
+                    "peptide_qc_manual": pep_qc_manual,
+                    "can_undo": db.has_undo_history(peptide_id),
+                    "fd_uptake_da": float(np.mean(fd_das)) if fd_das else None,
+                    "fd_uptake_pct": float(np.mean(fd_pcts)) if fd_pcts else None,
+                    "raw_uptake": {
+                        "points": [dataclasses.asdict(p) for p in raw_pts],
+                        "summaries": [dataclasses.asdict(s) for s in raw_summaries],
+                    },
+                    "confidence_counts": db.confidence_summary(),
+                }
+                if cascaded:
+                    resp_conf["updated_measurements"] = {
+                        str(m_item.file_id): dataclasses.asdict(m_item)
+                        for m_item in all_pep_meas
+                    }
+                return resp_conf
             return _build_peptide_detail(db, slice_store, peptide_id)
 
     @router.post("/peptides/{peptide_id}/files/{file_id}/reset")

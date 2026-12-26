@@ -7,6 +7,8 @@ import type {
   PeptideListPreviewResponse,
   PreviewEvaluateResponse,
   ProjectSummary,
+  RowPatchResponse,
+  UptakeGridResponse,
   WizardMSFileItem,
 } from './types';
 
@@ -58,6 +60,10 @@ export function fetchPeptideDetail(peptideId: number): Promise<PeptideDetailResp
   return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}`);
 }
 
+export function fetchUptakeGrid(): Promise<UptakeGridResponse> {
+  return jsonFetch<UptakeGridResponse>('/api/uptake-grid');
+}
+
 export function evaluateWindowPreview(
   peptideId: number,
   fileId: number,
@@ -87,12 +93,12 @@ export function commitWindowOverride(
     masked_channels: number[];
     confidence_override?: ConfidenceLevel | null;
   },
-): Promise<PeptideDetailResponse> {
-  return jsonFetch<PeptideDetailResponse>(
+): Promise<PeptideDetailResponse | RowPatchResponse> {
+  return jsonFetch<PeptideDetailResponse | RowPatchResponse>(
     `/api/peptides/${peptideId}/files/${fileId}/evaluate`,
     {
       method: 'POST',
-      body: JSON.stringify({ ...body, commit: true }),
+      body: JSON.stringify({ ...body, commit: true, fast_patch: true }),
     },
   );
 }
@@ -101,12 +107,12 @@ export function setRowConfidence(
   peptideId: number,
   fileId: number,
   confidence: ConfidenceLevel,
-): Promise<PeptideDetailResponse> {
-  return jsonFetch<PeptideDetailResponse>(
+): Promise<PeptideDetailResponse | RowPatchResponse> {
+  return jsonFetch<PeptideDetailResponse | RowPatchResponse>(
     `/api/peptides/${peptideId}/files/${fileId}/confidence`,
     {
       method: 'POST',
-      body: JSON.stringify({ confidence }),
+      body: JSON.stringify({ confidence, fast_patch: true }),
     },
   );
 }
@@ -178,6 +184,7 @@ export function updateProjectSettings(body: {
   protein_sequence?: string;
   d2o_fraction?: number;
   ppm_tolerance?: number;
+  nterm_fast_exchange?: number;
   files?: SampleMetadataUpdatePayload[];
 }): Promise<ProjectSummary> {
   return jsonFetch<ProjectSummary>('/api/project/settings', {

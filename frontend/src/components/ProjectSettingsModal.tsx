@@ -34,6 +34,9 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   const [ppmTolerance, setPpmTolerance] = useState(
     String(project.config?.ppm_tolerance ?? 10.0),
   );
+  const [ntermFastExchange, setNtermFastExchange] = useState<number>(
+    project.config?.nterm_fast_exchange ?? 1,
+  );
   const [rows, setRows] = useState<EditableSampleRow[]>(() =>
     (project.files || []).map((f) => ({
       file_id: f.file_id,
@@ -101,6 +104,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
         protein_sequence: proteinSequence.trim(),
         d2o_fraction: d2oNum,
         ppm_tolerance: ppmNum,
+        nterm_fast_exchange: ntermFastExchange,
         files: filesPayload,
       });
       onSaved(updated);
@@ -174,6 +178,23 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
               onChange={(e) => setPpmTolerance(e.target.value)}
               disabled={saving}
             />
+          </label>
+          <label
+            className="export-field"
+            title="Number of fast-exchanging N-terminal residues excluded from theoretical maxD (default 1)"
+          >
+            <span>N-term Ignore</span>
+            <select
+              className="search-input"
+              style={{ paddingLeft: 10 }}
+              value={ntermFastExchange}
+              onChange={(e) => setNtermFastExchange(Number(e.target.value))}
+              disabled={saving}
+            >
+              <option value={0}>0 (None)</option>
+              <option value={1}>1 (N-term)</option>
+              <option value={2}>2 (N-term + res 2)</option>
+            </select>
           </label>
         </div>
 

@@ -298,19 +298,42 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       // Observed isotope channel sticks & interactive click hitboxes
       const hits: Array<{ k: number; x0: number; x1: number }> = [];
       const visChannels = mzs.filter((m) => m >= mzMin && m <= mzMax).length;
-      const bandW = Math.max(8, (pw / Math.max(4, visChannels + 1)) * 0.65);
+      const stepPx =
+        mzs.length >= 2
+          ? Math.max(2, Math.abs(xOf(mzs[1]) - xOf(mzs[0])))
+          : Math.max(8, pw / Math.max(4, visChannels + 1));
+      const hitW = Math.max(4, stepPx * 0.88);
+      const bandW = Math.max(
+        2,
+        Math.min(8, stepPx * 0.56, stepPx >= 5 ? stepPx - 2 : stepPx - 1.2),
+      );
 
       for (let k = 0; k < mzs.length; k++) {
         if (mzs[k] < mzMin - 0.5 || mzs[k] > mzMax + 0.5) continue;
         const x = xOf(mzs[k]);
-        hits.push({ k, x0: x - bandW / 2, x1: x + bandW / 2 });
+        hits.push({ k, x0: x - hitW / 2, x1: x + hitW / 2 });
         if (hoverCh === k) {
           ctx.fillStyle = 'rgba(135, 138, 152, 0.14)';
           ctx.fillRect(x - bandW / 2, pad.t, bandW, ph);
         }
         if (maskedSet.has(k)) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - bandW / 2, pad.t, bandW, ph);
+          ctx.clip();
           ctx.fillStyle = redSoft;
+          ctx.globalAlpha = 0.42;
           ctx.fillRect(x - bandW / 2, pad.t, bandW, ph);
+          ctx.strokeStyle = red;
+          ctx.globalAlpha = 0.24;
+          ctx.lineWidth = 0.9;
+          for (let dy = -bandW; dy < ph + bandW; dy += 6) {
+            ctx.beginPath();
+            ctx.moveTo(x - bandW / 2, pad.t + dy);
+            ctx.lineTo(x + bandW / 2, pad.t + dy - bandW);
+            ctx.stroke();
+          }
+          ctx.restore();
         }
         const obsVal = obs[k] ?? 0;
         const isClipped = obsVal > yMax;
@@ -321,16 +344,22 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
           fit[k] !== undefined &&
           obsVal > fit[k] * 1.45;
         ctx.strokeStyle = maskedSet.has(k)
-          ? 'rgba(135, 138, 152, 0.45)'
+          ? 'rgba(135, 138, 152, 0.38)'
           : isAnomaly
             ? red
             : fg;
-        ctx.lineWidth = isAnomaly || hoverCh === k ? 2.6 : 2.0;
+        ctx.lineWidth = isAnomaly || hoverCh === k ? 2.5 : 2.0;
         ctx.lineCap = 'round';
+        if (maskedSet.has(k)) {
+          ctx.setLineDash([2.5, 2.5]);
+        }
         ctx.beginPath();
         ctx.moveTo(x, pad.t + ph - 0.5);
         ctx.lineTo(x, isClipped ? pad.t + 5 : yOf(obsVal));
         ctx.stroke();
+        if (maskedSet.has(k)) {
+          ctx.setLineDash([]);
+        }
 
         // Off-scale clip chevron so giant masked or Y-zoomed peaks remain clearly indicated
         if (isClipped) {

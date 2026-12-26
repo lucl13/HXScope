@@ -211,6 +211,7 @@ def test_full_analysis_api_workflow(tmp_path: Path):
         json={
             "name": "Demo_Updated",
             "d2o_fraction": 0.863,
+            "nterm_fast_exchange": 2,
             "files": [
                 {
                     "file_id": target_f["file_id"],
@@ -229,3 +230,65 @@ def test_full_analysis_api_workflow(tmp_path: Path):
     assert abs(upd_proj["config"]["d2o_fraction"] - 0.863) < 1e-6
     matched_f = next(f for f in upd_proj["files"] if f["file_id"] == target_f["file_id"])
     assert abs(matched_f["timepoint_sec"] - new_time) < 1e-6
+
+    # 14. Batch Uptake Grid endpoint returns all peptides sorted by (start, end, charge)
+    grid_resp = client.get("/api/uptake-grid")
+    assert grid_resp.status_code == 200
+    grid = grid_resp.json()
+    assert len(grid["peptides"]) == 6
+    assert grid["project_time_range"] is not None
+    assert len(grid["project_time_range"]) == 2
+    starts = [p["start"] for p in grid["peptides"] if p["start"] is not None]
+    assert starts == sorted(starts)
+    assert all(len(p["points"]) > 0 for p in grid["peptides"])
+
+    # 15. Fast single-row patch mode for mask/evaluate and confidence overrides
+    patch_eval = client.post(
+        f"/api/peptides/{pid}/files/{fid_100s}/evaluate",
+        json={
+            "rt_start_min": 5.02,
+            "rt_end_min": 5.26,
+            "fit_mode": "unimodal",
+            "masked_channels": [6],
+            "commit": True,
+            "fast_patch": True,
+        },
+    )
+    assert patch_eval.status_code == 200
+    pe = patch_eval.json()
+    assert pe["patch"] is True
+    assert pe["file_id"] == fid_100s
+    assert pe["measurement"]["masked_channels"] == [6]
+    assert pe["envelope"]["masked_channels"] == [6]
+    assert pe["can_undo"] is True
+
+    patch_conf = client.post(
+        f"/api/peptides/{pid}/files/{fid_100s}/confidence",
+        json={"confidence": "low", "fast_patch": True},
+    )
+    assert patch_conf.status_code == 200
+    pc = patch_conf.json()
+    assert pc["patch"] is True
+    assert pc["measurement"]["confidence"] == "low"
+    assert pc["envelope"] is None
+
+    # Fast patch on FD row cascades updated %D across the group without rebuilding all slices
+    fd_row = next(r for r in det["rows"] if r["file"]["role"] == "fully_deuterated")
+    fid_fd = fd_row["file"]["file_id"]
+    patch_fd = client.post(
+        f"/api/peptides/{pid}/files/{fid_fd}/evaluate",
+        json={
+            "rt_start_min": fd_row["measurement"]["rt_start_min"],
+            "rt_end_min": fd_row["measurement"]["rt_end_min"],
+            "fit_mode": fd_row["measurement"]["fit_mode"],
+            "masked_channels": [10],
+            "commit": True,
+            "fast_patch": True,
+        },
+    )
+    assert patch_fd.status_code == 200
+    pfd = patch_fd.json()
+    assert pfd["patch"] is True
+    assert pfd["file_id"] == fid_fd
+    assert "updated_measurements" in pfd
+    assert str(fid_100s) in pfd["updated_measurements"]

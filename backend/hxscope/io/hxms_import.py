@@ -230,7 +230,7 @@ def load_hxms_to_project(
     cfg = AnalysisConfig(
         ppm_tolerance=10.0,
         d2o_fraction=d2o_sat,
-        nterm_fast_exchange=2,
+        nterm_fast_exchange=1,
         default_fit_mode="centroid",
     )
 

@@ -101,10 +101,10 @@ def monoisotopic_mz(sequence: str, charge: int) -> float:
     return (neutral_monoisotopic_mass(sequence) + charge * PROTON_MASS) / charge
 
 
-def max_exchangeable_amides(sequence: str, nterm_fast_exchange: int = 2) -> int:
+def max_exchangeable_amides(sequence: str, nterm_fast_exchange: int = 1) -> int:
     """Count slow-exchanging backbone amide hydrogens.
 
-    Excludes the first ``nterm_fast_exchange`` residues (default 2: N-terminus + residue 2)
+    Excludes the first ``nterm_fast_exchange`` residues (default 1: N-terminus)
     and any Proline residues after those initial residues.
     """
     seq = clean_sequence(sequence)

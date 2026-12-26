@@ -1,8 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
+import {
+  buildStateColorMap,
+  getCanonicalStates,
+  getDefaultSeriesColor,
+} from '../stateColors';
 import type { PfnetCurvePoint, RawUptakePoint } from '../types';
 
 interface UptakeCanvasProps {
   points: RawUptakePoint[];
+  projectStates?: string[];
   pfnetCurve?: PfnetCurvePoint[];
   showPfnet?: boolean;
   projectTimeRange?: [number, number] | null;
@@ -33,6 +39,7 @@ function formatTimeShort(t: number): string {
 
 export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   points,
+  projectStates,
   pfnetCurve,
   showPfnet = true,
   projectTimeRange = null,
@@ -117,11 +124,8 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       const linMax = Math.max(maxT * 1.04, linMin + 60);
 
       const values = finite.map((p) => (unit === 'da' ? (p.uptake_da ?? 0) : (p.uptake_pct ?? 0)));
-      const hasMeasuredFd =
-        unit === 'da'
-          ? fdUptakeDa !== null && fdUptakeDa > 0
-          : fdUptakePct !== null && fdUptakePct > 0;
-      const fdLineVal = hasMeasuredFd ? (unit === 'da' ? fdUptakeDa! : fdUptakePct!) : null;
+      const hasMeasuredFd = fdUptakeDa !== null && fdUptakeDa > 0;
+      const fdLineVal = hasMeasuredFd ? (unit === 'da' ? fdUptakeDa! : 100) : null;
       const pfCurve = showPfnet && pfnetCurve && pfnetCurve.length > 1 ? pfnetCurve : null;
       const pfDenom =
         fdUptakeDa && fdUptakeDa > 0 ? fdUptakeDa : Math.max(1e-6, maxExchangeable * d2oFraction);
@@ -200,13 +204,22 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         tMap.get(p.timepoint_sec)!.push(val);
       });
 
-      const palette = [orange, accent, green, '#b477cf'];
-      let stateIdx = 0;
+      const canonicalStates = getCanonicalStates(
+        projectStates && projectStates.length > 0
+          ? [...projectStates, ...byState.keys()]
+          : Array.from(byState.keys()),
+      );
+      const globalColorMap = buildStateColorMap(canonicalStates, theme);
+      const fallbackCol = getDefaultSeriesColor(theme);
       const stateColors = new Map<string, string>();
-      byState.forEach((tMap, stateName) => {
-        const col = palette[stateIdx % palette.length];
+      const orderedPresentStates = canonicalStates.filter((s) => byState.has(s));
+      orderedPresentStates.forEach((stateName) => {
+        const tMap = byState.get(stateName)!;
+        const col =
+          canonicalStates.length <= 1
+            ? fallbackCol
+            : (globalColorMap.get(stateName) ?? fallbackCol);
         stateColors.set(stateName, col);
-        stateIdx++;
 
         const sortedT = Array.from(tMap.keys()).sort((a, b) => a - b);
         ctx.strokeStyle = `${col}66`;
@@ -310,13 +323,14 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.fillText(unit === 'da' ? v.toFixed(1) : `${v.toFixed(0)}%`, pad.l - 8, yOf(v) + 3.5);
       }
 
-      // Multi-state / replicate + PFNet color legend
-      if (stateColors.size > 1 || pfCurve) {
+      // Multi-state / replicate + PFNet color legend (show state badge whenever project has >1 state)
+      const showStateLegend = canonicalStates.length > 1 && stateColors.size > 0;
+      if (showStateLegend || pfCurve) {
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'left';
         let lx = pad.l + 10;
         const ly = pad.t + 10;
-        if (stateColors.size > 1) {
+        if (showStateLegend) {
           stateColors.forEach((col, stateName) => {
             ctx.fillStyle = col;
             ctx.beginPath();
@@ -400,6 +414,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     return () => ro.disconnect();
   }, [
     points,
+    projectStates,
     pfnetCurve,
     showPfnet,
     projectTimeRange,

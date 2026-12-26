@@ -292,6 +292,17 @@ class ProjectDB:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def update_peptide_max_exchangeable(
+        self, peptide_id: int, max_exchangeable: int
+    ) -> bool:
+        """Update a peptide's theoretical max exchangeable amide count in place."""
+        cur = self.conn.execute(
+            "UPDATE peptides SET max_exchangeable = ? WHERE peptide_id = ?",
+            (max(0, int(max_exchangeable)), peptide_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def update_file_metadata(
         self,
         file_id: int,

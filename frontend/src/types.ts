@@ -46,6 +46,44 @@ export interface PfnetCurvePoint {
   uptake_da: number;
 }
 
+export interface UptakeGridPoint {
+  file_id: number;
+  state: string;
+  timepoint_sec: number;
+  replicate: number;
+  uptake_da: number | null;
+  uptake_pct: number | null;
+  confidence: ConfidenceLevel;
+  is_manual: boolean;
+  r2: number;
+}
+
+export interface UptakeGridPeptide {
+  peptide_id: number;
+  sequence: string;
+  charge: number;
+  start: number | null;
+  end: number | null;
+  max_exchangeable: number;
+  peptide_qc: ConfidenceLevel;
+  peptide_qc_manual: boolean;
+  reviewed: boolean;
+  pfnet_mean_ae?: number | null;
+  pfnet_max_ae?: number | null;
+  fd_uptake_da: number | null;
+  fd_uptake_pct: number | null;
+  points: UptakeGridPoint[];
+  pfnet_curve: PfnetCurvePoint[];
+}
+
+export interface UptakeGridResponse {
+  project_time_range: [number, number] | null;
+  d2o_fraction: number;
+  states: string[];
+  has_pfnet: boolean;
+  peptides: UptakeGridPeptide[];
+}
+
 export interface PeptideSummaryItem {
   peptide_id: number;
   sequence: string;
@@ -235,6 +273,28 @@ export interface PreviewEvaluateResponse {
     summaries: RawUptakeSummary[];
     pfnet_curve?: PfnetCurvePoint[];
   };
+}
+
+export interface RowPatchResponse {
+  patch: true;
+  peptide_id: number;
+  file_id: number;
+  measurement: MeasurementResult;
+  envelope: EnvelopeData | null;
+  updated_measurements?: Record<string, MeasurementResult>;
+  reference_group?: string;
+  group_ref_centroid_mz?: number | null;
+  group_ref_apex_rt?: number | null;
+  fd_uptake_da?: number | null;
+  fd_uptake_pct?: number | null;
+  peptide_qc: ConfidenceLevel;
+  peptide_qc_manual: boolean;
+  can_undo: boolean;
+  raw_uptake: {
+    points: RawUptakePoint[];
+    summaries: RawUptakeSummary[];
+  };
+  confidence_counts: Record<string, number>;
 }
 
 export interface PeptideListPreviewResponse {

@@ -264,7 +264,7 @@ def load_peptide_list(
     path: str | Path,
     mapping: PeptideColumnMapping,
     protein_sequence: Optional[str] = None,
-    nterm_fast_exchange: int = 2,
+    nterm_fast_exchange: int = 1,
 ) -> PeptideImportReport:
     """Load and validate an arbitrary peptide list using explicit column mapping."""
     df, _, _ = _read_raw_dataframe(

@@ -16,7 +16,7 @@ class AnalysisConfig:
 
     ppm_tolerance: float = 10.0
     d2o_fraction: float = 0.90
-    nterm_fast_exchange: int = 2
+    nterm_fast_exchange: int = 1
     ref_rt_search_half_width_min: float = 1.5
     deut_rt_search_half_width_min: float = 0.75
     drift_search_half_width_min: float = 1.5

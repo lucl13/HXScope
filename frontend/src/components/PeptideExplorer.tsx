@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -33,6 +33,7 @@ interface PeptideExplorerProps {
   peptides: PeptideSummaryItem[];
   files?: MSFileSpec[];
   hasPfnet?: boolean;
+  widthPx?: number;
   activePeptideId: number | null;
   search: string;
   filter: FilterMode;
@@ -40,12 +41,14 @@ interface PeptideExplorerProps {
   onSearchChange: (value: string) => void;
   onFilterChange: (mode: FilterMode) => void;
   onSelectPeptide: (peptideId: number) => void;
+  onFilteredIdsChange?: (ids: number[]) => void;
 }
 
 export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   peptides,
   files = [],
   hasPfnet = false,
+  widthPx,
   activePeptideId,
   search,
   filter,
@@ -53,6 +56,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   onSearchChange,
   onFilterChange,
   onSelectPeptide,
+  onFilteredIdsChange,
 }) => {
   const [selectedQcs, setSelectedQcs] = useState<ConfidenceLevel[]>([]);
   const [tpFlag, setTpFlag] = useState<TpFlagFilter>('any');
@@ -62,6 +66,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   const [resTo, setResTo] = useState<string>('');
   const [sortBy, setSortBy] = useState<SortMode>('position');
   const [moreOpen, setMoreOpen] = useState<boolean>(false);
+  const treeRef = useRef<HTMLDivElement | null>(null);
 
   const fileStateById = useMemo(() => {
     const m = new Map<number, string>();
@@ -96,10 +101,13 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
     return counts;
   }, [peptides]);
 
-  const toggleQc = (qc: ConfidenceLevel) => {
-    setSelectedQcs((prev) =>
-      prev.includes(qc) ? prev.filter((x) => x !== qc) : [...prev, qc],
-    );
+  const toggleQc = (qc: ConfidenceLevel, multiSelect: boolean) => {
+    setSelectedQcs((prev) => {
+      if (multiSelect) {
+        return prev.includes(qc) ? prev.filter((x) => x !== qc) : [...prev, qc];
+      }
+      return prev.length === 1 && prev[0] === qc ? [] : [qc];
+    });
   };
 
   const extraActiveCount = useMemo(() => {
@@ -243,8 +251,40 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   );
   const reviewedPct = peptides.length > 0 ? Math.round((reviewedCount / peptides.length) * 100) : 0;
 
+  useEffect(() => {
+    if (onFilteredIdsChange) {
+      onFilteredIdsChange(filtered.map((p) => p.peptide_id));
+    }
+  }, [filtered, onFilteredIdsChange]);
+
+  // Auto-scroll active peptide into view in the sidebar whenever activePeptideId changes
+  // (e.g. jumping from Uptake Grid or stepping via V / J / K shortcuts)
+  useEffect(() => {
+    if (activePeptideId === null) return;
+    const tree = treeRef.current;
+    if (!tree) return;
+    const item = tree.querySelector(
+      `[data-peptide-id="${activePeptideId}"]`,
+    ) as HTMLElement | null;
+    if (!item) return;
+    const treeRect = tree.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const isFullyVisible =
+      itemRect.top >= treeRect.top + 4 && itemRect.bottom <= treeRect.bottom - 4;
+    if (isFullyVisible) return;
+    const dist =
+      itemRect.top < treeRect.top
+        ? treeRect.top - itemRect.top
+        : itemRect.bottom - treeRect.bottom;
+    const farJump = dist > itemRect.height * 2.5;
+    item.scrollIntoView({
+      behavior: farJump ? 'smooth' : 'auto',
+      block: farJump ? 'center' : 'nearest',
+    });
+  }, [activePeptideId]);
+
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={widthPx ? { width: widthPx } : undefined}>
       <div className="sidebar-top">
         <div className="sidebar-label">
           <span>Peptide Explorer</span>
@@ -260,32 +300,27 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
                 <span>Reset</span>
               </button>
             )}
+            <span
+              className="rev-ratio-pill"
+              title={`Reviewed ${reviewedCount} of ${peptides.length} (${reviewedPct}%). Press V to mark Reviewed & Next.`}
+            >
+              ✓ {reviewedCount}/{peptides.length}
+            </span>
             <span>
               {filtered.length}/{peptides.length}
             </span>
           </span>
         </div>
 
-        {/* Review progress bar */}
+        {/* Ultra-slim review progress hairline */}
         <div
-          className="review-progress-wrap"
-          title={`Explicitly reviewed peptides: ${reviewedCount} of ${peptides.length} (${reviewedPct}%). Press V to mark Reviewed & Next.`}
+          className="review-progress-track"
+          title={`Explicitly reviewed: ${reviewedCount} of ${peptides.length} (${reviewedPct}%)`}
         >
-          <div className="review-progress-meta">
-            <span>
-              Reviewed{' '}
-              <strong>
-                {reviewedCount}/{peptides.length}
-              </strong>
-            </span>
-            <span>{reviewedPct}%</span>
-          </div>
-          <div className="review-progress-track">
-            <div
-              className="review-progress-fill"
-              style={{ width: `${reviewedPct}%` }}
-            />
-          </div>
+          <div
+            className="review-progress-fill"
+            style={{ width: `${reviewedPct}%` }}
+          />
         </div>
 
         <div className="search-wrap">
@@ -320,7 +355,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
           ))}
         </div>
 
-        {/* Row 2: Peptide confidence multi-toggle chips */}
+        {/* Row 2: Peptide confidence filter chips (click switches; Shift/Cmd-click multi-selects) */}
         <div className="qc-filter-row" role="group" aria-label="Filter by peptide confidence">
           {QC_ORDER.map((qc) => {
             const active = selectedQcs.includes(qc);
@@ -330,9 +365,10 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
                 key={qc}
                 type="button"
                 className={`qc-chip st-${qc}${active ? ' active' : ''}`}
-                onClick={() => toggleQc(qc)}
-                title={`Filter peptides with ${qc.toUpperCase()} peptide confidence (${cnt})`}
+                onClick={(e) => toggleQc(qc, e.shiftKey || e.metaKey || e.ctrlKey)}
+                title={`Filter by ${qc.toUpperCase()} peptide confidence (${cnt}) · Shift+Click to multi-select`}
               >
+                <span className="qc-chip-dot" />
                 <span className="qc-chip-lbl">{PEP_QC_SHORT[qc]}</span>
                 <span className="qc-chip-cnt">{cnt}</span>
               </button>
@@ -467,7 +503,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
         <span>{projectLabel.toUpperCase()}</span>
       </div>
 
-      <div className="pep-tree">
+      <div className="pep-tree" ref={treeRef}>
         {filtered.length === 0 ? (
           <div className="empty-filter-note">
             No peptides match current filters.
@@ -481,6 +517,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
             return (
               <div
                 key={p.peptide_id}
+                data-peptide-id={p.peptide_id}
                 className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
                   p.peptide_qc === 'excluded' ? ' rejected' : ''
                 }`}
