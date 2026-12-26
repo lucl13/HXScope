@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
+  Circle,
+  CircleCheck,
   Download,
   Eye,
   EyeOff,
@@ -58,6 +59,13 @@ import type {
   RowPatchResponse,
   UptakeGridResponse,
 } from './types';
+
+const peptideQcOptions = [
+  { level: 'high', label: 'High', key: '1' },
+  { level: 'medium', label: 'Medium', key: '2' },
+  { level: 'low', label: 'Low', key: '3' },
+  { level: 'excluded', label: 'Rejected', key: '0' },
+] as const;
 
 export default function App() {
   const [project, setProject] = useState<ProjectSummary | null>(null);
@@ -487,15 +495,10 @@ export default function App() {
         const next = e.key === 'ArrowRight' ? Math.min(rows.length - 1, idx + 1) : Math.max(0, idx - 1);
         setActiveFileId(rows[next].file.file_id);
       } else if (activePeptideId !== null && e.shiftKey) {
-        const shiftMap: Record<string, ConfidenceLevel> = {
-          Digit1: 'high',
-          Digit2: 'medium',
-          Digit3: 'low',
-          Digit0: 'excluded',
-        };
-        if (shiftMap[e.code]) {
+        const option = peptideQcOptions.find(({ key }) => e.code === `Digit${key}`);
+        if (option) {
           e.preventDefault();
-          handlePeptideQc(shiftMap[e.code]);
+          handlePeptideQc(option.level);
         }
       } else if (activePeptideId !== null && activeFileId !== null) {
         const keyMap: Record<string, ConfidenceLevel> = {
@@ -1228,88 +1231,91 @@ export default function App() {
               </div>
               {mainTab === 'detail' && (
                 <div className="tab-tools">
-                {detail && (
-                  <div
-                    className="pep-qc-bar"
-                    title="Peptide-level QC (Shift+1/2/3/0; click active locked status to revert to Auto)"
-                  >
-                    <span className="pep-qc-lbl">
-                      Peptide QC
-                      {detail.peptide_qc_manual ? (
-                        <Lock size={10} strokeWidth={2.4} />
-                      ) : (
-                        <span className="pep-qc-auto">Auto</span>
-                      )}
-                    </span>
-                    <div className="pep-qc-btns">
-                      {(
-                        [
-                          ['high', 'High'],
-                          ['medium', 'Med'],
-                          ['low', 'Low'],
-                          ['excluded', 'Rej'],
-                        ] as [ConfidenceLevel, string][]
-                      ).map(([level, label]) => (
-                        <button
-                          key={level}
-                          className={`cbtn cbtn-${level}${
-                            detail.peptide_qc === level ? ' active' : ''
-                          }`}
-                          onClick={() => handlePeptideQc(level)}
+                  {detail && (
+                    <>
+                      <div
+                        className="pep-qc-bar"
+                        role="group"
+                        aria-label={detail.peptide_qc_manual ? 'Manual peptide QC' : 'Automatic peptide QC'}
+                      >
+                        <span
+                          className="pep-qc-lbl"
+                          title={detail.peptide_qc_manual ? 'Manual peptide QC' : 'Automatic peptide QC'}
                         >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {detail && (
+                          {detail.peptide_qc_manual && <Lock size={11} />}
+                          QC
+                        </span>
+                        {peptideQcOptions.map(({ level, label, key }) => {
+                          const active = detail.peptide_qc === level;
+                          const hint = active && detail.peptide_qc_manual
+                            ? 'Click to restore automatic QC'
+                            : 'Click to set manually';
+                          return (
+                            <button
+                              key={level}
+                              className={`cbtn cbtn-${level}${active ? ' active' : ''}`}
+                              aria-label={label}
+                              aria-pressed={active}
+                              title={`${label} (Shift+${key}) · ${hint}`}
+                              onClick={() => handlePeptideQc(level)}
+                            >
+                              {label[0]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        className="btn-ghost btn-reviewed"
+                        aria-label="Reviewed"
+                        aria-pressed={detail.reviewed}
+                        onClick={handleToggleReviewed}
+                        title="Toggle reviewed (Shift+V). Press V to mark reviewed and advance."
+                      >
+                        {detail.reviewed ? <CircleCheck size={14} /> : <Circle size={14} />}
+                        <span>Reviewed</span>
+                      </button>
+                      <span className="tool-divider" />
+                    </>
+                  )}
                   <button
-                    className={`btn-reviewed${detail.reviewed ? ' active' : ''}`}
-                    onClick={handleToggleReviewed}
-                    title="Toggle Reviewed status (Shift+V). Press V to mark Reviewed and jump to next unreviewed peptide."
+                    className="btn-ghost"
+                    onClick={handleUndo}
+                    disabled={!detail || !detail.can_undo}
+                    aria-label="Undo"
+                    title="Undo last manual edit (Ctrl/Cmd+Z)"
                   >
-                    <Check size={13} strokeWidth={2.5} />
-                    <span>{detail.reviewed ? 'Reviewed' : 'Mark Reviewed'}</span>
+                    <Undo2 size={14} />
                   </button>
-                )}
-                <span className="tool-divider" />
-                <button
-                  className="btn-ghost"
-                  onClick={handleUndo}
-                  disabled={!detail || !detail.can_undo}
-                  title="Undo last manual edit (Ctrl/Cmd+Z)"
-                >
-                  <Undo2 size={13} />
-                  <span>Undo</span>
-                </button>
-                <button
-                  className="btn-ghost"
-                  onClick={handleSyncRt}
-                  disabled={!detail || activeFileId === null}
-                  title="Apply the active timepoint RT window to all timepoints in the same group"
-                >
-                  <Link2 size={13} />
-                  <span>Sync RT</span>
-                </button>
-                <button
-                  className="btn-ghost"
-                  onClick={handleSyncMask}
-                  disabled={!detail || activeFileId === null}
-                  title="Apply the active timepoint masked isotope channels to all timepoints in the same group"
-                >
-                  <FilterX size={13} />
-                  <span>Sync Mask</span>
-                </button>
-                <button
-                  className="btn-ghost"
-                  onClick={handleResetPeptide}
-                  disabled={!detail}
-                  title="Reset all timepoints of this peptide to automated results"
-                >
-                  <RotateCcw size={13} />
-                  <span>Reset All</span>
-                </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={handleSyncRt}
+                    disabled={!detail || activeFileId === null}
+                    aria-label="Sync RT"
+                    title="Apply the active timepoint RT window to all timepoints in the same group"
+                  >
+                    <Link2 size={14} />
+                    <span>Sync RT</span>
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={handleSyncMask}
+                    disabled={!detail || activeFileId === null}
+                    aria-label="Sync Mask"
+                    title="Apply the active timepoint masked isotope channels to all timepoints in the same group"
+                  >
+                    <FilterX size={14} />
+                    <span>Sync Mask</span>
+                  </button>
+                  <button
+                    className="btn-ghost btn-reset-peptide"
+                    onClick={handleResetPeptide}
+                    disabled={!detail}
+                    aria-label="Reset All"
+                    title="Reset all timepoints of this peptide to automated results"
+                  >
+                    <RotateCcw size={14} />
+                    <span>Reset All</span>
+                  </button>
                 </div>
               )}
             </div>

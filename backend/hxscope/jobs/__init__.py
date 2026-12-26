@@ -1,1 +1,1 @@
-"""Background job manager for asynchronous HDX-MS project builds."""
+"""Background job manager for asynchronous HX-MS project builds."""

@@ -1,4 +1,4 @@
-"""End-to-end HDX-MS project indexing and automated initial analysis pipeline."""
+"""End-to-end HX-MS project indexing and automated initial analysis pipeline."""
 
 from __future__ import annotations
 

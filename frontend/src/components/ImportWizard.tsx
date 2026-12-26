@@ -259,7 +259,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
         <div className="wiz-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <FileSpreadsheet size={16} style={{ color: 'var(--accent)' }} />
-            <span style={{ fontWeight: 700, fontSize: 14 }}>New HDX-MS Project Wizard</span>
+            <span style={{ fontWeight: 700, fontSize: 14 }}>New HX-MS Project Wizard</span>
           </div>
           <button
             className="icon-close"

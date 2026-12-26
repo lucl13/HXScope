@@ -1,4 +1,4 @@
-"""Synthetic .mzXML and .mzML generators with known ground-truth HDX-MS uptake."""
+"""Synthetic .mzXML and .mzML generators with known ground-truth HX-MS uptake."""
 
 from __future__ import annotations
 

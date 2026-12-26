@@ -1,4 +1,4 @@
-"""Built-in realistic synthetic HDX-MS demo project generator (`hxscope demo`)."""
+"""Built-in realistic synthetic HX-MS demo project generator (`hxscope demo`)."""
 
 from __future__ import annotations
 
