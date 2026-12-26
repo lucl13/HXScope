@@ -1,56 +1,67 @@
 # Getting started with HXScope
 
-HXScope is an interactive HX-MS analysis and spectral curation studio. This guide assumes you have a local checkout of the HXScope repository, Node.js/npm, Python 3.11 or newer, and uv installed.
+HXScope is an open-source, interactive HX-MS spectral analysis, peak curation, and isotopic envelope review studio.
 
-## Build and launch (macOS / Linux)
-
-From the repository root:
+## Quick install (Python 3.11+)
 
 ```sh
-cd frontend
-npm install
-npm run build
-cd ../backend
-uv venv
-uv pip install -e .
-source .venv/bin/activate
-hxscope demo -o demo_protein.hdxproj
-hxscope serve --project demo_protein.hdxproj --host 127.0.0.1 --port 8765
+pip install hxscope
+hxscope serve --demo --open
 ```
 
-Open http://127.0.0.1:8765 in your browser. The generated project contains synthetic example data.
+The workspace opens automatically in your browser. Press `G` to explore the Uptake Grid.
 
-On Windows PowerShell, activate the environment with `.venv\Scripts\Activate.ps1` instead of `source .venv/bin/activate`.
+To open an existing project or start blank:
 
-## Bring your own data
+```sh
+hxscope serve --open
+hxscope serve --project path/to/your_project.hdxproj --open
+```
 
-Use the application's import workflow to select CSV, TSV, TXT, or Excel peptide lists and map sequence, start, end, charge, and retention-time columns. Add mzML or mzXML acquisitions and assign experimental states and labeling times. Existing HXMS v1.0 files can be opened through Load HXMS.
+## Use your own data
+
+- Choose **New** to import a peptide list and `.mzML` or `.mzXML` acquisitions, and assign states and labeling times.
+- Choose **Load HXMS** to open an existing HXMS format (`.hxms`) file directly in the review workspace.
+- Vendor raw files (such as Bruker `.d` or Thermo `.raw`) convert cleanly to `.mzML` or `.mzXML` via ProteoWizard `msconvert`.
 
 ## Review
 
-- Inspect XIC, MS1 envelope, and timepoint quality side by side.
-- Adjust retention windows and mask interfering peaks.
-- Select unimodal, bimodal, NNLS, or centroid fits.
+- Inspect chromatograms (XIC), MS1 isotope envelopes, and timepoint quality side by side.
+- Drag retention time windows and click peaks to mask co-eluting interference.
+- Choose unimodal, bimodal, NNLS, or centroid fits.
 - Track reviewed peptides independently of automated quality scores.
-- Explore uptake using #D or %D and linear or logarithmic time scales.
+- Compare uptake curves across states in the main plot or across the entire protein in Uptake Grid.
+- With [PFNet](https://github.com/glasgowlab/PFNet) installed, infer residue-level protection factors and overlay predicted uptake curves and reconstructed isotope envelopes on your measurements.
 
 ## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| J / K or down / up | Next / previous peptide |
-| Right / left | Next / previous timepoint |
-| V | Mark reviewed and advance to the next unreviewed peptide |
-| Shift + V | Toggle reviewed status |
-| 1 / 2 / 3 / 0 | Set timepoint QC to High / Medium / Low / Rejected |
-| Ctrl/Cmd + Z | Undo the last manual edit on the active peptide |
+| `J` / `K` or `↓` / `↑` | Next / previous peptide |
+| `→` / `←` | Next / previous timepoint |
+| `G` | Toggle Uptake Grid |
+| `V` | Mark reviewed and advance to the next unreviewed peptide |
+| `Shift + V` | Toggle reviewed status |
+| `1` / `2` / `3` / `0` | Set timepoint QC to High / Medium / Low / Rejected |
+| `Ctrl/Cmd + Z` | Undo the last manual edit on the active peptide |
 
 ## Export
 
-Export curated results as HXMS v1.0 or CSV. HXMS supports metadata, timepoints, PTMs, and optional MATCH spectral records. By default, High, Medium, and Low confidence records are included; rejected records are excluded.
+Export curated envelopes and uptake values in the standard HXMS format (with metadata, timepoints, PTMs, and optional MATCH spectral records) or save uptake values and Uptake Grid PNG figures.
 
 ## Working on a remote server
 
-Forward port 8765 with `ssh -L 8765:127.0.0.1:8765 <server>` and open http://127.0.0.1:8765 locally.
+Launch HXScope on the server (`hxscope serve --host 127.0.0.1 --port 8765`), forward port `8765` over SSH (`ssh -L 8765:127.0.0.1:8765 <server>`), and open `http://127.0.0.1:8765` locally.
 
-The homepage shows a simplified product visualization with normalized spectra from a synthetic Apo / Bound comparison processed by the normal analysis pipeline. Open the full demo to use the actual HXScope interface, Uptake Grid, and analysis backend. Changes there apply to an isolated, temporary session. Importing experimental data and running PFNet require the installed application.
+## Installing from source (development)
+
+```sh
+git clone https://github.com/lucl13/HXScope.git
+cd HXScope/frontend && npm install && npm run build
+cd ../backend && uv venv && uv pip install -e .
+.venv/bin/hxscope serve --demo --open
+```
+
+---
+
+The homepage shows a concise static preview of a synthetic Apo / Bound comparison. Open the live demo to explore the full HXScope interface right in your browser on a curated 16-peptide Bruker Q-TOF GR1 dataset (interference masking, live envelope refitting, Uptake Grid, precomputed PFNet overlays, and CSV/HXMS/PNG export). Install locally (`pip install hxscope`) for live RT window re-deconvolution on raw MS1 profile data.
