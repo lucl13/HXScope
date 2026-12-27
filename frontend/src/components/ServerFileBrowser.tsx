@@ -7,7 +7,7 @@ import {
   FolderOpen,
   X,
 } from 'lucide-react';
-import { browseServerDirectory } from '../api';
+import { browseServerDirectory, hostLabel } from '../api';
 import type { BrowseDirectoryResponse } from '../types';
 
 export type BrowserMode = 'file' | 'files' | 'directory' | 'project';
@@ -21,10 +21,12 @@ interface ServerFileBrowserProps {
   onClose: () => void;
 }
 
+const allExtensions: string[] = [];
+
 export const ServerFileBrowser: React.FC<ServerFileBrowserProps> = ({
   title,
   mode,
-  extensions = [],
+  extensions = allExtensions,
   initialDirectory,
   onSelect,
   onClose,
@@ -45,6 +47,10 @@ export const ServerFileBrowser: React.FC<ServerFileBrowserProps> = ({
           extensions: mode === 'directory' || mode === 'project' ? [] : extensions,
         });
         setData(res);
+        if (mode !== 'files') {
+          const project = mode === 'project' && res.files.some(f => f.name === 'project.sqlite');
+          setSelected(new Set(project ? [res.current_dir] : []));
+        }
         setPathInput(res.current_dir);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -93,7 +99,7 @@ export const ServerFileBrowser: React.FC<ServerFileBrowserProps> = ({
         <div className="wiz-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FolderOpen size={15} />
-            <span style={{ fontWeight: 700, fontSize: 13.5 }}>{title}</span>
+            <span style={{ fontWeight: 700, fontSize: 13.5 }}>{title}{hostLabel && ' · ' + hostLabel}</span>
           </div>
           <button className="icon-close" onClick={onClose} type="button">
             <X size={15} />
@@ -237,7 +243,7 @@ export const ServerFileBrowser: React.FC<ServerFileBrowserProps> = ({
             <button
               type="button"
               className="btn-primary"
-              disabled={mode !== 'directory' && selected.size === 0}
+              disabled={loading || !!error || !data || (mode !== 'directory' && selected.size === 0)}
               onClick={handleConfirm}
             >
               {mode === 'directory' ? 'Use Directory' : 'Select'}

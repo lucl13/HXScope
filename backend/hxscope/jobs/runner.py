@@ -14,6 +14,7 @@ JobStatus = Literal["queued", "running", "completed", "failed"]
 @dataclass
 class JobState:
     job_id: str
+    name: str = "HX-MS project"
     status: JobStatus = "queued"
     stage: str = "queued"
     current: int = 0
@@ -28,6 +29,7 @@ class JobState:
     def to_dict(self) -> dict:
         return {
             "job_id": self.job_id,
+            "name": self.name,
             "status": self.status,
             "stage": self.stage,
             "current": self.current,
@@ -51,9 +53,10 @@ class JobManager:
     def submit(
         self,
         worker_fn: Callable[[Callable[[str, int, int, str], None]], dict],
+        name: str = "HX-MS project",
     ) -> JobState:
         job_id = uuid.uuid4().hex[:12]
-        state = JobState(job_id=job_id, status="running", stage="starting", message="Starting build")
+        state = JobState(job_id=job_id, name=name, status="running", stage="starting", message="Starting build")
         with self._lock:
             self._jobs[job_id] = state
 
@@ -87,6 +90,14 @@ class JobManager:
         thread = threading.Thread(target=run, daemon=True, name=f"openhde-job-{job_id}")
         thread.start()
         return state
+
+    def recent(self) -> list[dict]:
+        with self._lock:
+            return [job.to_dict() for job in reversed(list(self._jobs.values())[-30:])]
+
+    def busy(self) -> bool:
+        with self._lock:
+            return any(job.status in ("queued", "running") for job in self._jobs.values())
 
     def get(self, job_id: str) -> Optional[dict]:
         with self._lock:

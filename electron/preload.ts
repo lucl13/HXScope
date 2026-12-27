@@ -1,12 +1,35 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { DesktopSession, Target } from './target';
 
-contextBridge.exposeInMainWorld('hxscope', {
-  backendBaseUrl: `http://127.0.0.1:${process.env.HXSCOPE_PORT || '8765'}`,
-  pickFiles: (options?: {
-    title?: string;
-    multiple?: boolean;
-    extensions?: string[];
-  }): Promise<string[]> => ipcRenderer.invoke('hxscope:pick-files', options),
-  pickDirectory: (options?: { title?: string }): Promise<string | null> =>
-    ipcRenderer.invoke('hxscope:pick-directory', options),
-});
+if (location.href === 'hxscope://desktop/') {
+  const initial: DesktopSession = ipcRenderer.sendSync('hxscope:info');
+  contextBridge.exposeInMainWorld('hxscope', {
+    initial,
+    onSession: (callback: (session: DesktopSession) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, session: DesktopSession) => callback(session);
+      ipcRenderer.on('hxscope:session', handler);
+      return () => ipcRenderer.removeListener('hxscope:session', handler);
+    },
+    aliases: () => ipcRenderer.invoke('hxscope:aliases'),
+    onProgress: (callback: (message: string, summary?: unknown) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, message: string, summary?: unknown) => callback(message, summary);
+      ipcRenderer.on('hxscope:progress', handler);
+      return () => ipcRenderer.removeListener('hxscope:progress', handler);
+    },
+    newWindow: () => ipcRenderer.send('hxscope:new-window'),
+    onCommand: (callback: (action: string) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, action: string) => callback(action);
+      ipcRenderer.on('hxscope:command', handler);
+      return () => ipcRenderer.removeListener('hxscope:command', handler);
+    },
+    connect: (options: Target, project?: string) => ipcRenderer.invoke('hxscope:connect', options, project),
+    project: (id: string, path: string) => ipcRenderer.send('hxscope:project', id, path),
+    retry: () => ipcRenderer.send('hxscope:retry'),
+    cancel: () => ipcRenderer.invoke('hxscope:cancel'),
+    disconnect: () => ipcRenderer.send('hxscope:disconnect'),
+    activity: (id: string | undefined, name: string, active: boolean) => ipcRenderer.send('hxscope:activity', id, name, active),
+    pickFiles: (options?: unknown) => ipcRenderer.invoke('hxscope:pick', false, options),
+    pickDirectory: async (options?: unknown) =>
+      (await ipcRenderer.invoke('hxscope:pick', true, options))[0] ?? null,
+  });
+}

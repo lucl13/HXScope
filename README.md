@@ -10,6 +10,8 @@ HXScope automatically picks peaks and calculates deuterium uptake from HX-MS dat
 
 ## Try the demo
 
+On Apple Silicon, the [HXScope desktop app](electron/README.md) includes Python and supports both local HX-MS analysis and Remote SSH. Choose **Explore the demo** to review a synthetic project.
+
 Explore the browser demo at [hxscope.cl4354.workers.dev](https://hxscope.cl4354.workers.dev/), or run locally with Python 3.11 or later:
 
 ```bash

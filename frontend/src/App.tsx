@@ -23,14 +23,21 @@ import {
 import {
   clearPfnetPrediction,
   commitWindowOverride,
+  desktopSession,
   evaluateWindowPreview,
+  NoHistoryError,
+  moveHistory,
+  trackProject,
   fetchJobStatus,
   fetchPeptideDetail,
   fetchProject,
   fetchUptakeGrid,
   getExportCsvUrl,
   getExportHxmsUrl,
+  hostLabel,
   loadHxmsFromPath,
+  local,
+  pathLabel,
   openProject,
   resetAllPeptideRows,
   resetRowToAuto,
@@ -46,6 +53,10 @@ import {
 import { ImportWizard } from './components/ImportWizard';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
+import { lastView, useHistoryState, useView, WorkspaceBar } from './components/Workspace';
+import { alreadyOpen } from '../../electron/target';
+import { RecentButton, rememberProject } from './components/Recent';
+import { ConnectionButton, useDesktopActivity } from './components/Desktop';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
@@ -67,16 +78,18 @@ const peptideQcOptions = [
   { level: 'excluded', label: 'Rejected', key: '0' },
 ] as const;
 
-export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) {
-  const [project, setProject] = useState<ProjectSummary | null>(null);
-  const [detail, setDetail] = useState<PeptideDetailResponse | null>(null);
+export default function App({ websiteDemo = false, initialProject }: { websiteDemo?: boolean; initialProject?: ProjectSummary }) {
+  const pfnetKey = hostLabel ? 'hxscope_pfnet_root:' + hostLabel : 'hxscope_pfnet_root';
+  const [project, setProject] = useState<ProjectSummary | null>(initialProject ?? null);
+  const [visibleDetail, setDetail] = useState<PeptideDetailResponse | null>(null);
   const [activePeptideId, setActivePeptideId] = useState<number | null>(null);
+  const detail = visibleDetail?.peptide.peptide_id === activePeptideId ? visibleDetail : null;
   const [activeFileId, setActiveFileId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [uptakeUnit, setUptakeUnit] = useState<'da' | 'pct'>('da');
   const [timeScale, setTimeScale] = useState<'log' | 'linear'>('log');
-  const [theme, setTheme] = useState<'light' | 'dark'>('dark');
+  const [theme, setTheme] = useState<'light' | 'dark'>(window.hxscope && document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
   const [stateFilter, setStateFilter] = useState<string>('all');
   const [repFilter, setRepFilter] = useState<number | 'all'>('all');
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +100,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
   const [hxmsOutDirInput, setHxmsOutDirInput] = useState('');
   const [hxmsLoading, setHxmsLoading] = useState(false);
   const [hxmsLoadError, setHxmsLoadError] = useState<string | null>(null);
+  const [minimized, setMinimized] = useState(false);
   const [wizardVisible, setWizardVisible] = useState(false);
   const [exportModalVisible, setExportModalVisible] = useState(false);
   const [hxmsProteinName, setHxmsProteinName] = useState('');
@@ -106,6 +120,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
   const [sidebarWidth, setSidebarWidth] = useState(286);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [mainTab, setMainTab] = useState<'detail' | 'grid'>('detail');
+  useView(project?.project_dir, activePeptideId, mainTab === 'grid');
   const [gridData, setGridData] = useState<UptakeGridResponse | null>(null);
   const [gridLoading, setGridLoading] = useState(false);
   const [filteredPeptideIds, setFilteredPeptideIds] = useState<number[]>([]);
@@ -118,7 +133,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
   const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
   const [pfnetRootInput, setPfnetRootInput] = useState<string>(() => {
     try {
-      return window.localStorage.getItem('hxscope_pfnet_root') || '';
+      return window.localStorage.getItem(pfnetKey) || '';
     } catch {
       return '';
     }
@@ -129,8 +144,20 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     error: string | null;
   }>({ running: false, message: '', error: null });
   const [projectPathInput, setProjectPathInput] = useState('');
+  useDesktopActivity('analysis', hxmsLoading);
+  useDesktopActivity('pfnet', pfnetJobStatus.running);
+  useEffect(() => {
+    if (project?.loaded && project.project_dir) {
+      trackProject(project.project_dir);
+      rememberProject(project.project_dir);
+    }
+  }, [project?.loaded, project?.project_dir]);
 
   const previewTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (previewTimerRef.current !== null) window.clearTimeout(previewTimerRef.current);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
   const previewInFlightRef = useRef(false);
   const detailRef = useRef<PeptideDetailResponse | null>(null);
   detailRef.current = detail;
@@ -161,7 +188,9 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       setProject(proj);
       gridDirtyRef.current = true;
       if (proj.loaded && proj.peptides && proj.peptides.length > 0 && selectFirstIfUnset) {
-        setActivePeptideId((prev) => prev ?? proj.peptides![0].peptide_id);
+        const restored = lastView(proj);
+        setActivePeptideId(prev => prev ?? restored.peptide);
+        setMainTab(restored.grid ? 'grid' : 'detail');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -169,8 +198,13 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
   }, []);
 
   useEffect(() => {
-    loadProjectSummary(true);
-  }, [loadProjectSummary]);
+    if (initialProject) {
+      const restored = lastView(initialProject);
+      setActivePeptideId(restored.peptide);
+      setMainTab(restored.grid ? 'grid' : 'detail');
+    }
+    else void loadProjectSummary(true);
+  }, [loadProjectSummary, initialProject]);
 
   const scrollToFileRow = useCallback((fid: number) => {
     window.requestAnimationFrame(() => {
@@ -181,10 +215,18 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     });
   }, []);
 
+  const selection = useRef(activePeptideId);
+  selection.current = activePeptideId;
+  const reading = useRef<AbortController>();
+  useEffect(() => () => reading.current?.abort(), []);
   const loadPeptide = useCallback(async (peptideId: number) => {
+    if (selection.current !== peptideId) return;
+    reading.current?.abort();
+    const request = reading.current = new AbortController();
     try {
       setError(null);
-      const data = await fetchPeptideDetail(peptideId);
+      const data = await fetchPeptideDetail(peptideId, request.signal);
+      if (request.signal.aborted || selection.current !== peptideId) return;
       setDetail(data);
       const pendingFid = pendingFocusFileIdRef.current;
       pendingFocusFileIdRef.current = null;
@@ -201,7 +243,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
         });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!request.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     }
   }, [scrollToFileRow]);
 
@@ -209,7 +251,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     if (activePeptideId !== null) {
       loadPeptide(activePeptideId);
     }
-  }, [activePeptideId, loadPeptide]);
+  }, [activePeptideId, loadPeptide, project?.project_dir]);
 
   useEffect(() => {
     if (mainTab === 'grid' && project?.loaded) {
@@ -222,8 +264,21 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     }
   }, [mainTab, project?.loaded, project?.pfnet_summary, project?.name, loadUptakeGrid]);
 
+  useEffect(() => window.hxscope?.onProgress?.((_, summary) => {
+    if (!summary) return;
+    if (summary.project_dir !== project?.project_dir) {
+      window.dispatchEvent(new CustomEvent('hxscope-opened', { detail: summary }));
+      return;
+    }
+    setError(null);
+    setProject(summary);
+    gridDirtyRef.current = true;
+    if (selection.current !== null) void loadPeptide(selection.current);
+    if (mainTab === 'grid') void loadUptakeGrid(true);
+  }), [project?.project_dir, mainTab, loadPeptide, loadUptakeGrid]);
+
   const applyUpdatedDetail = useCallback((updated: PeptideDetailResponse) => {
-    setDetail(updated);
+    if (updated.peptide.peptide_id === selection.current) setDetail(updated);
     gridDirtyRef.current = true;
     setProject((prev) => {
       if (!prev || !prev.peptides) return prev;
@@ -357,12 +412,28 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     [applyUpdatedDetail],
   );
 
+  const review = useHistoryState(project?.project_dir);
+  const historyMove = useCallback(async (direction: 'undo' | 'redo') => {
+    try {
+      if (!review[direction]) return;
+      const summary = await moveHistory(direction);
+      setProject(summary);
+      gridDirtyRef.current = true;
+      if (selection.current !== null) await loadPeptide(selection.current);
+      if (mainTab === 'grid') await loadUptakeGrid(true);
+      showToast(direction === 'undo' ? 'Edit undone' : 'Edit restored');
+    } catch (e) {
+      if (!(e instanceof NoHistoryError)) setError(String(e));
+    }
+  }, [loadPeptide, loadUptakeGrid, mainTab, review.undo, review.redo]);
+
   const handleUndo = useCallback(() => {
+    if (desktopSession.id) return void historyMove('undo');
     if (!detail || !detail.can_undo) return;
     undoPeptideOverride(detail.peptide.peptide_id)
       .then(applyUpdatedDetail)
       .catch((err) => setError(String(err)));
-  }, [detail, applyUpdatedDetail]);
+  }, [detail, applyUpdatedDetail, historyMove]);
 
   const handlePeptideQc = useCallback(
     (level: ConfidenceLevel) => {
@@ -458,11 +529,13 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       ) {
         return;
       }
+      if (document.querySelector('.modal-backdrop')) return;
       if (!project?.peptides || !detail) return;
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndo();
+        if (e.shiftKey && desktopSession.id) void historyMove('redo');
+        else handleUndo();
         return;
       }
 
@@ -524,6 +597,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     activeFileId,
     applyDetailOrPatch,
     handleUndo,
+    historyMove,
     handlePeptideQc,
     handleToggleReviewed,
     handleMarkReviewedAndNext,
@@ -584,7 +658,10 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
         if (previewInFlightRef.current) return;
         previewInFlightRef.current = true;
         try {
+          const key = pid + ':' + fileId;
+          const version = rowEditSeqRef.current.get(key);
           const prevRes = await evaluateWindowPreview(pid, fileId, payload);
+          if (version !== rowEditSeqRef.current.get(key)) return;
           setDetail((prev) => {
             if (!prev || prev.peptide.peptide_id !== pid) return prev;
             return {
@@ -784,6 +861,13 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     try {
       setError(null);
       const proj = await openProject(pathStr.trim());
+      reading.current?.abort();
+      setDetail(null);
+      if (proj.project_dir) trackProject(proj.project_dir);
+      if (window.hxscope) {
+        window.dispatchEvent(new CustomEvent('hxscope-opened', { detail: proj }));
+        return;
+      }
       setProject(proj);
       gridDirtyRef.current = true;
       setGridData(null);
@@ -797,12 +881,14 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
         setDetail(null);
       }
     } catch (err) {
+      setOpenModalVisible(false);
+      if (err instanceof Error && err.message.endsWith(alreadyOpen)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const handleOpenProjectClick = useCallback(async () => {
-    if (window.hxscope?.pickDirectory) {
+    if (local && window.hxscope?.pickDirectory) {
       const dir = await window.hxscope.pickDirectory({ title: 'Open .hdxproj Directory' });
       if (dir) {
         await handleOpenProjectPath(dir);
@@ -811,6 +897,26 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
     }
     setOpenModalVisible(true);
   }, [handleOpenProjectPath]);
+
+  useEffect(() => {
+    if (!desktopSession.id) return;
+    const actions: Record<string, () => void> = {
+      new: () => { setMinimized(false); setWizardVisible(true); },
+      open: () => void handleOpenProjectClick(),
+      grid: () => setMainTab(prev => prev === 'detail' ? 'grid' : 'detail'),
+      undo: () => void historyMove('undo'),
+      redo: () => void historyMove('redo'),
+    };
+    for (const [id, fn] of Object.entries(actions)) window.addEventListener('hxscope-' + id, fn);
+    const start = sessionStorage.getItem('hxscope.start');
+    if (start && project) {
+      sessionStorage.removeItem('hxscope.start');
+      window.dispatchEvent(new Event(start));
+    }
+    return () => {
+      for (const [id, fn] of Object.entries(actions)) window.removeEventListener('hxscope-' + id, fn);
+    };
+  }, [project, handleOpenProjectClick, historyMove]);
 
   const handleLoadHxmsByPath = useCallback(
     async (hxmsPath: string) => {
@@ -919,13 +1025,14 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       const trimmedPfnetRoot = pfnetRootInput.trim();
       try {
         if (trimmedPfnetRoot) {
-          window.localStorage.setItem('hxscope_pfnet_root', trimmedPfnetRoot);
+          window.localStorage.setItem(pfnetKey, trimmedPfnetRoot);
         } else {
-          window.localStorage.removeItem('hxscope_pfnet_root');
+          window.localStorage.removeItem(pfnetKey);
         }
       } catch {
         // Ignore storage restrictions
       }
+      const owner = desktopSession;
       const { job_id } = await runPfnetPrediction({
         protein_name: hxmsProteinName.trim() || undefined,
         protein_state: hxmsProteinState.trim() || 'APO',
@@ -939,7 +1046,19 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       });
 
       const poll = async () => {
-        const st = await fetchJobStatus(job_id);
+        if (owner !== desktopSession) return;
+        const st = await fetchJobStatus(job_id).catch(err => {
+          if (owner === desktopSession) {
+            if (owner.target?.mode === 'ssh' && !String(err).includes('API 404')) {
+              setPfnetJobStatus({ running: true, message: 'Waiting for the server…', error: null });
+              window.setTimeout(poll, 2000);
+            } else {
+              setPfnetJobStatus({ running: false, message: '', error: String(err) });
+            }
+          }
+          return null;
+        });
+        if (!st || owner !== desktopSession) return;
         if (st.status === 'completed') {
           setPfnetJobStatus({ running: false, message: 'PFNet prediction complete', error: null });
           setShowPfnet(true);
@@ -1014,7 +1133,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
         temperature_k: Number.isFinite(Number(hxmsTempK)) ? Number(hxmsTempK) : 293.15,
         ph_read: Number.isFinite(Number(hxmsPh)) ? Number(hxmsPh) : 6.17,
         d2o_saturation: Number.isFinite(Number(hxmsD2o)) ? Number(hxmsD2o) : undefined,
-        include_confidences: hxmsConfs.length ? hxmsConfs : ['high', 'medium', 'low'],
+        include_confidences: hxmsConfs,
         respect_peptide_qc: hxmsRespectPepQc,
         envelope_source: hxmsEnvSource,
         match_mode: hxmsMatchMode,
@@ -1048,6 +1167,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
             <span className="logo-scope">Scope</span>
           </div>
           <span className="tb-divider" />
+          <ConnectionButton path={project?.project_dir} />
           <span className="proj-chip" title={project?.project_dir || ''}>
             {project?.loaded ? `${project.name}.hdxproj` : 'No project open'}
           </span>
@@ -1056,7 +1176,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
             className={project?.loaded ? 'btn-ghost' : 'btn-primary'}
             disabled={websiteDemo}
             title={websiteDemo ? 'Use the installed app to import your own data' : undefined}
-            onClick={() => setWizardVisible(true)}
+            onClick={() => { setMinimized(false); setWizardVisible(true); }}
           >
             <Plus size={13} />
             <span>New</span>
@@ -1104,7 +1224,8 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
             </div>
           )}
           <button
-            className="btn-ghost"
+            className="btn-ghost compact-action"
+            aria-label={theme === 'light' ? 'One Dark' : 'One Light'}
             onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
             title="Switch between Zed One Dark and Zed One Light"
           >
@@ -1113,7 +1234,8 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
           </button>
           {project?.loaded && (
             <button
-              className="btn-ghost"
+              className="btn-ghost compact-action"
+              aria-label="Settings"
               onClick={() => setSettingsModalVisible(true)}
               title="Edit project parameters, protein sequence, and actual sample timepoints"
             >
@@ -1149,25 +1271,26 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
         </div>
       </header>
 
-      {!project?.loaded ? (
+      {hostLabel && !project && !error ? null : !project?.loaded ? (
         <div className="empty-state">
-          <h2 style={{ margin: 0 }}>Welcome to HXScope</h2>
-          <p style={{ color: 'var(--fg-muted)', maxWidth: 460, margin: 0 }}>
-            Open an existing <code>.hdxproj</code> archive built from your Peptide List and{' '}
-            <code>.mzXML</code> / <code>.mzML</code> files, or generate one with{' '}
-            <code>hxscope demo</code>.
-          </p>
+          {!hostLabel && <>
+            <h2 style={{ margin: 0 }}>Welcome to HXScope</h2>
+            <p style={{ color: 'var(--fg-muted)', maxWidth: 460, margin: 0 }}>
+              Open an existing <code>.hdxproj</code> directory or generate one with <code>hxscope demo</code>.
+            </p>
+          </>}
           {error && <div className="error-banner">{error}</div>}
           <div style={{ display: 'flex', gap: 10 }}>
-            <button className="btn-primary" onClick={() => setWizardVisible(true)}>
+            <button className="btn-primary" onClick={() => { setMinimized(false); setWizardVisible(true); }}>
               <Plus size={14} />
-              <span>New Project Wizard</span>
+              <span>{hostLabel ? 'New Project' : 'New Project Wizard'}</span>
             </button>
             <button className="btn-ghost" onClick={handleOpenProjectClick}>
               <FolderOpen size={14} />
-              <span>Open .hdxproj Directory</span>
+              <span>{hostLabel ? 'Open Project' : 'Open .hdxproj Directory'}</span>
             </button>
-            <button
+            {hostLabel && <RecentButton/>}
+            {!hostLabel && <button
               className="btn-ghost"
               onClick={() => {
                 setHxmsLoadError(null);
@@ -1176,7 +1299,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
             >
               <FileText size={14} />
               <span>Load .hxms File</span>
-            </button>
+            </button>}
           </div>
         </div>
       ) : (
@@ -1293,7 +1416,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                   <button
                     className="btn-ghost"
                     onClick={handleUndo}
-                    disabled={!detail || !detail.can_undo}
+                    disabled={desktopSession.id ? !review.undo : !detail || !detail.can_undo}
                     aria-label="Undo"
                     title="Undo last manual edit (Ctrl/Cmd+Z)"
                   >
@@ -1587,7 +1710,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
           mode="project"
           initialDirectory={projectPathInput || undefined}
           onSelect={([dir]) => {
-            setProjectPathInput(dir);
+            setProjectPathInput(dir.substring(0, dir.lastIndexOf('/')) || '/');
             handleOpenProjectPath(dir);
           }}
           onClose={() => setOpenModalVisible(false)}
@@ -1610,7 +1733,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <label className="export-field">
-                <span>Server .hxms File Path</span>
+                <span>{pathLabel} .hxms File Path</span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="search-input"
@@ -1622,7 +1745,11 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                   />
                   <button
                     className="btn-ghost"
-                    onClick={() => setHxmsBrowserVisible(true)}
+                    onClick={async () => {
+                      if (!local || !window.hxscope?.pickFiles) return setHxmsBrowserVisible(true);
+                      const [file] = await window.hxscope.pickFiles({ title: 'Open HXMS', extensions: ['hxms'] });
+                      if (file) setHxmsPathInput(file);
+                    }}
                     disabled={hxmsLoading}
                   >
                     <FolderOpen size={13} />
@@ -1632,7 +1759,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
               </label>
 
               <label className="export-field">
-                <span>Save Converted .hdxproj Path (optional — defaults to temporary bundle)</span>
+                <span>{pathLabel} .hdxproj Path (optional — defaults to temporary bundle)</span>
                 <input
                   className="search-input"
                   style={{ paddingLeft: 10 }}
@@ -1643,7 +1770,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                 />
               </label>
 
-              <div
+              {!local && (<div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -1655,7 +1782,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                 }}
               >
                 <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
-                  Or upload a local <code>.hxms</code> file from your computer
+                  Or upload a local <code>.hxms</code> file to the server
                 </span>
                 <label className="btn-ghost" style={{ cursor: 'pointer' }}>
                   <Upload size={13} />
@@ -1672,7 +1799,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                     }}
                   />
                 </label>
-              </div>
+              </div>)}
             </div>
 
             {hxmsLoadError && (
@@ -1716,8 +1843,11 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       )}
 
       {/* 4-Step Visual Import Wizard */}
+      {desktopSession.id && <WorkspaceBar review={review} project={project} move={historyMove} open={handleOpenProjectPath}/>}
       {wizardVisible && (
         <ImportWizard
+          minimized={minimized}
+          minimize={desktopSession.id ? () => setMinimized(true) : undefined}
           onClose={() => setWizardVisible(false)}
           onProjectBuilt={(dir) => handleOpenProjectPath(dir)}
         />
@@ -1730,6 +1860,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
           onSaved={(updated) => {
             setProject(updated);
             gridDirtyRef.current = true;
+            if (mainTab === 'grid') void loadUptakeGrid(true);
             if (activePeptideId !== null) {
               loadPeptide(activePeptideId);
             }
@@ -1745,6 +1876,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
           onClick={() => !pfnetJobStatus.running && setPfnetModalVisible(false)}
         >
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            {desktopSession.id && pfnetJobStatus.running && <button className="btn-ghost" onClick={() => setPfnetModalVisible(false)}>Run in Background</button>}
             <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>PFNet Prediction &amp; QC Overlay</h3>
             <p style={{ margin: '0 0 12px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
               Runs native PFNet on your current curated data, persists residue-level log(kex)
@@ -1852,7 +1984,7 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                 </select>
               </label>
               <label className="export-field" style={{ gridColumn: '1 / -1' }}>
-                <span>PFNet Directory (optional)</span>
+                <span>{pathLabel} PFNet Directory (optional)</span>
                 <input
                   className="search-input"
                   style={{ paddingLeft: 10 }}
@@ -2010,11 +2142,16 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
       {exportModalVisible && (
         <div className="modal-backdrop" onClick={() => setExportModalVisible(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Export HXMS v1.0</h3>
+            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Export HXMS v1.0{hostLabel && ' · Download to this Mac'}</h3>
             <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
-              Exports curated active RT windows, manual peak masks, and QC selections in standard
-              HXMS format (compatible with PIGEON-FEATHER and PFNet).
+              HXMS excludes rejected references and timepoints. CSV includes all measurements.
             </p>
+            {hostLabel && !project?.protein_sequence?.trim() && (
+              <p className="error-banner">
+                Add the protein sequence in Settings before exporting HXMS to reopen the file later.
+                CSV export is available without a sequence.
+              </p>
+            )}
 
             <div className="export-grid">
               <label className="export-field">
@@ -2146,15 +2283,17 @@ export default function App({ websiteDemo = false }: { websiteDemo?: boolean }) 
                 <button className="btn-ghost" onClick={() => setExportModalVisible(false)}>
                   Close
                 </button>
-                <a
-                  className="btn-primary"
-                  href={hxmsDownloadUrl}
-                  download
-                  onClick={() => setExportModalVisible(false)}
-                >
-                  <Download size={13} />
-                  <span>Download .hxms</span>
-                </a>
+                {hxmsConfs.length ? (
+                  <a className="btn-primary" href={hxmsDownloadUrl} download onClick={() => setExportModalVisible(false)}>
+                    <Download size={13} />
+                    <span>Download .hxms</span>
+                  </a>
+                ) : (
+                  <button className="btn-primary" disabled title="Select at least one timepoint QC level">
+                    <Download size={13} />
+                    <span>Download .hxms</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

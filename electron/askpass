@@ -1,0 +1,12 @@
+#!/bin/sh
+exec /usr/bin/osascript - "$1" <<'APPLESCRIPT'
+on run args
+    set prompt to item 1 of args
+    if prompt contains "continue connecting" then
+        display dialog prompt buttons {"Cancel", "Trust Host"} default button "Cancel" with title "HXScope • SSH"
+        return "yes"
+    end if
+    set reply to display dialog prompt default answer "" with hidden answer buttons {"Cancel", "Continue"} default button "Continue" with title "HXScope • SSH"
+    return text returned of reply
+end run
+APPLESCRIPT

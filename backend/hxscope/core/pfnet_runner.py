@@ -21,6 +21,7 @@ from typing import Callable, Literal, Optional
 
 import numpy as np
 
+from hxscope.core.reference import best_references, file_reference_sources
 from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
 from hxscope.models import ConfidenceLevel, MSFileSpec, MeasurementResult, PeptideTarget
 from hxscope.storage.project_db import ProjectDB
@@ -505,6 +506,7 @@ def compute_peptide_pfnet_ae_summary(
     slice_store: SliceStore,
     pfnet_result: dict,
     protein_sequence: str = "",
+    reference_sources: Optional[dict[str, str]] = None,
 ) -> Optional[dict]:
     """Compute mean/max PFNet L1 envelope error across finite deuterated rows of one peptide."""
     from hxscope.core.xic import sum_slice_in_rt_window
@@ -522,15 +524,11 @@ def compute_peptide_pfnet_ae_summary(
     meas_by_fid = {m.file_id: m for m in measurements}
     files_by_id = {f.file_id: f for f in files}
 
-    # Build reference normalized t0 envelope per reference_group
+    if reference_sources is None:
+        reference_sources = file_reference_sources(files, fallback=True)
     t0_by_group: dict[str, np.ndarray] = {}
-    for f in files:
-        if f.role != "reference":
-            continue
-        m_ref = meas_by_fid.get(f.file_id)
-        if m_ref is None:
-            continue
-        slc = slice_store.read_slice(f.file_id, target.peptide_id)
+    for group, m_ref in best_references(files, meas_by_fid).items():
+        slc = slice_store.read_slice(m_ref.file_id, target.peptide_id)
         if slc is not None and len(slc.isotope_mzs) > 0:
             ch_sum, _, _ = sum_slice_in_rt_window(
                 slc, m_ref.rt_start_min, m_ref.rt_end_min, target=target, is_reference=True
@@ -540,7 +538,7 @@ def compute_peptide_pfnet_ae_summary(
                 if 0 <= ch < len(obs):
                     obs[ch] = 0.0
             if float(obs.sum()) > 0:
-                t0_by_group[f.reference_group] = obs / float(obs.sum())
+                t0_by_group[group] = obs / float(obs.sum())
 
     default_t0 = np.asarray(target.natural_envelope, dtype=np.float64)
     allowed_confs = set(
@@ -564,7 +562,7 @@ def compute_peptide_pfnet_ae_summary(
         ch_sum, _, _ = sum_slice_in_rt_window(
             slc, m.rt_start_min, m.rt_end_min, target=target, is_reference=False
         )
-        t0 = t0_by_group.get(f.reference_group, default_t0)
+        t0 = t0_by_group.get(reference_sources[f.reference_group], default_t0)
         rec = reconstruct_pfnet_envelope(
             start_pos=int(start_pos),
             end_pos=int(end_pos),
@@ -605,6 +603,7 @@ def compute_project_pfnet_peptide_ae(
     from hxscope.storage.project_db import derive_peptide_qc
 
     files_by_id = {f.file_id: f for f in files}
+    sources = file_reference_sources(files, fallback=db.get_meta("source_type") != "hxms")
     respect_pep = bool((pfnet_result.get("options") or {}).get("respect_peptide_qc", True))
     out: dict[str, dict] = {}
     for p in peptides:
@@ -614,7 +613,7 @@ def compute_project_pfnet_peptide_ae(
             if p_qc == "excluded":
                 continue
         summary = compute_peptide_pfnet_ae_summary(
-            p, files, p_meas, slice_store, pfnet_result, protein_seq
+            p, files, p_meas, slice_store, pfnet_result, protein_seq, sources
         )
         if summary is not None:
             out[str(p.peptide_id)] = summary

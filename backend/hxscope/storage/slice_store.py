@@ -6,7 +6,7 @@ import json
 import struct
 import zlib
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
 import numpy as np
 
@@ -85,9 +85,16 @@ def _pack_slice(slc: PeptideSlice) -> bytes:
     return zlib.compress(raw, level=3)
 
 
+class SliceArchiveError(ValueError):
+    pass
+
+
 def _unpack_slice(blob: bytes) -> PeptideSlice:
     is_v2 = blob[:2] == _SLICE_V2_PREFIX
-    raw = zlib.decompress(blob[2:] if is_v2 else blob)
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(blob[2:] if is_v2 else blob)
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid compressed data.")
     pos = 0
     if is_v2:
         (
@@ -108,6 +115,9 @@ def _unpack_slice(blob: bytes) -> PeptideSlice:
         pos += _SLICE_HDR.size
         n_prof_bins = 0
         is_centroided = True
+
+    if min(n_scans, k_ch, k_al, n_raw, n_prof_bins) < 0:
+        raise ValueError("Invalid slice dimensions.")
 
     def take(dtype: str, count: int) -> np.ndarray:
         nonlocal pos
@@ -130,6 +140,11 @@ def _unpack_slice(blob: bytes) -> PeptideSlice:
             (n_scans, k_ch, n_prof_bins)
         )
 
+    if pos != len(raw) or raw_offsets[0] != 0 or raw_offsets[-1] != n_raw:
+        raise ValueError("Invalid spectrum offsets or data length.")
+    if (raw_offsets[1:] < raw_offsets[:-1]).any():
+        raise ValueError("Unordered spectrum offsets.")
+
     return PeptideSlice(
         peptide_id=pid,
         file_id=fid,
@@ -151,7 +166,6 @@ class SliceStore:
 
     def __init__(self, project_dir: str | Path) -> None:
         self.slices_dir = Path(project_dir) / "slices"
-        self.slices_dir.mkdir(parents=True, exist_ok=True)
         self._index_cache: dict[int, dict[int, tuple[int, int]]] = {}
 
     def _file_path(self, file_id: int) -> Path:
@@ -159,6 +173,7 @@ class SliceStore:
 
     def write_file_slices(self, file_id: int, slices: dict[int, PeptideSlice]) -> Path:
         """Write all peptide slices for one MS file into an indexed binary archive."""
+        self.slices_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._file_path(file_id)
         index: dict[str, list[int]] = {}
 
@@ -179,40 +194,72 @@ class SliceStore:
         self._index_cache[file_id] = {int(k): (v[0], v[1]) for k, v in index.items()}
         return out_path
 
-    def _load_index(self, file_id: int) -> dict[int, tuple[int, int]]:
-        if file_id in self._index_cache:
-            return self._index_cache[file_id]
-
-        path = self._file_path(file_id)
-        if not path.exists():
-            return {}
-
-        with open(path, "rb") as fh:
-            fh.seek(-(_FOOTER_STRUCT.size + len(_MAGIC_END)), 2)
-            footer = fh.read(_FOOTER_STRUCT.size)
-            end_magic = fh.read(len(_MAGIC_END))
-            if end_magic != _MAGIC_END:
-                raise ValueError(f"Corrupt slice archive footer in {path}")
-            idx_offset, idx_len = _FOOTER_STRUCT.unpack(footer)
-            fh.seek(idx_offset)
-            raw_idx = json.loads(fh.read(idx_len).decode("utf-8"))
-
-        parsed = {int(k): (int(v[0]), int(v[1])) for k, v in raw_idx.items()}
-        self._index_cache[file_id] = parsed
+    @staticmethod
+    def _read_index(fh: BinaryIO) -> dict[int, tuple[int, int]]:
+        if fh.read(len(_MAGIC_START)) != _MAGIC_START:
+            raise ValueError("Invalid header.")
+        end = fh.seek(-(_FOOTER_STRUCT.size + len(_MAGIC_END)), 2)
+        offset, length = _FOOTER_STRUCT.unpack(fh.read(_FOOTER_STRUCT.size))
+        if fh.read(len(_MAGIC_END)) != _MAGIC_END or offset < len(_MAGIC_START) or offset + length != end:
+            raise ValueError("Invalid footer or index bounds.")
+        fh.seek(offset)
+        entries = json.loads(fh.read(length))
+        if not isinstance(entries, dict):
+            raise ValueError("Invalid index.")
+        parsed = {}
+        cursor = len(_MAGIC_START)
+        for key, pair in entries.items():
+            pid = int(key)
+            if not isinstance(pair, list) or len(pair) != 2 or not all(type(n) is int for n in pair):
+                raise ValueError("Invalid index entry.")
+            start, size = pair
+            if pid in parsed or start != cursor or size <= 0 or start + size > offset:
+                raise ValueError(f"Invalid index range for peptide {pid}.")
+            parsed[pid] = (start, size)
+            cursor += size
+        if cursor != offset:
+            raise ValueError("Incomplete slice index.")
         return parsed
+
+    @staticmethod
+    def _decode(fh: BinaryIO, size: int, fid: int, pid: int) -> PeptideSlice:
+        item = _unpack_slice(fh.read(size))
+        if (item.file_id, item.peptide_id) != (fid, pid):
+            raise ValueError(f"Unexpected file or peptide ID for peptide {pid}.")
+        return item
+
+    def validate(self, file_id: int, required: set[int]) -> None:
+        path = self._file_path(file_id)
+        if not path.is_file():
+            raise SliceArchiveError(f"Missing HX-MS slice archive: {path}")
+        try:
+            with path.open("rb") as fh:
+                index = self._read_index(fh)
+                missing = required.difference(index)
+                if missing:
+                    raise ValueError(f"Missing data for peptide {min(missing)}.")
+                fh.seek(len(_MAGIC_START))
+                for pid, (_, size) in index.items():
+                    self._decode(fh, size, file_id, pid)
+            self._index_cache[file_id] = index
+        except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
+            raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
 
     def read_slice(self, file_id: int, peptide_id: int) -> Optional[PeptideSlice]:
         """O(1) seek-and-read of a single (file_id, peptide_id) slice."""
-        index = self._load_index(file_id)
-        loc = index.get(peptide_id)
-        if loc is None:
-            return None
-        offset, length = loc
         path = self._file_path(file_id)
-        with open(path, "rb") as fh:
-            fh.seek(offset)
-            blob = fh.read(length)
-        return _unpack_slice(blob)
+        try:
+            with path.open("rb") as fh:
+                if file_id not in self._index_cache:
+                    self._index_cache[file_id] = self._read_index(fh)
+                loc = self._index_cache[file_id].get(peptide_id)
+                if loc is None:
+                    return None
+                offset, length = loc
+                fh.seek(offset)
+                return self._decode(fh, length, file_id, peptide_id)
+        except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
+            raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
 
     def read_peptide_across_files(
         self, peptide_id: int, file_ids: list[int]

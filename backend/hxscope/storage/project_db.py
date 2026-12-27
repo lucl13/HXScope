@@ -8,7 +8,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional, Sequence
 
 from hxscope.models import (
     AnalysisConfig,
@@ -101,9 +101,18 @@ def _measurement_from_json(raw: str) -> MeasurementResult:
     return MeasurementResult(**data)
 
 
+class MeasurementSummary(NamedTuple):
+    peptide_id: int
+    file_id: int
+    confidence: ConfidenceLevel
+    is_manual: bool
+    r2: float
+    uptake_da: Optional[float]
+
+
 def derive_peptide_qc(
     target: PeptideTarget,
-    measurements: list[MeasurementResult],
+    measurements: Sequence[MeasurementResult | MeasurementSummary],
     files_by_id: dict[int, MSFileSpec],
 ) -> tuple[ConfidenceLevel, bool]:
     """Return ``(effective_peptide_qc, is_manual)``.
@@ -137,7 +146,8 @@ def derive_peptide_qc(
 class ProjectDB:
     """SQLite persistence layer for an HXScope `.hdxproj` bundle."""
 
-    def __init__(self, project_dir: str | Path) -> None:
+    def __init__(self, project_dir: str | Path, edit: str = "") -> None:
+        self.edit = None
         self.project_dir = Path(project_dir)
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.project_dir / "project.sqlite"
@@ -145,7 +155,15 @@ class ProjectDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_SQL)
         self._ensure_migrations()
-        self.conn.commit()
+        self._commit()
+
+        if edit:
+            from hxscope.storage.history import ReviewEdit
+            self.edit = ReviewEdit(self.conn, self.project_dir, edit)
+
+    def _commit(self):
+        if self.edit is None:
+            self.conn.commit()
 
     def _ensure_migrations(self) -> None:
         cols = {
@@ -166,7 +184,11 @@ class ProjectDB:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+        try:
+            if self.edit and exc_type is None:
+                self.edit.finish()
+        finally:
+            self.close()
 
     # -- Metadata --
 
@@ -175,7 +197,7 @@ class ProjectDB:
             "INSERT OR REPLACE INTO project_meta(key, value_json) VALUES (?, ?)",
             (key, json.dumps(value)),
         )
-        self.conn.commit()
+        self._commit()
 
     def get_meta(self, key: str, default: object = None) -> object:
         row = self.conn.execute(
@@ -225,7 +247,7 @@ class ProjectDB:
                 for t in targets
             ],
         )
-        self.conn.commit()
+        self._commit()
 
     def list_peptides(self) -> list[PeptideTarget]:
         rows = self.conn.execute(
@@ -280,7 +302,7 @@ class ProjectDB:
             "UPDATE peptides SET qc_status = ? WHERE peptide_id = ?",
             (qc_status, peptide_id),
         )
-        self.conn.commit()
+        self._commit()
         return cur.rowcount > 0
 
     def set_peptide_reviewed(self, peptide_id: int, reviewed: bool) -> bool:
@@ -289,7 +311,7 @@ class ProjectDB:
             "UPDATE peptides SET reviewed = ? WHERE peptide_id = ?",
             (int(bool(reviewed)), peptide_id),
         )
-        self.conn.commit()
+        self._commit()
         return cur.rowcount > 0
 
     def update_peptide_max_exchangeable(
@@ -300,7 +322,7 @@ class ProjectDB:
             "UPDATE peptides SET max_exchangeable = ? WHERE peptide_id = ?",
             (max(0, int(max_exchangeable)), peptide_id),
         )
-        self.conn.commit()
+        self._commit()
         return cur.rowcount > 0
 
     def update_file_metadata(
@@ -329,7 +351,7 @@ class ProjectDB:
                 int(file_id),
             ),
         )
-        self.conn.commit()
+        self._commit()
         return cur.rowcount > 0
 
     # -- MS Files --
@@ -374,7 +396,7 @@ class ProjectDB:
                 float(run_drift_min),
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def list_files(self) -> list[MSFileSpec]:
         rows = self.conn.execute(
@@ -426,7 +448,7 @@ class ProjectDB:
                 for r in results
             ],
         )
-        self.conn.commit()
+        self._commit()
 
     def apply_manual_override(
         self, result: MeasurementResult, action: str = "manual_edit"
@@ -457,7 +479,7 @@ class ProjectDB:
             """,
             (result.peptide_id, result.file_id, action, before_json, new_json, now),
         )
-        self.conn.commit()
+        self._commit()
 
     def reset_to_auto(self, peptide_id: int, file_id: int) -> Optional[MeasurementResult]:
         """Unlock a manually edited measurement and restore its original automated result."""
@@ -485,7 +507,7 @@ class ProjectDB:
             """,
             (peptide_id, file_id, row["active_json"], row["auto_json"], now),
         )
-        self.conn.commit()
+        self._commit()
         return auto_res
 
     def has_undo_history(self, peptide_id: int) -> bool:
@@ -534,7 +556,7 @@ class ProjectDB:
             (_measurement_to_json(restored), is_manual, restored.confidence, now, peptide_id, file_id),
         )
         self.conn.execute("DELETE FROM override_history WHERE id = ?", (hist_id,))
-        self.conn.commit()
+        self._commit()
         return file_id, restored
 
     def get_measurement(
@@ -552,6 +574,14 @@ class ProjectDB:
             (peptide_id,),
         ).fetchall()
         return [_measurement_from_json(r["active_json"]) for r in rows]
+
+    def measurement_index(self) -> dict[tuple[int, int], MeasurementSummary]:
+        rows = self.conn.execute("""
+            SELECT peptide_id, file_id, confidence, is_manual,
+                   json_extract(active_json, '$.r2'), json_extract(active_json, '$.uptake_da')
+            FROM measurements
+        """)
+        return {(p, f): MeasurementSummary(p, f, c, bool(m), r, u) for p, f, c, m, r, u in rows}
 
     def get_all_measurements(self) -> list[MeasurementResult]:
         rows = self.conn.execute(

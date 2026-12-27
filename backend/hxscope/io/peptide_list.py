@@ -6,10 +6,12 @@ import csv
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 import numpy as np
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from hxscope.core.chemistry import (
     clean_sequence,
@@ -138,6 +140,8 @@ def _read_raw_dataframe(
     delimiter: Optional[str] = None,
 ) -> tuple[pd.DataFrame, list[str], Optional[str]]:
     """Read any CSV, TSV, TXT, or Excel file into a pandas DataFrame."""
+    import pandas as pd
+
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Peptide list file not found: {p}")
@@ -203,6 +207,8 @@ def preview_peptide_list(
     delimiter: Optional[str] = None,
 ) -> PeptideListPreview:
     """Inspect an arbitrary peptide table and suggest column mappings."""
+    import pandas as pd
+
     df, sheets, delim = _read_raw_dataframe(path, sheet_name=sheet_name, delimiter=delimiter)
     cols = list(df.columns)
     suggested = guess_column_mapping(cols)
@@ -267,6 +273,8 @@ def load_peptide_list(
     nterm_fast_exchange: int = 1,
 ) -> PeptideImportReport:
     """Load and validate an arbitrary peptide list using explicit column mapping."""
+    import pandas as pd
+
     df, _, _ = _read_raw_dataframe(
         path, sheet_name=mapping.sheet_name, delimiter=mapping.delimiter
     )

@@ -164,6 +164,9 @@ def create_demo_project(output_dir: str | Path) -> BuildSummary:
 
     with tempfile.TemporaryDirectory(prefix="openhde_demo_") as tmp:
         tmp_path = Path(tmp)
+        fasta = tmp_path / "demo.fasta"
+        protein = "GSHMTQVHVDGVTYTFSNPEEAKKFADEMAKGTWGTWEIKLNVTKQA"
+        fasta.write_text(f">Demo_Protein\n{protein}\n", encoding="utf-8")
         pep_csv = tmp_path / "demo_peptides.csv"
         lines = ["Sequence,Start,End,Charge,RT_min"]
         for seq, s, e, z, rt, _ in peptides_spec:
@@ -209,6 +212,7 @@ def create_demo_project(output_dir: str | Path) -> BuildSummary:
             project_dir=output_dir,
             project_name="Demo_Protein",
             peptide_list_path=pep_csv,
+            fasta_path=fasta,
             column_mapping=PeptideColumnMapping(
                 sequence="Sequence", start="Start", end="End", charge="Charge", rt="RT_min"
             ),

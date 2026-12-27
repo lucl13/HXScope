@@ -13,6 +13,9 @@ import {
 } from 'lucide-react';
 import {
   fetchJobStatus,
+  hostLabel,
+  local,
+  pathLabel,
   previewPeptidePath,
   startProjectBuild,
   suggestMsMetadata,
@@ -26,21 +29,24 @@ import type {
   WizardMSFileItem,
 } from '../types';
 import { BrowserMode, ServerFileBrowser } from './ServerFileBrowser';
+import { useDesktopActivity } from './Desktop';
 
 interface ImportWizardProps {
   onClose: () => void;
+  minimized?: boolean;
+  minimize?: () => void;
   onProjectBuilt: (projectDir: string) => void;
 }
 
 type StepIdx = 1 | 2 | 3 | 4;
 
-export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBuilt }) => {
+export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBuilt, minimized, minimize }) => {
   const [step, setStep] = useState<StepIdx>(1);
   const [error, setError] = useState<string | null>(null);
 
   // Step 1: Project & Global Analysis Config
-  const [projectName, setProjectName] = useState('New_HDX_Project');
-  const [outputDir, setOutputDir] = useState('/tmp/New_HDX_Project.hdxproj');
+  const [projectName, setProjectName] = useState(hostLabel ? 'New_HXMS_Project' : 'New_HDX_Project');
+  const [outputDir, setOutputDir] = useState(hostLabel ? '~/New_HXMS_Project.hdxproj' : '/tmp/New_HDX_Project.hdxproj');
   const [fastaPath, setFastaPath] = useState('');
   const [ppmTolerance, setPpmTolerance] = useState(10);
   const [d2oFraction, setD2oFraction] = useState(0.9);
@@ -72,6 +78,8 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
 
   // Step 4: Background Build Job
   const [job, setJob] = useState<BuildJobStatus | null>(null);
+  const building = (!job && step === 4) || job?.status === 'queued' || job?.status === 'running';
+  useDesktopActivity('build', building);
 
   // Reusable Server File Browser Modal
   const [browserCfg, setBrowserCfg] = useState<{
@@ -158,6 +166,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
       return;
     }
     setError(null);
+    setJob(null);
     setStep(4);
 
     const parsedCharges = defaultChargesText
@@ -167,7 +176,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
 
     try {
       const started = await startProjectBuild({
-        project_name: projectName.trim() || 'HDX_Project',
+        project_name: projectName.trim() || 'HXMS_Project',
         output_dir: outputDir.trim(),
         peptide_list_path: pepPreview.path,
         fasta_path: fastaPath.trim() || null,
@@ -192,10 +201,11 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           deut_rt_search_half_width_min: deutRtWindow,
           default_fit_mode: defaultFitMode,
         },
-        auto_open: true,
+        auto_open: false,
       });
       setJob(started);
     } catch (err) {
+      setStep(1);
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -230,12 +240,12 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
     extensions?: string[];
     onSelect: (paths: string[]) => void;
   }) => {
-    if (cfg.mode === 'directory' && window.hxscope?.pickDirectory) {
+    if (local && cfg.mode === 'directory' && window.hxscope?.pickDirectory) {
       const dir = await window.hxscope.pickDirectory({ title: cfg.title });
       if (dir) cfg.onSelect([dir]);
       return;
     }
-    if ((cfg.mode === 'file' || cfg.mode === 'files') && window.hxscope?.pickFiles) {
+    if (local && (cfg.mode === 'file' || cfg.mode === 'files') && window.hxscope?.pickFiles) {
       const picked = await window.hxscope.pickFiles({
         title: cfg.title,
         multiple: cfg.mode === 'files',
@@ -252,19 +262,20 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
       ? Math.min(100, Math.round((job.current / job.total) * 100))
       : 0;
 
+  if (minimized) return null;
   return (
-    <div className="modal-backdrop" onClick={() => job?.status !== 'running' && onClose()}>
+    <div className="modal-backdrop" onClick={() => !building && onClose()}>
       <div className="wizard-modal" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="wiz-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <FileSpreadsheet size={16} style={{ color: 'var(--accent)' }} />
-            <span style={{ fontWeight: 700, fontSize: 14 }}>New HX-MS Project Wizard</span>
+            <span style={{ fontWeight: 700, fontSize: 14 }}>New HX-MS Project Wizard{hostLabel && ' · ' + hostLabel}</span>
           </div>
           <button
             className="icon-close"
             type="button"
-            disabled={job?.status === 'running'}
+            disabled={building}
             onClick={onClose}
           >
             <X size={16} />
@@ -285,7 +296,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
               key={idx}
               type="button"
               className={`wiz-step-pill${step === idx ? ' active' : step > idx ? ' done' : ''}`}
-              disabled={idx === 4 && !job}
+              disabled={building || idx === 4}
               onClick={() => idx < 4 && setStep(idx)}
             >
               {label}
@@ -308,16 +319,18 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   onChange={(e) => {
                     const name = e.target.value;
                     setProjectName(name);
-                    if (outputDir.startsWith('/tmp/')) {
-                      const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'HDX_Project';
-                      setOutputDir(`/tmp/${safe}.hdxproj`);
+                    const parent = hostLabel ? '~/' : '/tmp/';
+                    const previous = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
+                    if (outputDir === parent + previous + '.hdxproj') {
+                      const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
+                      setOutputDir(`${parent}${safe}.hdxproj`);
                     }
                   }}
                 />
               </div>
 
               <div className="wiz-field">
-                <label>Output .hdxproj Directory</label>
+                <label>{pathLabel} Output .hdxproj Directory</label>
                 <div className="path-row">
                   <input
                     className="modal-input"
@@ -332,7 +345,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                         title: 'Select Output Parent Directory',
                         mode: 'directory',
                         onSelect: ([dir]) => {
-                          const safe = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HDX_Project';
+                          const safe = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
                           setOutputDir(`${dir.replace(/\/$/, '')}/${safe}.hdxproj`);
                         },
                       })
@@ -465,7 +478,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Upload size={13} />
-                  <span>Upload CSV / TSV / Excel</span>
+                  <span>{local ? 'Choose CSV / TSV / Excel' : 'Upload local table to server'}</span>
                 </button>
                 <button
                   type="button"
@@ -480,14 +493,14 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   }
                 >
                   <FolderOpen size={13} />
-                  <span>Browse Server File</span>
+                  <span>Browse {pathLabel} File</span>
                 </button>
                 <input
                   className="modal-input"
                   style={{ flex: 1, padding: '5px 9px' }}
                   value={pepPathInput}
                   onChange={(e) => setPepPathInput(e.target.value)}
-                  placeholder="Or paste server path to any peptide table..."
+                  placeholder={'Or paste a ' + pathLabel.toLowerCase() + ' path to a peptide table…'}
                 />
                 <button
                   type="button"
@@ -717,7 +730,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   }
                 >
                   <Plus size={13} />
-                  <span>Add .mzXML / .mzML Files</span>
+                  <span>Add {pathLabel} .mzXML / .mzML Files</span>
                 </button>
                 <input
                   className="modal-input"
@@ -944,6 +957,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                 <span>Build Project</span>
               </button>
             )}
+            {building && job && minimize && <button className="btn-ghost" onClick={minimize}>Run in Background</button>}
             {step === 4 && job?.status === 'completed' && job.result && (
               <button
                 type="button"

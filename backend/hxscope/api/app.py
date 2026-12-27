@@ -8,15 +8,16 @@ from typing import Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from hxscope import __version__
 from hxscope.api.analysis import build_analysis_router
 from hxscope.api.imports import build_import_router
 from hxscope.api.pfnet import build_pfnet_router
-from hxscope.api.state import ProjectSession
+from hxscope.api.state import BACKEND_ID, ProjectBusyError, ProjectSession
 from hxscope.jobs.runner import JobManager
+from hxscope.storage.slice_store import SliceArchiveError
 
 
 def _resolve_default_frontend_dist() -> Optional[Path]:
@@ -57,10 +58,19 @@ def create_app(
     dist_path = Path(frontend_dist) if frontend_dist else _resolve_default_frontend_dist()
     ui_available = dist_path is not None and (dist_path / "index.html").exists()
 
+    @app.exception_handler(ProjectBusyError)
+    async def project_busy(_request, exc: ProjectBusyError):
+        return JSONResponse(status_code=409, content={"detail": str(exc), "owner": exc.owner})
+
+    @app.exception_handler(SliceArchiveError)
+    async def slice_error(_request, exc: SliceArchiveError):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     @app.get("/api/health")
     def health() -> dict[str, object]:
         return {
             "status": "ok",
+            "backend_id": BACKEND_ID,
             "version": __version__,
             "project_loaded": app.state.session.project_dir is not None,
             "ui_available": ui_available,

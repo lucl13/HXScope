@@ -257,6 +257,23 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
     }
   }, [filtered, onFilteredIdsChange]);
 
+  const virtual = filtered.length > 150;
+  const rowHeight = 64;
+  const [viewport, setViewport] = useState({ top: 0, height: 900 });
+  useEffect(() => {
+    const tree = treeRef.current;
+    if (!tree || !virtual) return;
+    const update = () => setViewport({ top: tree.scrollTop, height: tree.clientHeight });
+    const observer = new ResizeObserver(update);
+    observer.observe(tree);
+    tree.addEventListener('scroll', update);
+    update();
+    return () => { observer.disconnect(); tree.removeEventListener('scroll', update); };
+  }, [virtual]);
+  const count = Math.ceil(viewport.height / rowHeight) + 16;
+  const first = virtual ? Math.max(0, Math.min(filtered.length - count, Math.floor(viewport.top / rowHeight) - 8)) : 0;
+  const visible = virtual ? filtered.slice(first, first + count) : filtered;
+
   // Auto-scroll active peptide into view in the sidebar whenever activePeptideId changes
   // (e.g. jumping from Uptake Grid or stepping via V / J / K shortcuts)
   useEffect(() => {
@@ -266,6 +283,11 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
     const item = tree.querySelector(
       `[data-peptide-id="${activePeptideId}"]`,
     ) as HTMLElement | null;
+    if (!item && virtual) {
+      const index = filtered.findIndex(p => p.peptide_id === activePeptideId);
+      if (index >= 0) tree.scrollTop = Math.max(0, index * rowHeight - tree.clientHeight / 2);
+      return;
+    }
     if (!item) return;
     const treeRect = tree.getBoundingClientRect();
     const itemRect = item.getBoundingClientRect();
@@ -281,7 +303,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
       behavior: farJump ? 'smooth' : 'auto',
       block: farJump ? 'center' : 'nearest',
     });
-  }, [activePeptideId]);
+  }, [activePeptideId, virtual]);
 
   return (
     <aside className="sidebar" style={widthPx ? { width: widthPx } : undefined}>
@@ -503,13 +525,16 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
         <span>{projectLabel.toUpperCase()}</span>
       </div>
 
-      <div className="pep-tree" ref={treeRef}>
+      <div className="pep-tree" ref={treeRef} style={virtual ? {
+        overflowAnchor: 'none',
+      } : undefined}>
+        {first > 0 && <div style={{ flex: 'none', height: first * rowHeight - 4 }}/>}
         {filtered.length === 0 ? (
           <div className="empty-filter-note">
             No peptides match current filters.
           </div>
         ) : (
-          filtered.map((p) => {
+          visible.map((p) => {
             const rangeText =
               p.start != null && p.end != null
                 ? `${p.start}–${p.end}`
@@ -517,6 +542,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
             return (
               <div
                 key={p.peptide_id}
+                style={virtual ? { height: rowHeight - 4 } : undefined}
                 data-peptide-id={p.peptide_id}
                 className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
                   p.peptide_qc === 'excluded' ? ' rejected' : ''
@@ -563,6 +589,8 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
             );
           })
         )}
+        {first + visible.length < filtered.length && <div style={{ flex: 'none',
+          height: (filtered.length - first - visible.length) * rowHeight - 4 }}/>}
       </div>
     </aside>
   );

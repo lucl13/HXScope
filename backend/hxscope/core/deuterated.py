@@ -222,6 +222,23 @@ def analyze_deuterated_peptide(
     return best_out
 
 
+def fd_control_centroid(control: MeasurementResult) -> Optional[float]:
+    if control.confidence not in {"high", "medium"}:
+        return None
+    mz = control.observed_centroid_mz if control.fit_mode == "centroid" else control.fitted_centroid_mz
+    return mz if mz > 0 and np.isfinite(mz) else None
+
+
+def reference_centroid(target: PeptideTarget, ref: Optional[MeasurementResult]) -> float:
+    if ref is None or not ref.observed_centroid_mz > 0:
+        return target.natural_centroid_mz
+    # Prefer the fit when interference affects the natural envelope.
+    masked = any(k < len(target.natural_envelope) for k in ref.masked_channels)
+    if (masked or ref.r2 < 0.70) and ref.fitted_centroid_mz > 0:
+        return ref.fitted_centroid_mz
+    return ref.observed_centroid_mz
+
+
 def evaluate_window_override(
     target: PeptideTarget,
     slc: PeptideSlice,
@@ -293,16 +310,7 @@ def evaluate_window_override(
         uptake_da: Optional[float] = 0.0
         uptake_pct: Optional[float] = 0.0
     else:
-        # Use fitted reference centroid when a core natural peak was masked or ref fit R2 is poor
-        # so an interferent on M0..M3 cannot bias every deuterated timepoint of this peptide.
-        if ref_result is not None and ref_result.observed_centroid_mz > 0:
-            has_core_ref_mask = any(k < len(p0) for k in ref_result.masked_channels)
-            if (has_core_ref_mask or ref_result.r2 < 0.70) and ref_result.fitted_centroid_mz > 0:
-                ref_cent = ref_result.fitted_centroid_mz
-            else:
-                ref_cent = ref_result.observed_centroid_mz
-        else:
-            ref_cent = target.natural_centroid_mz
+        ref_cent = reference_centroid(target, ref_result)
         # Use fitted centroid for model fits, observed centroid for direct centroid mode
         sample_cent = fit.observed_centroid_mz if fit_mode == "centroid" else fit.fitted_centroid_mz
         uptake_da, uptake_pct = compute_raw_uptake(

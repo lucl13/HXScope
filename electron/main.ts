@@ -1,167 +1,396 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
-import * as fs from 'fs';
-import * as http from 'http';
-import * as net from 'net';
-import * as path from 'path';
-import { ChildProcess, spawn } from 'child_process';
+import { sshAliases } from './hosts';
+import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from 'electron';
+import { existsSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join, normalize, resolve } from 'node:path';
+import { alreadyOpen, targetKey, type Target } from './target';
+import { restoreWindow, trackWindow } from './window-state';
+import { Connection, startLocalPython } from './connection';
 
-let mainWindow: BrowserWindow | null = null;
-let backendProc: ChildProcess | null = null;
-let backendPort = 8765;
+const home = 'hxscope://desktop/';
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'hxscope', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+}]);
 
-const DEV_URL = process.env.HXSCOPE_DEV_URL;
+let quitting = false;
+const workspaces = new Map<BrowserWindow, {
+  connection: () => Connection | undefined;
+  busy: () => boolean;
+  opening: () => string | undefined;
+  connecting: () => Connection | undefined;
+  openProject: (conn: Connection, req: Request) => Promise<Response>;
+  confirm: () => boolean;
+  stop: () => Promise<void> | undefined;
+}>();
 
-function findFreePort(): Promise<number> {
-  if (process.env.HXSCOPE_PORT) {
-    return Promise.resolve(parseInt(process.env.HXSCOPE_PORT, 10));
-  }
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 8765;
-      srv.close(() => resolve(port));
-    });
-  });
+function projectKey(target: Target, path?: string) {
+  if (!path) return undefined;
+  if (target.mode === 'ssh') return JSON.stringify([target.host, target.sshPort, normalize(path)]);
+  try { return 'local:' + realpathSync.native(path); }
+  catch { return 'local:' + normalize(path); }
 }
 
-function resolvePythonExecutable(): string {
-  if (process.env.HXSCOPE_PYTHON) {
-    return process.env.HXSCOPE_PYTHON;
-  }
-  const repoRoot = path.resolve(__dirname, '../..');
-  const unixVenv = path.join(repoRoot, 'backend', '.venv', 'bin', 'python');
-  const winVenv = path.join(repoRoot, 'backend', '.venv', 'Scripts', 'python.exe');
-  if (fs.existsSync(unixVenv)) return unixVenv;
-  if (fs.existsSync(winVenv)) return winVenv;
-  return 'python3';
-}
-
-function waitForBackendReady(port: number, timeoutMs = 15000): Promise<void> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const poll = () => {
-      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
-        res.resume();
-        if (res.statusCode === 200) {
-          resolve();
-        } else if (Date.now() - start > timeoutMs) {
-          reject(new Error(`Backend health returned ${res.statusCode}`));
-        } else {
-          setTimeout(poll, 200);
-        }
-      });
-      req.on('error', () => {
-        if (Date.now() - start > timeoutMs) {
-          reject(new Error('Timed out waiting for HXScope Python backend'));
-        } else {
-          setTimeout(poll, 200);
-        }
-      });
-    };
-    poll();
-  });
-}
-
-function startPythonBackend(port: number): void {
-  const pythonBin = resolvePythonExecutable();
-  const args = ['-m', 'hxscope.cli', 'serve', '--host', '127.0.0.1', '--port', String(port)];
-  if (process.env.HXSCOPE_PROJECT) {
-    args.push('--project', process.env.HXSCOPE_PROJECT);
-  }
-  backendProc = spawn(pythonBin, args, {
-    stdio: 'inherit',
-    env: { ...process.env, HXSCOPE_PORT: String(port) },
-  });
-  backendProc.on('exit', (code) => {
-    console.log(`Python backend exited with code ${code}`);
-    backendProc = null;
-  });
-}
-
-function registerIpcHandlers(): void {
-  ipcMain.handle(
-    'hxscope:pick-files',
-    async (
-      _evt,
-      options?: { title?: string; multiple?: boolean; extensions?: string[] },
-    ): Promise<string[]> => {
-      const properties: Array<'openFile' | 'multiSelections'> = ['openFile'];
-      if (options?.multiple) properties.push('multiSelections');
-      const filters =
-        options?.extensions && options.extensions.length > 0
-          ? [{ name: 'Matching Files', extensions: options.extensions }]
-          : undefined;
-      const result = await dialog.showOpenDialog({
-        title: options?.title || 'Select Files',
-        properties,
-        filters,
-      });
-      return result.canceled ? [] : result.filePaths;
-    },
-  );
-
-  ipcMain.handle(
-    'hxscope:pick-directory',
-    async (_evt, options?: { title?: string }): Promise<string | null> => {
-      const result = await dialog.showOpenDialog({
-        title: options?.title || 'Select Directory',
-        properties: ['openDirectory'],
-      });
-      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
-    },
-  );
-}
-
-function createWindow(port: number): void {
-  process.env.HXSCOPE_PORT = String(port);
-  mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 920,
-    minWidth: 1024,
-    minHeight: 680,
-    title: 'HXScope',
-    backgroundColor: '#282c33',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-
-  if (DEV_URL) {
-    mainWindow.loadURL(DEV_URL);
-  } else {
-    mainWindow.loadURL(`http://127.0.0.1:${port}/`);
-  }
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-}
-
-app.whenReady().then(async () => {
-  registerIpcHandlers();
-  backendPort = await findFreePort();
-  if (!process.env.HXSCOPE_EXTERNAL_BACKEND) {
-    startPythonBackend(backendPort);
-    try {
-      await waitForBackendReady(backendPort);
-    } catch (err) {
-      console.error(err);
+function focusExisting(source: BrowserWindow, key?: string, backendId?: string, target?: Target) {
+  const attached = target?.mode === 'ssh' && target.backend === 'attach' ? targetKey(target) : undefined;
+  if (!key && !backendId && !attached) return false;
+  for (const [win, workspace] of workspaces) {
+    if (win.isDestroyed()) continue;
+    const active = workspace.connection();
+    if (win === source) {
+      if (key && active && projectKey(active.target, active.project) === key) return true;
+      continue;
     }
+    const sameProject = key && (workspace.opening() === key ||
+      (active && projectKey(active.target, active.project) === key));
+    const sameBackend = [active, workspace.connecting()].some(conn => conn &&
+      ((backendId && conn.backendId === backendId) || (attached && targetKey(conn.target) === attached)));
+    if (!sameProject && !sameBackend) continue;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return true;
   }
-  createWindow(backendPort);
-});
+  return false;
+}
 
+function registerProtocol() {
+  const base = app.isPackaged ? process.resourcesPath : app.getAppPath();
+  const repo = resolve(base, '..');
+  const ui = app.isPackaged ? join(app.getAppPath(), 'ui') : join(repo, 'frontend', 'dist');
+  protocol.handle('hxscope', async req => {
+    const url = new URL(req.url);
+    if (!req.url.startsWith(home)) return new Response(null, { status: 403 });
+    const id = url.pathname.split('/')[1];
+    const owner = [...workspaces.values()].find(w => w.connection()?.id === id);
+    const current = owner?.connection();
+    const prefix = '/' + current?.id;
+    if (current && url.pathname.startsWith(prefix + '/api/')) {
+      if (url.pathname === prefix + '/api/project/open' && owner?.busy()) {
+        return new Response('Wait for running tasks and edits to finish.', { status: 409 });
+      }
+      try {
+        if (owner && url.pathname === prefix + '/api/project/open') return await owner.openProject(current, req);
+        return await current.api(url.pathname.slice(prefix.length) + url.search, req);
+      } catch {
+        return new Response('Connection interrupted. Check the operation status before retrying.', { status: 502 });
+      }
+    }
+    if (url.pathname !== '/' && !/^\/assets\/[\w.-]+\.(js|css)$/.test(url.pathname)) {
+      return new Response(null, { status: 404 });
+    }
+    const file = url.pathname === '/' ? 'index.html' : url.pathname;
+    return new Response(await readFile(join(ui, file)), { headers: {
+      'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
+      'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      'Cache-Control': 'no-store',
+    } });
+  });
+
+}
+
+function createWindow() {
+  const { bounds, maximized } = restoreWindow();
+  const win = new BrowserWindow({
+    ...bounds, minWidth: Math.min(1024, bounds.width), minHeight: Math.min(680, bounds.height), title: 'HXScope',
+    show: false,
+    backgroundColor: '#23272e',
+    ...(process.platform === 'darwin' && {
+      titleBarStyle: 'hidden' as const,
+      titleBarOverlay: true,
+      trafficLightPosition: { x: 16, y: 17 },
+    }),
+    webPreferences: {
+      preload: join(__dirname, 'preload.js'), sandbox: true,
+      contextIsolation: true, nodeIntegration: false,
+    },
+  });
+  const ipcMain = win.webContents.ipc;
+  const base = app.isPackaged ? process.resourcesPath : app.getAppPath();
+  const repo = resolve(base, '..');
+  const paths = {
+    resources: base,
+    cache: join(app.getPath('userData'), 'RuntimeCache'),
+    python: app.isPackaged ? join(base, 'python/bin/python3.12')
+      : process.env.HXSCOPE_PYTHON || join(repo, 'backend/.venv/bin/python'),
+    source: app.isPackaged ? undefined : join(repo, 'backend'),
+    demo: join(app.getPath('userData'), 'Demo.hdxproj'),
+  };
+
+  let opening: string | undefined;
+  let current: Connection | undefined;
+  let pending: { connection: Connection; activating: boolean } | undefined;
+  let warmPython: ReturnType<typeof startLocalPython> | undefined;
+  let warmLocal: () => void;
+  const activities = new Set<string>();
+
+  function confirmClose(action: string) {
+    if (!current || !activities.size) return true;
+    const attached = current.target.mode === 'ssh' && current.target.backend === 'attach';
+    return dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      message: 'A task is still running.',
+      detail: attached ? 'The server will keep running after disconnection.'
+        : 'Closing this workspace will stop the task. Its results may be incomplete.',
+      buttons: ['Cancel', action], defaultId: 0, cancelId: 0,
+    }) === 1;
+  }
+
+  function disconnect() {
+    opening = undefined;
+    activities.clear();
+    warmPython?.kill();
+    warmPython = undefined;
+    if (pending && pending.connection !== current) pending.connection.stop();
+    const shutdown = current?.stop();
+    pending = current = undefined;
+    return shutdown;
+  }
+
+  function closeWorkspace() {
+    if (!confirmClose('Close Workspace')) return;
+    showWelcome();
+  }
+
+  function showWelcome(error?: string) {
+    win.webContents.send('hxscope:session', { error });
+    disconnect();
+    warmLocal();
+  }
+
+  warmLocal = () => {
+    if (warmPython || current || pending) return;
+    const child = warmPython = startLocalPython(paths);
+    const clear = () => { if (warmPython === child) warmPython = undefined; };
+    child.once('error', clear);
+    child.once('close', clear);
+  };
+  warmLocal();
+
+  ipcMain.on('hxscope:info', event => {
+    if (pending) disconnect();
+    warmLocal();
+    event.returnValue = { target: current?.target, id: current?.id };
+  });
+  ipcMain.on('hxscope:project', (event, id, path: string) => {
+    if (current && current.id === id && event.sender === win.webContents) current.project = path;
+  });
+  ipcMain.on('hxscope:activity', (event, id, name: string, active: boolean) => {
+    if (event.sender !== win.webContents || id !== current?.id) return;
+    if (active) activities.add(name);
+    else activities.delete(name);
+  });
+  ipcMain.handle('hxscope:aliases', () => sshAliases());
+  ipcMain.handle('hxscope:connect', async (_, target: Target, project?: string) => {
+    if (pending || opening) return 'A connection is already in progress.';
+    if (current && !project) return 'Disconnect the current session first.';
+    if (current && activities.size) return 'Wait for the current task to finish.';
+    if (target.mode !== 'local' && target.mode !== 'ssh') return 'Unknown connection type.';
+    if (target.mode === 'local' && target.demo && existsSync(join(paths.demo, 'project.sqlite'))) {
+      project = paths.demo;
+      target = { mode: 'local', demo: false };
+    }
+    const requested = project ?? (target.mode === 'local' && target.demo ? paths.demo : undefined);
+    const key = projectKey(target, requested);
+    if (focusExisting(win, key, undefined, target)) return alreadyOpen;
+    const reuse = current && targetKey(current.target) === targetKey(target) ? current : undefined;
+    const connection: Connection = reuse ?? new Connection(target, message => {
+      if (pending?.connection === connection) connection.stop();
+      if (current === connection) showWelcome(message);
+    });
+    opening = key;
+    const attempt = { connection, activating: false };
+    pending = attempt;
+    try {
+      if (!reuse) {
+        if (target.mode === 'ssh') warmPython?.kill();
+        const child = target.mode === 'local' ? warmPython : undefined;
+        warmPython = undefined;
+        await connection.start(paths, child, (message, snapshot) => {
+          if (current === connection && message === 'Session restored') {
+            activities.clear();
+            win.webContents.send('hxscope:session', { target, id: connection.id, restored: true });
+          } else if (pending === attempt || current === connection) win.webContents.send('hxscope:progress', message, snapshot);
+        });
+      }
+      if (pending === attempt && focusExisting(win, undefined, connection.backendId)) {
+        throw new Error(alreadyOpen);
+      }
+      let summary;
+      if (project && pending === attempt) {
+        const post = async (path: string) => {
+          const result = await connection.api('/api/project/' + path, new Request('http://localhost/', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ project_dir: project }),
+          }), 300000);
+          const data = await result.json().catch(() => null);
+          if (pending === attempt && result.status === 409 && focusExisting(win, undefined, data?.owner)) throw new Error(alreadyOpen);
+          if (path === 'prepare' && result.status === 404 && data?.detail === 'Not Found') return null;
+          if (!result.ok) throw new Error(data?.detail || 'Cannot open project. Check its path and permissions.\n' + project);
+          return data;
+        };
+        if (reuse || (target.mode === 'ssh' && target.backend === 'attach')) {
+          const prepared = await post('prepare');
+          if (pending !== attempt) {
+            if (prepared) await post('prepare/' + prepared.token + '/discard');
+            return 'Connection cancelled.';
+          }
+          attempt.activating = true;
+          win.webContents.send('hxscope:progress', 'Finishing…');
+          summary = await post(prepared ? 'prepare/' + prepared.token + '/activate' : 'open');
+        } else {
+          summary = await post('open');
+        }
+      }
+      if (pending !== attempt) return 'Connection cancelled.';
+      activities.clear();
+      if (!reuse) current?.stop();
+      connection.project = summary?.project_dir ?? requested;
+      current = connection;
+      win.webContents.send('hxscope:session', { target, id: current.id, summary });
+      return null;
+    } catch (e) {
+      if (!reuse) connection.stop();
+      return pending === attempt ? String(e).replace(/^Error: /, '') : 'Connection cancelled.';
+    } finally {
+      if (pending === attempt) {
+        pending = undefined;
+        opening = undefined;
+      }
+    }
+  });
+  ipcMain.on('hxscope:retry', () => current?.retry());
+  ipcMain.handle('hxscope:cancel', () => {
+    if (!pending || pending.activating) return false;
+    if (pending.connection !== current) pending.connection.stop();
+    pending = undefined;
+    opening = undefined;
+    warmLocal();
+    return true;
+  });
+  ipcMain.on('hxscope:disconnect', closeWorkspace);
+  ipcMain.handle('hxscope:pick', async (_, directory: boolean, options = {} as {
+    title?: string; multiple?: boolean; extensions?: string[];
+  }) => {
+    if (current?.target.mode !== 'local') throw new Error('Local picker unavailable.');
+    const result = await dialog.showOpenDialog(win, {
+      title: options.title,
+      properties: directory ? ['openDirectory', 'createDirectory']
+        : options.multiple ? ['openFile', 'multiSelections'] : ['openFile'],
+      filters: options.extensions?.length ? [{ name: 'Matching files', extensions: options.extensions }] : undefined,
+    });
+    return result.canceled ? [] : result.filePaths;
+  });
+  ipcMain.on('hxscope:new-window', () => createWindow());
+  workspaces.set(win, {
+    connection: () => current,
+    opening: () => opening,
+    connecting: () => pending?.connection,
+    async openProject(conn, req) {
+      const { project_dir: path } = await req.clone().json();
+      if (conn !== current || pending || opening) return new Response('Workspace is busy.', { status: 409 });
+      const key = projectKey(conn.target, path);
+      if (focusExisting(win, key)) return new Response(alreadyOpen, { status: 409 });
+      opening = key;
+      try {
+        const result = await conn.api('/api/project/open', req);
+        if (result.status === 409) {
+          const data = await result.clone().json().catch(() => null);
+          if (focusExisting(win, undefined, data?.owner)) return new Response(alreadyOpen, { status: 409 });
+        }
+        if (result.ok) conn.project = path;
+        return result;
+      } finally {
+        if (current === conn) opening = undefined;
+      }
+    },
+    busy: () => activities.has('build') || activities.has('save') || activities.has('pfnet'),
+    confirm: () => confirmClose('Quit HXScope'),
+    stop: disconnect,
+  });
+  win.on('closed', () => {
+    workspaces.delete(win);
+    disconnect();
+  });
+  trackWindow(win);
+  win.once('ready-to-show', () => {
+    if (maximized) win.maximize();
+    win.show();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url === 'https://github.com/glasgowlab/PFNet') void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.meta && input.key.toLowerCase() === 'r' && (pending || current)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-navigate', event => { if (event.url !== home) event.preventDefault(); });
+  win.webContents.on('render-process-gone', () => {
+    if (quitting) return;
+    disconnect();
+    win.loadURL(home);
+  });
+  win.on('close', event => {
+    if (quitting || process.platform !== 'darwin') return;
+    if (current || pending || activities.has('hosts')) {
+      event.preventDefault();
+      closeWorkspace();
+    }
+  });
+  win.loadURL(home);
+  return win;
+}
+
+function command(action: string) {
+  const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0] || createWindow();
+  const send = () => win.webContents.send('hxscope:command', action);
+  win.show();
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+}
+
+app.whenReady().then(() => {
+  registerProtocol();
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { label: 'File', submenu: [
+      { label: 'New Project…', accelerator: 'CmdOrCtrl+N', click: () => command('new') },
+      { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => createWindow() },
+      { label: 'Open Project…', accelerator: 'CmdOrCtrl+O', click: () => command('open') },
+      { label: 'Open Recent…', accelerator: 'Control+R', click: () => command('recent') },
+      { type: 'separator' }, { role: 'close' },
+    ] },
+    { role: 'editMenu' },
+    { label: 'View', submenu: [
+      { label: 'Command Palette…', accelerator: 'CmdOrCtrl+Shift+P', click: () => command('palette') },
+      { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+      { type: 'separator' }, { role: 'togglefullscreen' }] },
+    { role: 'windowMenu' },
+  ]));
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
+  createWindow();
+  app.on('activate', () => {
+    if (quitting) return;
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win) win.show();
+    else createWindow();
+  });
+});
+app.on('before-quit', event => {
+  if (quitting) return;
+  const windows = [...workspaces.values()];
+  if (!windows.every(w => w.confirm())) {
+    event.preventDefault();
+    return;
+  }
+  quitting = true;
+  const stops = windows.map(w => w.stop()).filter(Boolean);
+  if (stops.length) {
+    event.preventDefault();
+    void Promise.allSettled(stops).then(() => app.quit());
+  }
+});
 app.on('window-all-closed', () => {
-  if (backendProc) {
-    backendProc.kill();
-    backendProc = null;
-  }
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  if (process.platform !== 'darwin') app.quit();
 });

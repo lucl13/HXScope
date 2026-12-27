@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
@@ -17,7 +17,38 @@ from hxscope.core.xic import (
     sum_slice_in_rt_window,
 )
 from hxscope.io.ms_reader import MS2Trigger
-from hxscope.models import AnalysisConfig, EnvelopeFitResult, MeasurementResult, PeptideTarget
+from hxscope.models import AnalysisConfig, EnvelopeFitResult, MSFileSpec, MeasurementResult, PeptideTarget
+
+
+def reference_sources(groups: Iterable[str], references: Iterable[str], *, fallback: bool = True) -> dict[str, str]:
+    """Resolve shared controls in import order. Imported HXMS states are independent."""
+    available = dict.fromkeys(references)
+    if not available or not fallback:
+        return {g: g for g in groups}
+    default = "default" if "default" in available else next(iter(available))
+    return {g: g if g in available else default for g in groups}
+
+
+def file_reference_sources(files: list[MSFileSpec], *, fallback: bool) -> dict[str, str]:
+    refs = sorted((f for f in files if f.role == "reference"), key=lambda f: f.file_id)
+    return reference_sources((f.reference_group for f in files), (r.reference_group for r in refs), fallback=fallback)
+
+
+def reference_rank(m: MeasurementResult) -> tuple[float, int]:
+    return m.r2, -m.file_id
+
+
+def best_references(files: list[MSFileSpec], measurements: dict[int, MeasurementResult]) -> dict[str, MeasurementResult]:
+    """Select before QC filtering so rejection cannot substitute a different baseline."""
+    best: dict[str, MeasurementResult] = {}
+    for f in files:
+        if f.role != "reference" or f.file_id not in measurements:
+            continue
+        m = measurements[f.file_id]
+        current = best.get(f.reference_group)
+        if current is None or reference_rank(m) > reference_rank(current):
+            best[f.reference_group] = m
+    return best
 
 
 def find_matching_ms2_rts(

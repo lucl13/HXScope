@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -22,8 +23,43 @@ from hxscope.io.peptide_list import (
 from hxscope.models import AnalysisConfig, FileRole, FitMode
 from hxscope.pipeline import InputFileEntry, build_project
 
-_UPLOAD_DIR = Path(tempfile.gettempdir()) / "openhde_uploads"
-_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def _upload_directory() -> Path:
+    if not hasattr(os, "getuid"):
+        return Path(tempfile.mkdtemp(prefix="hxscope-uploads-"))
+    path = Path(tempfile.gettempdir()) / f"hxscope-uploads-{os.getuid()}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError(f"Expected a private upload directory: {path}")
+    return path
+
+
+_UPLOAD_DIR = _upload_directory()
+
+
+@contextmanager
+def _staged_project(destination: Path):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Choose a new project path. Already exists: {destination}")
+    with tempfile.TemporaryDirectory(prefix=".hxscope-build-", dir=destination.parent) as tmp:
+        staged = Path(tmp) / destination.name
+        yield staged
+        if not (staged / "project.sqlite").is_file():
+            raise ValueError("The project database is missing.")
+        if os.path.lexists(destination):
+            raise FileExistsError(f"Project already exists: {destination}")
+        staged.rename(destination)
+
+
+def _import_hxms(source: Path, output_project_dir: Path, project_name: str) -> dict:
+    dest = output_project_dir
+    if dest.suffix != ".hdxproj":
+        dest = dest.with_name(f"{dest.name}.hdxproj")
+    with _staged_project(dest) as staged:
+        summary = load_hxms_to_project(source, staged, project_name=project_name)
+    summary["project_dir"] = str(dest)
+    return summary
 
 
 class PreviewPathRequest(BaseModel):
@@ -137,13 +173,10 @@ def guess_ms_file_metadata(path_str: str) -> dict:
     if rm:
         rep = max(1, int(rm.group(1)))
 
-    # Group tokens like np/ap/fp or state names if present
-    ref_group = "default"
-    gm = re.search(r"(?:^|[_\-\s])(np|ap|fp|rep\d+)(?:$|[_\-\s\.])", low)
-    if gm:
-        ref_group = gm.group(1)
-
-    state = "Apo"
+    condition = re.search(r"(?:^|[_\-\s])(np|ap|fp)(?:$|[_\-\s\.])", low)
+    group = condition or re.search(r"(?:^|[_\-\s])(rep\d+)(?:$|[_\-\s\.])", low)
+    ref_group = group.group(1) if group else "default"
+    state = condition.group(1).upper() if condition else "Apo"
     if "holo" in low:
         state = "Holo"
     elif "mut" in low:
@@ -292,6 +325,8 @@ def build_import_router() -> APIRouter:
         out_dir = Path(payload.output_dir).expanduser().resolve()
         if out_dir.suffix != ".hdxproj":
             out_dir = out_dir.with_name(f"{out_dir.name}.hdxproj")
+        if out_dir.exists():
+            raise HTTPException(status_code=409, detail=f"Choose a new project path. Already exists: {out_dir}")
 
         cm = payload.column_mapping
         delim = None if cm.delimiter in (None, "", "auto") else ("\t" if cm.delimiter == "\\t" else cm.delimiter)
@@ -335,20 +370,21 @@ def build_import_router() -> APIRouter:
         jobs = request.app.state.jobs
 
         def worker(progress_cb) -> dict:
-            summary = build_project(
-                project_dir=out_dir,
-                project_name=payload.project_name.strip() or out_dir.stem,
-                peptide_list_path=pep_path,
-                column_mapping=col_map,
-                input_files=entries,
-                fasta_path=fasta_p,
-                config=cfg,
-                progress_callback=progress_cb,
-            )
+            with _staged_project(out_dir) as staged:
+                summary = build_project(
+                    project_dir=staged,
+                    project_name=payload.project_name.strip() or out_dir.stem,
+                    peptide_list_path=pep_path,
+                    column_mapping=col_map,
+                    input_files=entries,
+                    fasta_path=fasta_p,
+                    config=cfg,
+                    progress_callback=progress_cb,
+                )
             if payload.auto_open:
-                session.open(summary.project_dir)
+                session.open(out_dir)
             return {
-                "project_dir": summary.project_dir,
+                "project_dir": str(out_dir),
                 "peptides_count": summary.peptides_count,
                 "files_count": summary.files_count,
                 "confidence_counts": summary.confidence_counts,
@@ -356,7 +392,7 @@ def build_import_router() -> APIRouter:
                 "warnings": summary.import_report.warnings,
             }
 
-        job_state = jobs.submit(worker)
+        job_state = jobs.submit(worker, out_dir.name)
         return job_state.to_dict()
 
     @router.post("/import/load-hxms")
@@ -371,7 +407,7 @@ def build_import_router() -> APIRouter:
             out_dir = _UPLOAD_DIR / f"{hxms_p.stem}_{uuid.uuid4().hex[:6]}.hdxproj"
 
         try:
-            summary = load_hxms_to_project(
+            summary = _import_hxms(
                 hxms_p,
                 output_project_dir=out_dir,
                 project_name=payload.project_name or hxms_p.stem,
@@ -388,6 +424,7 @@ def build_import_router() -> APIRouter:
         request: Request,
         file: UploadFile = File(...),
         project_name: Optional[str] = Form(default=None),
+        auto_open: bool = Form(default=True),
     ) -> dict:
         suffix = Path(file.filename or "data.hxms").suffix or ".hxms"
         stem = Path(file.filename or "hxms_project").stem
@@ -400,7 +437,7 @@ def build_import_router() -> APIRouter:
 
         out_dir = _UPLOAD_DIR / f"{safe_stem}_{uuid.uuid4().hex[:6]}.hdxproj"
         try:
-            summary = load_hxms_to_project(
+            summary = _import_hxms(
                 dest_hxms,
                 output_project_dir=out_dir,
                 project_name=(project_name or "").strip() or safe_stem,
@@ -408,8 +445,13 @@ def build_import_router() -> APIRouter:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to parse HXMS file: {exc}") from exc
 
-        request.app.state.session.open(summary["project_dir"])
+        if auto_open:
+            request.app.state.session.open(summary["project_dir"])
         return summary
+
+    @router.get("/jobs")
+    def list_jobs(request: Request) -> list[dict]:
+        return request.app.state.jobs.recent()
 
     @router.get("/jobs/{job_id}")
     def get_job_status(job_id: str, request: Request) -> dict:

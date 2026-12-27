@@ -8,8 +8,8 @@ import multiprocessing
 from pathlib import Path
 from typing import Callable, Optional
 
-from hxscope.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift
-from hxscope.core.reference import analyze_reference_peptide
+from hxscope.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift, fd_control_centroid
+from hxscope.core.reference import analyze_reference_peptide, reference_rank, reference_sources
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
 from hxscope.io.fasta import parse_fasta
 from hxscope.io.peptide_list import (
@@ -223,7 +223,7 @@ def build_project(
                 results_batch.append(res)
                 # Keep best reference if multiple reference files exist in same group
                 prev = group_refs.get(t.peptide_id)
-                if prev is None or res.r2 > prev.r2:
+                if prev is None or reference_rank(res) > reference_rank(prev):
                     group_refs[t.peptide_id] = res
 
                 # Trim full-gradient slice around detected apex before saving cache
@@ -239,15 +239,10 @@ def build_project(
             slice_store.write_file_slices(fid, trimmed_slices)
             db.save_auto_measurements(results_batch)
 
+        sources = reference_sources((f.reference_group for _, f in indexed_inputs), ref_by_group)
+
         def _get_group_refs(group: str) -> dict[int, MeasurementResult]:
-            if group in ref_by_group:
-                return ref_by_group[group]
-            # Fallback to default or first available reference group
-            if "default" in ref_by_group:
-                return ref_by_group["default"]
-            if ref_by_group:
-                return next(iter(ref_by_group.values()))
-            return {}
+            return ref_by_group.get(sources[group], {})
 
         # 2. Process Fully Deuterated (FD) controls first so deuterated %D can normalize to FD
         for fid, entry in fd_inputs:
@@ -304,12 +299,9 @@ def build_project(
                     fd_centroid_mz=None,
                 )
                 results_batch.append(res)
-                if res.confidence != "low" and res.fitted_centroid_mz > 0:
-                    cent = (
-                        res.observed_centroid_mz
-                        if res.fit_mode == "centroid"
-                        else res.fitted_centroid_mz
-                    )
+                # The last eligible FD in import order calibrates each peptide.
+                cent = fd_control_centroid(res)
+                if cent is not None:
                     group_fds[t.peptide_id] = cent
 
             slice_store.write_file_slices(fid, slices)
@@ -322,6 +314,7 @@ def build_project(
         )
         use_parallel = n_deut_workers > 1 and len(deut_inputs) > 1 and deut_total_bytes >= 20 * 1024 * 1024
         if use_parallel:
+            emit("deuterated", processed, total_files, f"Indexing {len(deut_inputs)} deuterated samples")
             mp_ctx = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=n_deut_workers, mp_context=mp_ctx) as pool:
                 future_map = {

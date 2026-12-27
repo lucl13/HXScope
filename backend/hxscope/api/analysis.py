@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import io
+import sqlite3
 import tempfile
+import uuid
+import weakref
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import unquote
 
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from hxscope.api.state import ProjectSession
 from hxscope.core.chemistry import max_exchangeable_amides
-from hxscope.core.deuterated import evaluate_window_override
+from hxscope.core.deuterated import evaluate_window_override, fd_control_centroid, reference_centroid
 from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
 from hxscope.core.pfnet_runner import (
     predict_pfnet_uptake_curve,
@@ -22,6 +29,7 @@ from hxscope.core.pfnet_runner import (
     resolve_pfnet_environment,
     summarize_pfnet_result,
 )
+from hxscope.core.reference import best_references, file_reference_sources
 from hxscope.core.uptake import build_raw_uptake_series, compute_raw_uptake
 from hxscope.io.hxms_export import HxmsExportOptions, build_hxms_text
 from hxscope.core.xic import (
@@ -160,20 +168,15 @@ def _build_file_labels(files: list[MSFileSpec]) -> dict[int, str]:
     return labels
 
 
-def _find_linked_reference(
-    file_spec: MSFileSpec,
-    files: list[MSFileSpec],
-    meas_by_fid: dict[int, MeasurementResult],
-) -> tuple[Optional[MSFileSpec], Optional[MeasurementResult]]:
-    """Return the non-deuterated reference file and measurement linked to ``file_spec``."""
-    refs = [f for f in files if f.role == "reference"]
-    for r in refs:
-        if r.reference_group == file_spec.reference_group and r.file_id in meas_by_fid:
-            return r, meas_by_fid[r.file_id]
-    for r in refs:
-        if r.file_id in meas_by_fid:
-            return r, meas_by_fid[r.file_id]
-    return None, None
+def _sources(db: ProjectDB, files: list[MSFileSpec]) -> dict[str, str]:
+    return file_reference_sources(files, fallback=db.get_meta("source_type") != "hxms")
+
+
+def _linked_references(
+    db: ProjectDB, files: list[MSFileSpec], measurements: dict[int, MeasurementResult]
+) -> dict[str, MeasurementResult]:
+    best = best_references(files, measurements)
+    return {g: best[src] for g, src in _sources(db, files).items() if src in best}
 
 
 def _find_linked_fd_centroid(
@@ -181,12 +184,14 @@ def _find_linked_fd_centroid(
     files: list[MSFileSpec],
     meas_by_fid: dict[int, MeasurementResult],
 ) -> Optional[float]:
-    fds = [f for f in files if f.role == "fully_deuterated"]
-    for fd in fds:
-        if fd.reference_group == file_spec.reference_group:
-            m = meas_by_fid.get(fd.file_id)
-            if m and m.confidence != "excluded" and m.fitted_centroid_mz > 0:
-                return m.observed_centroid_mz if m.fit_mode == "centroid" else m.fitted_centroid_mz
+    # File IDs preserve import order even when the review table is sorted by REP.
+    ids = (f.file_id for f in files
+           if f.role == "fully_deuterated" and f.reference_group == file_spec.reference_group)
+    for fid in sorted(ids, reverse=True):
+        if fid in meas_by_fid:
+            centroid = fd_control_centroid(meas_by_fid[fid])
+            if centroid is not None:
+                return centroid
     return None
 
 
@@ -358,6 +363,7 @@ def _build_peptide_detail(
     files_by_id = {f.file_id: f for f in files}
     measurements = db.get_peptide_measurements(peptide_id)
     meas_by_fid = {m.file_id: m for m in measurements}
+    refs = _linked_references(db, files, meas_by_fid)
     present_files = [f for f in files if f.file_id in meas_by_fid]
     slices = slice_store.read_peptide_across_files(peptide_id, [f.file_id for f in present_files])
 
@@ -460,17 +466,14 @@ def _build_peptide_detail(
                 fd_pcts.append(float(m.uptake_pct))
 
         xic_rts, xic_int = _xic_for_slice(target, slc, is_reference=is_ref)
-        ref_file, ref_m = _find_linked_reference(f, present_files, meas_by_fid)
+        ref_m = refs.get(f.reference_group)
+        ref_file = files_by_id[ref_m.file_id] if ref_m else None
         ref_rts, ref_int = (
             ref_xic_cache.get(ref_file.file_id, ([], []))
             if (ref_file is not None and not is_ref)
             else ([], [])
         )
-        row_ref_centroid = (
-            ref_m.observed_centroid_mz
-            if (ref_m is not None and ref_m.observed_centroid_mz > 0)
-            else target.natural_centroid_mz
-        )
+        row_ref_centroid = reference_centroid(target, ref_m)
         row_ref_apex = (
             ref_m.apex_rt_min if (ref_m is not None and ref_m.apex_rt_min > 0) else None
         )
@@ -588,6 +591,67 @@ def _build_peptide_detail(
     }
 
 
+def _uptake_links(db: ProjectDB, files: list[MSFileSpec]) -> dict[int, tuple]:
+    sources = _sources(db, files)
+    links = {}
+    for f in files:
+        source = sources[f.reference_group]
+        refs = tuple(sorted(r.file_id for r in files if r.role == "reference" and r.reference_group == source))
+        controls = tuple(sorted(r.file_id for r in files
+                                if r.role == "fully_deuterated" and r.reference_group == f.reference_group))
+        links[f.file_id] = (f.role, f.reference_group, refs, controls)
+    return links
+
+
+def _recompute_uptake(
+    db: ProjectDB,
+    target: PeptideTarget,
+    files: list[MSFileSpec],
+    cfg: AnalysisConfig,
+    affected: set[int],
+) -> None:
+    meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(target.peptide_id)}
+    refs = _linked_references(db, files, meas_by_fid)
+    updated = []
+    for f in files:
+        m = meas_by_fid.get(f.file_id)
+        if m is None or f.file_id not in affected:
+            continue
+        if f.role == "reference":
+            uptake = (0.0, 0.0)
+        else:
+            ref = refs.get(f.reference_group)
+            fd = _find_linked_fd_centroid(f, files, meas_by_fid) if f.role == "deuterated" else None
+            uptake = compute_raw_uptake(
+                sample_centroid_mz=m.observed_centroid_mz if m.fit_mode == "centroid" else m.fitted_centroid_mz,
+                ref_centroid_mz=reference_centroid(target, ref),
+                charge=target.charge,
+                max_exchangeable=target.max_exchangeable,
+                d2o_fraction=cfg.d2o_fraction,
+                fd_centroid_mz=fd,
+            )
+        if uptake == (m.uptake_da, m.uptake_pct):
+            continue
+        m.uptake_da, m.uptake_pct = uptake
+        if m.is_manual:
+            db.apply_manual_override(m, action="ref_or_fd_cascade")
+        else:
+            updated.append(m)
+    if updated:
+        db.save_auto_measurements(updated)
+
+
+def _control_dependents(db: ProjectDB, changed: MSFileSpec, files: list[MSFileSpec]) -> set[int]:
+    if changed.role == "reference":
+        sources = _sources(db, files)
+        return {f.file_id for f in files if f.role != "reference"
+                and sources[f.reference_group] == changed.reference_group}
+    if changed.role == "fully_deuterated":
+        return {f.file_id for f in files if f.role == "deuterated"
+                and f.reference_group == changed.reference_group}
+    return set()
+
+
 def _recompute_group_uptake_after_ref_or_fd_change(
     db: ProjectDB,
     target: PeptideTarget,
@@ -595,46 +659,15 @@ def _recompute_group_uptake_after_ref_or_fd_change(
     files: list[MSFileSpec],
     cfg: AnalysisConfig,
 ) -> None:
-    """Propagate updated M_ND or M_FD centroids to linked deuterated measurements."""
-    meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(target.peptide_id)}
-    for f in files:
-        if f.role == "reference":
-            continue
-        if f.reference_group != changed_file.reference_group:
-            continue
-        if f.file_id == changed_file.file_id:
-            continue
-        m = meas_by_fid.get(f.file_id)
-        if m is None:
-            continue
-        _, ref_m = _find_linked_reference(f, files, meas_by_fid)
-        ref_cent = (
-            ref_m.observed_centroid_mz
-            if (ref_m is not None and ref_m.observed_centroid_mz > 0)
-            else target.natural_centroid_mz
-        )
-        fd_cent = (
-            None
-            if f.role == "fully_deuterated"
-            else _find_linked_fd_centroid(f, files, meas_by_fid)
-        )
-        sample_cent = (
-            m.observed_centroid_mz if m.fit_mode == "centroid" else m.fitted_centroid_mz
-        )
-        u_da, u_pct = compute_raw_uptake(
-            sample_centroid_mz=sample_cent,
-            ref_centroid_mz=ref_cent,
-            charge=target.charge,
-            max_exchangeable=target.max_exchangeable,
-            d2o_fraction=cfg.d2o_fraction,
-            fd_centroid_mz=fd_cent,
-        )
-        m.uptake_da = u_da
-        m.uptake_pct = u_pct
-        if m.is_manual:
-            db.apply_manual_override(m, action="ref_or_fd_cascade")
-        else:
-            db.save_auto_measurements([m])
+    _recompute_uptake(db, target, files, cfg, _control_dependents(db, changed_file, files))
+
+
+def _session(request: Request) -> ProjectSession:
+    session = request.app.state.session
+    expected = request.headers.get("x-hxscope-project")
+    if expected and unquote(expected) != str(session.project_dir):
+        raise HTTPException(409, "The active project changed. Reopen it before editing.")
+    return session
 
 
 def build_analysis_router() -> APIRouter:
@@ -642,7 +675,9 @@ def build_analysis_router() -> APIRouter:
 
     @router.get("/project")
     def get_project(request: Request) -> dict:
-        session = request.app.state.session
+        return project_summary(request.app.state.session)
+
+    def project_summary(session: ProjectSession) -> dict:
         if session.project_dir is None:
             return {"loaded": False, "project_dir": None}
 
@@ -651,8 +686,7 @@ def build_analysis_router() -> APIRouter:
             file_labels = _build_file_labels(files)
             files_by_id = {f.file_id: f for f in files}
             peptides = db.list_peptides()
-            all_meas = db.get_all_measurements()
-            meas_by_key = {(m.peptide_id, m.file_id): m for m in all_meas}
+            meas_by_key = db.measurement_index()
             pfnet_result = db.get_meta("pfnet_result")
             pfnet_ae_map = (
                 pfnet_result.get("peptide_ae", {})
@@ -664,7 +698,7 @@ def build_analysis_router() -> APIRouter:
             peptide_items = []
             for p in peptides:
                 statuses = []
-                pep_meas: list[MeasurementResult] = []
+                pep_meas = []
                 for f in files:
                     m = meas_by_key.get((p.peptide_id, f.file_id))
                     if m is None:
@@ -721,10 +755,32 @@ def build_analysis_router() -> APIRouter:
                 "peptides": peptide_items,
             }
 
+    @router.get("/project/history")
+    def history(request: Request) -> dict:
+        from hxscope.storage.history import ensure_history
+        session = _session(request)
+        with session.open_db() as db:
+            ensure_history(db.conn)
+            rows = db.conn.execute("SELECT id,label,created,applied FROM review_edits ORDER BY id DESC")
+            return {"entries": [dict(r) for r in rows],
+                    "backups": sorted(str(p) for p in (db.project_dir / ".hxscope-backups").glob("review-*.sqlite"))}
+
+    @router.post("/project/history/{direction}")
+    def move_history(direction: Literal["undo", "redo"], request: Request) -> dict:
+        from hxscope.storage.history import backup, move
+        session = _session(request)
+        with session.open_db() as db:
+            backup(db.project_dir)
+            try:
+                move(db.conn, direction == "undo")
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return project_summary(session)
+
     @router.get("/uptake-grid")
     def get_uptake_grid(request: Request) -> dict:
         """Batch-return lightweight uptake curves for all peptides without touching SliceStore."""
-        session = request.app.state.session
+        session = _session(request)
         session.require_open()
         with session.open_db() as db:
             files = _sort_files(db.list_files())
@@ -851,22 +907,53 @@ def build_analysis_router() -> APIRouter:
                 "peptides": items,
             }
 
-    @router.post("/project/open")
-    def open_project(payload: OpenProjectRequest, request: Request) -> dict:
-        session = request.app.state.session
+    def read_project(payload: OpenProjectRequest, previous: ProjectSession) -> tuple[ProjectSession, dict]:
         try:
-            session.open(payload.project_dir)
+            candidate = ProjectSession()
+            candidate.open(payload.project_dir, previous=previous)
+            summary = project_summary(candidate)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return get_project(request)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            raise HTTPException(422, f"Cannot read this HX-MS project. {exc}") from exc
+        return candidate, summary
+
+    @router.post("/project/open")
+    def open_project(payload: OpenProjectRequest, request: Request) -> dict:
+        candidate, summary = read_project(payload, request.app.state.session)
+        request.app.state.session = candidate
+        return summary
+
+    prepared = {}
+
+    @router.post("/project/prepare")
+    async def prepare_project(payload: OpenProjectRequest, request: Request) -> dict:
+        previous = request.app.state.session
+        candidate, summary = await run_in_threadpool(read_project, payload, previous)
+        token = uuid.uuid4().hex
+        prepared[token] = (weakref.ref(previous), candidate, summary)
+        # Release the candidate lock if the client disconnects before activation.
+        asyncio.get_running_loop().call_later(60, prepared.pop, token, None)
+        return {"token": token}
+
+    @router.post("/project/prepare/{token}/{action}")
+    async def finish_project(token: str, action: Literal["activate", "discard"], request: Request) -> dict:
+        entry = prepared.pop(token, None)
+        if action == "discard":
+            return {}
+        if not entry or entry[0]() is not request.app.state.session:
+            raise HTTPException(409, "The workspace changed. Open the project again.")
+        _, candidate, summary = entry
+        request.app.state.session = candidate
+        return summary
 
     @router.put("/project/settings")
     def update_project_settings(
         payload: ProjectSettingsRequest, request: Request
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         session.require_open()
-        with session.open_db() as db:
+        with session.open_db("Project settings") as db:
             if payload.name is not None and payload.name.strip():
                 db.set_meta("name", payload.name.strip())
             if payload.protein_name is not None:
@@ -896,6 +983,7 @@ def build_analysis_router() -> APIRouter:
                     new_max = max_exchangeable_amides(p.sequence, cfg.nterm_fast_exchange)
                     db.update_peptide_max_exchangeable(p.peptide_id, new_max)
 
+            previous = _uptake_links(db, db.list_files())
             if payload.files:
                 for item in payload.files:
                     t_sec = (
@@ -912,20 +1000,18 @@ def build_analysis_router() -> APIRouter:
                         reference_group=item.reference_group.strip() or "default",
                     )
 
-            if uptake_params_changed:
-                files = _sort_files(db.list_files())
+            files = _sort_files(db.list_files())
+            affected = {fid for fid, links in _uptake_links(db, files).items()
+                        if uptake_params_changed or previous.get(fid) != links}
+            if affected:
                 for target in db.list_peptides():
-                    ref_files = [f for f in files if f.role == "reference"]
-                    for rf in ref_files:
-                        _recompute_group_uptake_after_ref_or_fd_change(
-                            db, target, rf, files, cfg
-                        )
+                    _recompute_uptake(db, target, files, cfg, affected)
 
         return get_project(request)
 
     @router.get("/peptides/{peptide_id}")
     def get_peptide_detail(peptide_id: int, request: Request) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         try:
             _, slice_store = session.require_open()
         except RuntimeError as exc:
@@ -940,13 +1026,13 @@ def build_analysis_router() -> APIRouter:
         payload: EvaluateWindowRequest,
         request: Request,
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         try:
             _, slice_store = session.require_open()
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        with session.open_db() as db:
+        with session.open_db(f"Edit window or fit · peptide {peptide_id}" if payload.commit else "") as db:
             target = db.get_peptide(peptide_id)
             if target is None:
                 raise HTTPException(status_code=404, detail=f"Peptide {peptide_id} not found")
@@ -963,7 +1049,8 @@ def build_analysis_router() -> APIRouter:
             cfg = db.load_config()
             meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(peptide_id)}
             cur_m = meas_by_fid.get(file_id)
-            _, ref_m = _find_linked_reference(file_spec, files, meas_by_fid)
+            ref_m = _linked_references(db, files, meas_by_fid).get(file_spec.reference_group)
+            ref_file = files_by_id[ref_m.file_id] if ref_m else None
             is_ref = file_spec.role == "reference"
             fd_cent = (
                 None
@@ -989,6 +1076,9 @@ def build_analysis_router() -> APIRouter:
             if payload.confidence_override is not None:
                 new_m.confidence = payload.confidence_override
                 new_m.status_note = f"Manual override ({payload.confidence_override})"
+            elif cur_m is not None and cur_m.confidence == "excluded":
+                new_m.confidence = "excluded"
+                new_m.status_note = cur_m.status_note
 
             if payload.commit:
                 db.apply_manual_override(new_m, action="evaluate_override")
@@ -998,6 +1088,9 @@ def build_analysis_router() -> APIRouter:
                         db, target, file_spec, files, cfg
                     )
                     cascaded = True
+                if is_ref:
+                    # The selected reference and its XIC can change in more than one group.
+                    return _build_peptide_detail(db, slice_store, peptide_id)
                 if payload.fast_patch:
                     all_pep_meas = (
                         db.get_peptide_measurements(peptide_id)
@@ -1009,7 +1102,6 @@ def build_analysis_router() -> APIRouter:
                     )
                     if not any(m.file_id == file_id for m in all_pep_meas):
                         all_pep_meas.append(new_m)
-                    cur_meas_by_fid = {m.file_id: m for m in all_pep_meas}
                     raw_pts, raw_summaries = build_raw_uptake_series(
                         all_pep_meas, files_by_id, include_low_confidence=True
                     )
@@ -1034,10 +1126,9 @@ def build_analysis_router() -> APIRouter:
                         else None
                     )
                     protein_seq = str(db.get_meta("protein_sequence") or "")
-                    ref_file, cur_ref_m = _find_linked_reference(file_spec, files, cur_meas_by_fid)
                     t0_env = (
                         _normalized_t0_from_slice(
-                            target, slice_store.read_slice(ref_file.file_id, peptide_id), cur_ref_m
+                            target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
                         )
                         if (
                             not is_ref
@@ -1082,14 +1173,6 @@ def build_analysis_router() -> APIRouter:
                             str(m_item.file_id): dataclasses.asdict(m_item)
                             for m_item in all_pep_meas
                         }
-                        if is_ref:
-                            patch_resp["reference_group"] = file_spec.reference_group
-                            patch_resp["group_ref_centroid_mz"] = (
-                                float(new_m.observed_centroid_mz)
-                                if new_m.observed_centroid_mz > 0
-                                else float(target.natural_centroid_mz)
-                            )
-                            patch_resp["group_ref_apex_rt"] = float(new_m.apex_rt_min)
                     return patch_resp
                 return _build_peptide_detail(db, slice_store, peptide_id)
 
@@ -1100,7 +1183,6 @@ def build_analysis_router() -> APIRouter:
             )
             pfnet_result = db.get_meta("pfnet_result")
             protein_seq = str(db.get_meta("protein_sequence") or "")
-            ref_file, _ = _find_linked_reference(file_spec, files, meas_by_fid)
             t0_env = (
                 _normalized_t0_from_slice(
                     target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
@@ -1138,9 +1220,9 @@ def build_analysis_router() -> APIRouter:
         payload: ConfidenceRequest,
         request: Request,
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Confidence · peptide {peptide_id}") as db:
             m = db.get_measurement(peptide_id, file_id)
             if m is None:
                 raise HTTPException(status_code=404, detail="Measurement not found")
@@ -1201,127 +1283,101 @@ def build_analysis_router() -> APIRouter:
     def reset_single_measurement(
         peptide_id: int, file_id: int, request: Request
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Reset measurement · peptide {peptide_id}") as db:
             restored = db.reset_to_auto(peptide_id, file_id)
             if restored is None:
                 raise HTTPException(status_code=404, detail="Measurement not found")
             target = db.get_peptide(peptide_id)
             files = _sort_files(db.list_files())
             fspec = next((f for f in files if f.file_id == file_id), None)
-            if target and fspec and fspec.role in {"reference", "fully_deuterated"}:
-                _recompute_group_uptake_after_ref_or_fd_change(
-                    db, target, fspec, files, db.load_config()
-                )
+            if target and fspec:
+                affected = {file_id} | _control_dependents(db, fspec, files)
+                _recompute_uptake(db, target, files, db.load_config(), affected)
+            return _build_peptide_detail(db, slice_store, peptide_id)
+
+    def _sync_across_peptide(
+        peptide_id: int, payload: SyncRTRequest | SyncMaskRequest, request: Request
+    ) -> dict:
+        session = _session(request)
+        _, slice_store = session.require_open()
+        sync_rt = isinstance(payload, SyncRTRequest)
+        label = "Sync RT" if sync_rt else "Sync mask"
+        with session.open_db(f"{label} · peptide {peptide_id}") as db:
+            target = db.get_peptide(peptide_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail="Peptide not found")
+            files = _sort_files(db.list_files())
+            cfg = db.load_config()
+            clean_mask = [] if sync_rt else sorted({k for k in payload.masked_channels if k >= 0})
+            # Update controls before samples so each phase sees the new centroids.
+            phases = ("reference", "fully_deuterated", "deuterated")
+            if not sync_rt and not payload.include_reference:
+                phases = phases[1:]
+            shared = set()
+            for role_phase in phases:
+                meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(peptide_id)}
+                refs = _linked_references(db, files, meas_by_fid)
+                for f in files:
+                    if f.role != role_phase:
+                        continue
+                    if payload.reference_group and f.reference_group != payload.reference_group:
+                        continue
+                    slc = slice_store.read_slice(f.file_id, peptide_id)
+                    cur_m = meas_by_fid.get(f.file_id)
+                    if slc is None or cur_m is None:
+                        continue
+                    ref_m = refs.get(f.reference_group)
+                    fd_cent = (
+                        None
+                        if f.role in {"reference", "fully_deuterated"}
+                        else _find_linked_fd_centroid(f, files, meas_by_fid)
+                    )
+                    new_m, _ = evaluate_window_override(
+                        target=target,
+                        slc=slc,
+                        rt_start_min=payload.rt_start_min if sync_rt else cur_m.rt_start_min,
+                        rt_end_min=payload.rt_end_min if sync_rt else cur_m.rt_end_min,
+                        fit_mode=cur_m.fit_mode,
+                        masked_channels=cur_m.masked_channels if sync_rt else clean_mask,
+                        ref_result=ref_m,
+                        expected_rt_min=cur_m.expected_rt_min,
+                        config=cfg,
+                        fd_centroid_mz=fd_cent,
+                        is_reference=(f.role == "reference"),
+                        is_manual=True,
+                    )
+                    if cur_m.confidence == "excluded":
+                        new_m.confidence = "excluded"
+                        new_m.status_note = cur_m.status_note
+                    db.apply_manual_override(new_m, action="sync_rt" if sync_rt else "sync_mask")
+                    if payload.reference_group and f.role == "reference":
+                        shared.update(_control_dependents(db, f, files))
+            if shared:
+                outside = {f.file_id for f in files if f.reference_group != payload.reference_group}
+                _recompute_uptake(db, target, files, cfg, shared & outside)
             return _build_peptide_detail(db, slice_store, peptide_id)
 
     @router.post("/peptides/{peptide_id}/sync-rt")
     def sync_rt_across_peptide(
         peptide_id: int, payload: SyncRTRequest, request: Request
     ) -> dict:
-        session = request.app.state.session
-        _, slice_store = session.require_open()
-        with session.open_db() as db:
-            target = db.get_peptide(peptide_id)
-            if target is None:
-                raise HTTPException(status_code=404, detail="Peptide not found")
-            files = _sort_files(db.list_files())
-            cfg = db.load_config()
-            # Update references first, then FD, then deuterated so centroids cascade properly
-            for role_phase in ("reference", "fully_deuterated", "deuterated"):
-                meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(peptide_id)}
-                for f in files:
-                    if f.role != role_phase:
-                        continue
-                    if payload.reference_group and f.reference_group != payload.reference_group:
-                        continue
-                    slc = slice_store.read_slice(f.file_id, peptide_id)
-                    cur_m = meas_by_fid.get(f.file_id)
-                    if slc is None or cur_m is None:
-                        continue
-                    _, ref_m = _find_linked_reference(f, files, meas_by_fid)
-                    fd_cent = (
-                        None
-                        if f.role in {"reference", "fully_deuterated"}
-                        else _find_linked_fd_centroid(f, files, meas_by_fid)
-                    )
-                    new_m, _ = evaluate_window_override(
-                        target=target,
-                        slc=slc,
-                        rt_start_min=payload.rt_start_min,
-                        rt_end_min=payload.rt_end_min,
-                        fit_mode=cur_m.fit_mode,
-                        masked_channels=cur_m.masked_channels,
-                        ref_result=ref_m,
-                        expected_rt_min=cur_m.expected_rt_min,
-                        config=cfg,
-                        fd_centroid_mz=fd_cent,
-                        is_reference=(f.role == "reference"),
-                        is_manual=True,
-                    )
-                    db.apply_manual_override(new_m, action="sync_rt")
-            return _build_peptide_detail(db, slice_store, peptide_id)
+        return _sync_across_peptide(peptide_id, payload, request)
 
     @router.post("/peptides/{peptide_id}/sync-mask")
     def sync_mask_across_peptide(
         peptide_id: int, payload: SyncMaskRequest, request: Request
     ) -> dict:
-        session = request.app.state.session
-        _, slice_store = session.require_open()
-        with session.open_db() as db:
-            target = db.get_peptide(peptide_id)
-            if target is None:
-                raise HTTPException(status_code=404, detail="Peptide not found")
-            files = _sort_files(db.list_files())
-            cfg = db.load_config()
-            clean_mask = sorted({int(k) for k in payload.masked_channels if int(k) >= 0})
-            phases = (
-                ("reference", "fully_deuterated", "deuterated")
-                if payload.include_reference
-                else ("fully_deuterated", "deuterated")
-            )
-            for role_phase in phases:
-                meas_by_fid = {m.file_id: m for m in db.get_peptide_measurements(peptide_id)}
-                for f in files:
-                    if f.role != role_phase:
-                        continue
-                    if payload.reference_group and f.reference_group != payload.reference_group:
-                        continue
-                    slc = slice_store.read_slice(f.file_id, peptide_id)
-                    cur_m = meas_by_fid.get(f.file_id)
-                    if slc is None or cur_m is None:
-                        continue
-                    _, ref_m = _find_linked_reference(f, files, meas_by_fid)
-                    fd_cent = (
-                        None
-                        if f.role in {"reference", "fully_deuterated"}
-                        else _find_linked_fd_centroid(f, files, meas_by_fid)
-                    )
-                    new_m, _ = evaluate_window_override(
-                        target=target,
-                        slc=slc,
-                        rt_start_min=cur_m.rt_start_min,
-                        rt_end_min=cur_m.rt_end_min,
-                        fit_mode=cur_m.fit_mode,
-                        masked_channels=clean_mask,
-                        ref_result=ref_m,
-                        expected_rt_min=cur_m.expected_rt_min,
-                        config=cfg,
-                        fd_centroid_mz=fd_cent,
-                        is_reference=(f.role == "reference"),
-                        is_manual=True,
-                    )
-                    db.apply_manual_override(new_m, action="sync_mask")
-            return _build_peptide_detail(db, slice_store, peptide_id)
+        return _sync_across_peptide(peptide_id, payload, request)
 
     @router.post("/peptides/{peptide_id}/reviewed")
     def set_peptide_reviewed(
         peptide_id: int, payload: PeptideReviewedRequest, request: Request
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Review · peptide {peptide_id}") as db:
             ok = db.set_peptide_reviewed(peptide_id, payload.reviewed)
             if not ok:
                 raise HTTPException(status_code=404, detail="Peptide not found")
@@ -1331,9 +1387,9 @@ def build_analysis_router() -> APIRouter:
     def set_peptide_qc(
         peptide_id: int, payload: PeptideQCRequest, request: Request
     ) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Peptide QC · peptide {peptide_id}") as db:
             ok = db.set_peptide_qc(peptide_id, payload.confidence)
             if not ok:
                 raise HTTPException(status_code=404, detail="Peptide not found")
@@ -1341,19 +1397,23 @@ def build_analysis_router() -> APIRouter:
 
     @router.post("/peptides/{peptide_id}/reset")
     def reset_all_peptide_measurements(peptide_id: int, request: Request) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Reset peptide · peptide {peptide_id}") as db:
             db.set_peptide_qc(peptide_id, None)
             for m in db.get_peptide_measurements(peptide_id):
                 db.reset_to_auto(peptide_id, m.file_id)
+            target = db.get_peptide(peptide_id)
+            if target:
+                files = _sort_files(db.list_files())
+                _recompute_uptake(db, target, files, db.load_config(), {f.file_id for f in files})
             return _build_peptide_detail(db, slice_store, peptide_id)
 
     @router.post("/peptides/{peptide_id}/undo")
     def undo_peptide_override(peptide_id: int, request: Request) -> dict:
-        session = request.app.state.session
+        session = _session(request)
         _, slice_store = session.require_open()
-        with session.open_db() as db:
+        with session.open_db(f"Revert override · peptide {peptide_id}") as db:
             undone = db.undo_last_override(peptide_id)
             if undone is not None:
                 changed_fid, _ = undone
@@ -1379,7 +1439,7 @@ def build_analysis_router() -> APIRouter:
         envelope_source: Literal["observed", "fitted"] = "observed",
         match_mode: Literal["fine", "centroid", "none"] = "fine",
     ) -> StreamingResponse:
-        session = request.app.state.session
+        session = _session(request)
         try:
             proj_dir, slice_store = session.require_open()
         except RuntimeError as exc:
@@ -1390,7 +1450,9 @@ def build_analysis_router() -> APIRouter:
             c.strip().lower()
             for c in include_confidences.split(",")
             if c.strip().lower() in valid_levels
-        ) or ("high", "medium", "low")
+        )
+        if not parsed_confs:
+            raise HTTPException(422, "Select at least one timepoint QC level.")
 
         opts = HxmsExportOptions(
             protein_name=protein_name,
@@ -1421,7 +1483,7 @@ def build_analysis_router() -> APIRouter:
 
     @router.get("/export/csv")
     def export_csv(request: Request) -> StreamingResponse:
-        session = request.app.state.session
+        session = _session(request)
         try:
             proj_dir, _ = session.require_open()
         except RuntimeError as exc:

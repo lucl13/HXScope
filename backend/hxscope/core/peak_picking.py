@@ -20,7 +20,6 @@ from typing import Optional
 
 import numpy as np
 from scipy.optimize import nnls
-from scipy.signal import find_peaks
 
 from hxscope.core.chemistry import DEUTERIUM_SHIFT
 from hxscope.core.isotopes import C13_SHIFT
@@ -255,6 +254,8 @@ def deconvolve_single_channel_profile(
     else:
         bg_est = float(np.percentile(prof, 10))
         noise_sigma = max(bg_est * 0.1, p_max * 1e-4, 1e-6)
+
+    from scipy.signal import find_peaks
 
     # Discover all genuine local maxima across [-38, +38] ppm
     pks, _ = find_peaks(

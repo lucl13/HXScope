@@ -89,7 +89,7 @@ def build_pfnet_router() -> APIRouter:
             res = run_pfnet_for_project(proj_dir, options=opts, progress_callback=on_progress)
             return summarize_pfnet_result(res) or {}
 
-        job = request.app.state.jobs.submit(worker)
+        job = request.app.state.jobs.submit(worker, f"PFNet · {proj_dir.name}")
         return {"job_id": job.job_id, "status": job.status}
 
     @router.delete("")

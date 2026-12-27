@@ -11,7 +11,6 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
-import shutil
 from typing import Optional
 
 import numpy as np
@@ -346,9 +345,7 @@ def load_hxms_to_project(
     proj_dir = Path(output_project_dir).expanduser().resolve()
     if proj_dir.suffix != ".hdxproj":
         proj_dir = proj_dir.with_name(f"{proj_dir.name}.hdxproj")
-    if proj_dir.exists():
-        shutil.rmtree(proj_dir)
-    proj_dir.mkdir(parents=True, exist_ok=True)
+    proj_dir.mkdir(parents=True, exist_ok=False)
 
     # First compute per-(pid, ref_group) reference centroid and FD uptake for %D
     ref_centroid_by_pid_grp: dict[tuple[int, str], float] = {}

@@ -6,11 +6,11 @@ import base64
 import re
 import zlib
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Iterator, Optional
 
 import numpy as np
-from pyteomics import mzml, mzxml
 
 _INDEX_OFFSET_RE = re.compile(rb"<indexOffset>(\d+)</indexOffset>")
 _OFFSET_ENTRY_RE = re.compile(rb'<offset\s+id="(\d+)">(\d+)</offset>')
@@ -280,6 +280,14 @@ def _iter_mzxml_indexed(
             )
 
 
+@cache
+def _ms_vocabulary():
+    """Use the PSI-MS snapshot bundled with psims for offline analysis."""
+    from psims.controlled_vocabulary import OBOCache
+
+    return OBOCache(enabled=False, use_remote=False).load("http://purl.obolibrary.org/obo/ms/psi-ms.obo")
+
+
 def iter_scans(
     path: str | Path,
     ms_levels: tuple[int, ...] = (1, 2),
@@ -307,10 +315,14 @@ def iter_scans(
                 rt_bounds=rt_bounds,
             )
             return
+        from pyteomics import mzxml
+
         reader_cm = mzxml.read(str(p), use_index=False)
         is_mzml = False
     elif suffix == ".mzml":
-        reader_cm = mzml.read(str(p), use_index=False)
+        from pyteomics import mzml
+
+        reader_cm = mzml.MzML(str(p), use_index=False, cv=_ms_vocabulary())
         is_mzml = True
     else:
         raise ValueError(

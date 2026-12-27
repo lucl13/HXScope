@@ -11,6 +11,7 @@ timepoint QC, and peptide-level QC) directly to standard HXMS v1.0 format with:
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from hxscope.core.chemistry import DEUTERIUM_SHIFT, PROTON_MASS
 from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
 from hxscope.core.isotopes import C13_SHIFT
 from hxscope.core.peak_picking import PROFILE_GRID_PPM
+from hxscope.core.reference import best_references, file_reference_sources
 from hxscope.core.xic import PeptideSlice, sum_slice_in_rt_window
 from hxscope.models import ConfidenceLevel, MSFileSpec, MeasurementResult, PeptideTarget
 from hxscope.storage.project_db import ProjectDB, derive_peptide_qc
@@ -46,17 +48,42 @@ class HxmsExportOptions:
     match_mode: MatchExportMode = "fine"
 
 
-def _rep_index_map(files: list[MSFileSpec]) -> dict[tuple[str, int], int]:
-    """Assign deterministic integer REP indices (preferring NP=0, AP=1, FP=2 when present)."""
-    keys = sorted(
-        {(f.state, f.replicate) for f in files},
-        key=lambda item: (
-            {"NP": 0, "AP": 1, "FP": 2}.get(item[0].upper(), 100),
-            item[0],
-            item[1],
-        ),
-    )
-    return {k: idx for idx, k in enumerate(keys)}
+RepKey = tuple[str, int, str]
+
+
+def _rep_key(f: MSFileSpec) -> RepKey:
+    return f.state, f.replicate, f.reference_group
+
+
+def _rep_index_map(files: list[MSFileSpec], sources: dict[str, str], *, imported: bool) -> dict[RepKey, int]:
+    """Give each sample group one REP without duplicating a shared 0 s control."""
+    keys = {_rep_key(f) for f in files if f.role != "reference"}
+    covered = {sources[group] for _, _, group in keys}
+    keys.update(_rep_key(f) for f in files
+                if f.role == "reference" and (imported or f.reference_group not in covered))
+    rank = {"NP": 0, "AP": 1, "FP": 2}
+
+    def order(key: RepKey) -> tuple:
+        state, rep, group = key
+        return rank.get(state.upper(), 3), state, rep, rank.get(group.upper(), 3), group
+
+    return {key: i for i, key in enumerate(sorted(keys, key=order))}
+
+
+def _rep_description(reps: dict[RepKey, int]) -> str:
+    counts = Counter((state, rep) for state, rep, _ in reps)
+    labels = []
+    used = set()
+    for (state, rep, group), idx in reps.items():
+        label = state if rep == 1 else f"{state}_rep{rep}"
+        if counts[state, rep] > 1:
+            label += f"_{group}"
+        label = " ".join(label.replace(";", "_").replace(",", "_").split())
+        while label in used:
+            label += f"_{idx}"
+        used.add(label)
+        labels.append(f"{idx}={label}")
+    return ";".join(labels)
 
 
 def _resolve_start_end(
@@ -243,15 +270,9 @@ def build_hxms_text(
     all_meas = db.get_all_measurements()
 
     files_by_id = {f.file_id: f for f in files}
-    peptides_by_id = {p.peptide_id: p for p in peptides}
     meas_by_pid: dict[int, list[MeasurementResult]] = {}
     for m in all_meas:
         meas_by_pid.setdefault(m.peptide_id, []).append(m)
-
-    pep_qc_map: dict[int, tuple[ConfidenceLevel, bool]] = {
-        p.peptide_id: derive_peptide_qc(p, meas_by_pid.get(p.peptide_id, []), files_by_id)
-        for p in peptides
-    }
 
     protein_sequence = str(db.get_meta("protein_sequence") or "").strip().upper()
     protein_name = (
@@ -263,82 +284,61 @@ def build_hxms_text(
     d2o_sat = opts.d2o_saturation if opts.d2o_saturation is not None else float(cfg.d2o_fraction)
 
     role_rank = {"reference": 0, "deuterated": 1, "fully_deuterated": 2}
-    rep_map = _rep_index_map(files)
+    imported = db.get_meta("source_type") == "hxms"
+    sources = file_reference_sources(files, fallback=not imported)
+    rep_map = _rep_index_map(files, sources, imported=imported)
 
-    allowed_conf = set(opts.include_confidences)
+    allowed_conf = set(opts.include_confidences) - {"excluded"}
     allowed_pep_qc = set(opts.include_peptide_qcs)
 
-    candidates: list[
-        tuple[tuple, PeptideTarget, MSFileSpec, MeasurementResult, ConfidenceLevel, bool]
-    ] = []
-    included_ref_keys: set[tuple[int, int]] = set()
-    needed_ref_groups: dict[tuple[int, int], tuple[PeptideTarget, str, ConfidenceLevel, bool]] = {}
-    ref_meas_by_pid_group: dict[tuple[int, str], tuple[MSFileSpec, MeasurementResult]] = {}
-    for m in all_meas:
-        f = files_by_id.get(m.file_id)
-        if f is not None and f.role == "reference":
-            ref_meas_by_pid_group.setdefault((m.peptide_id, f.reference_group), (f, m))
-
+    candidates: list[tuple[tuple, PeptideTarget, MSFileSpec, MeasurementResult]] = []
     skipped_no_coords = 0
-    for m in all_meas:
-        p = peptides_by_id.get(m.peptide_id)
-        f = files_by_id.get(m.file_id)
-        if p is None or f is None:
-            continue
-        pep_qc, pep_qc_manual = pep_qc_map[p.peptide_id]
+    for p in peptides:
+        measurements = meas_by_pid.get(p.peptide_id, [])
         if opts.respect_peptide_qc:
+            pep_qc, _ = derive_peptide_qc(p, measurements, files_by_id)
             if pep_qc == "excluded" or pep_qc not in allowed_pep_qc:
                 continue
-        if m.confidence == "excluded" or m.confidence not in allowed_conf:
-            continue
-        coords = _resolve_start_end(p, protein_sequence)
-        if coords is None:
-            skipped_no_coords += 1
-            continue
-        start_pos, end_pos = coords
-        rep_idx = rep_map[(f.state, f.replicate)]
-        if f.role == "reference":
-            included_ref_keys.add((p.peptide_id, rep_idx))
-        else:
-            needed_ref_groups.setdefault(
-                (p.peptide_id, rep_idx), (p, f.reference_group, pep_qc, pep_qc_manual)
-            )
-        sort_key = (
-            rep_idx,
-            role_rank.get(f.role, 3),
-            float(f.timepoint_sec) if f.role == "deuterated" else 0.0,
-            f.file_id,
-            start_pos,
-            end_pos,
-            p.charge,
-            p.peptide_id,
-        )
-        candidates.append((sort_key, p, f, m, pep_qc, pep_qc_manual))
 
-    # Ensure every peptide/rep with exported deuterated/FD rows has a t=0 reference row
-    for (pid, rep_idx), (p, ref_grp, pep_qc, pep_qc_manual) in needed_ref_groups.items():
-        if (pid, rep_idx) in included_ref_keys:
-            continue
-        ref_pair = ref_meas_by_pid_group.get((pid, ref_grp))
-        if ref_pair is None:
-            continue
-        rf, rm = ref_pair
+        group_refs = best_references(files, {m.file_id: m for m in measurements})
+        rep_refs: dict[int, MeasurementResult] = {}
+        samples: list[tuple[int, MeasurementResult]] = []
+        for m in measurements:
+            f = files_by_id.get(m.file_id)
+            if f is None:
+                continue
+            rep = rep_map.get(_rep_key(f))
+            if rep is None:
+                continue
+            if f.role == "reference" and imported:
+                rep_refs[rep] = m
+                continue
+            if f.role != "reference":
+                if m.confidence not in allowed_conf:
+                    continue
+                samples.append((rep, m))
+            ref = group_refs.get(sources[f.reference_group])
+            if ref is not None:
+                rep_refs.setdefault(rep, ref)
+
         coords = _resolve_start_end(p, protein_sequence)
-        if coords is None:
-            continue
-        start_pos, end_pos = coords
-        sort_key = (
-            rep_idx,
-            0,
-            0.0,
-            rf.file_id,
-            start_pos,
-            end_pos,
-            p.charge,
-            p.peptide_id,
-        )
-        candidates.append((sort_key, p, rf, rm, pep_qc, pep_qc_manual))
-        included_ref_keys.add((pid, rep_idx))
+        for rep, m in [*rep_refs.items(), *samples]:
+            if m.confidence not in allowed_conf:
+                continue
+            if coords is None:
+                skipped_no_coords += 1
+                continue
+            f = files_by_id[m.file_id]
+            sort_key = (
+                rep,
+                role_rank[f.role],
+                float(f.timepoint_sec) if f.role == "deuterated" else 0.0,
+                f.file_id,
+                *coords,
+                p.charge,
+                p.peptide_id,
+            )
+            candidates.append((sort_key, p, f, m))
 
     candidates.sort(key=lambda item: item[0])
 
@@ -355,10 +355,7 @@ def build_hxms_text(
         "REMARK      SOFTWARE            HXScope_0.1.0",
     ]
     if len(rep_map) > 1:
-        rep_desc = ";".join(
-            f"{idx}={state}" if rep == 1 else f"{idx}={state}_rep{rep}"
-            for (state, rep), idx in sorted(rep_map.items(), key=lambda kv: kv[1])
-        )
+        rep_desc = _rep_description(rep_map)
         header_lines.append(f"REMARK      REP                 {rep_desc}")
 
     tp_lines: list[str] = []
@@ -369,7 +366,7 @@ def build_hxms_text(
     n_deut = 0
     n_fd = 0
 
-    for _, p, f, m, _, _ in candidates:
+    for sort_key, p, f, m in candidates:
         coords = _resolve_start_end(p, protein_sequence)
         if coords is None:
             continue
@@ -382,7 +379,7 @@ def build_hxms_text(
             continue
 
         row_idx = len(tp_lines)
-        rep_idx = rep_map[(f.state, f.replicate)]
+        rep_idx = sort_key[0]  # A shared reference retains its source file ID.
         time_str = _format_time_sec(f)
         mean_bin = float(sum(k * v for k, v in enumerate(env)))
         if is_ref:

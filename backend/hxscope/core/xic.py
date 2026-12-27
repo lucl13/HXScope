@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy.signal import find_peaks, savgol_filter
 
 from hxscope.core.chemistry import isotope_channel_mzs
 from hxscope.core.peak_picking import (
@@ -544,6 +543,8 @@ def find_xic_peaks(
     max_candidates: int = 8,
 ) -> list[XicPeakCandidate]:
     """Detect chromatographic peak candidates and integration boundaries in an XIC."""
+    from scipy.signal import find_peaks, savgol_filter
+
     n = len(rts)
     if n < 3 or float(xic.max()) <= 0.0:
         return []

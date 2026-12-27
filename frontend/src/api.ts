@@ -1,3 +1,4 @@
+import type { DesktopSession, Target } from '../../electron/target';
 import type {
   BrowseDirectoryResponse,
   BuildJobStatus,
@@ -15,7 +16,18 @@ import type {
 declare global {
   interface Window {
     hxscope?: {
-      backendBaseUrl?: string;
+      initial: DesktopSession;
+      onSession: (callback: (session: DesktopSession) => void) => () => void;
+      newWindow?: () => void;
+      onCommand?: (callback: (action: string) => void) => () => void;
+      project?: (id: string, path: string) => void;
+      retry?: () => void;
+      cancel?: () => Promise<boolean>;
+      connect?: (target: Target, project?: string) => Promise<string | null>;
+      aliases?: () => Promise<string[]>;
+      onProgress?: (callback: (message: string, summary?: ProjectSummary) => void) => () => void;
+      disconnect?: () => void;
+      activity?: (id: string | undefined, name: string, active: boolean) => void;
       pickFiles?: (options?: {
         title?: string;
         multiple?: boolean;
@@ -26,21 +38,95 @@ declare global {
   }
 }
 
-function getBaseUrl(): string {
-  if (typeof window !== 'undefined' && window.hxscope?.backendBaseUrl) {
-    return window.hxscope.backendBaseUrl.replace(/\/$/, '');
-  }
-  return '';
+export let desktopSession: DesktopSession;
+export let local: boolean;
+export let pathLabel: string;
+export let hostLabel: string;
+let requests: AbortController;
+let projectPath = '';
+export function trackProject(path: string) {
+  projectPath = path;
+  if (desktopSession.id) window.hxscope?.project?.(desktopSession.id, path);
 }
 
+export function setDesktopSession(session: DesktopSession) {
+  projectPath = '';
+  requests?.abort();
+  requests = new AbortController();
+  desktopSession = session;
+  const target = session.target;
+  local = target?.mode === 'local';
+  pathLabel = local ? 'Local' : 'Server';
+  hostLabel = target?.mode === 'ssh' ? 'SSH: ' + target.host : local ? 'Local' : '';
+}
+
+setDesktopSession(window.hxscope?.initial ?? {});
+
+function getBaseUrl(): string {
+  return desktopSession.id ? '/' + desktopSession.id : '';
+}
+
+export type Task = BuildJobStatus & { name: string };
+export const listTasks = () => jsonFetch<Task[]>('/api/jobs');
+export type ReviewLog = {
+  entries: { id: number; label: string; created: string; applied: number }[];
+  backups: string[];
+};
+export const projectHistory = () => jsonFetch<ReviewLog>('/api/project/history');
+export class NoHistoryError extends Error {}
+export const moveHistory = (direction: 'undo' | 'redo') =>
+  jsonFetch<ProjectSummary>('/api/project/history/' + direction, { method: 'POST' });
+
+let writeQueue = Promise.resolve();
+let writes = 0;
+let failed = false;
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  if (writes && url === '/api/project/open') throw new Error('Wait for edits to finish saving.');
+  const editing = init?.method && /^\/api\/(peptides\/|project\/(settings|history))/.test(url)
+    && !(url.endsWith('/evaluate') && JSON.parse(String(init.body)).commit === false);
+  if (!editing || !desktopSession.id) return sendJson<T>(url, init);
+  const owner = desktopSession;
+  if (!writes++) {
+    failed = false;
+    window.hxscope?.activity?.(owner.id, 'save', true);
+  }
+  window.dispatchEvent(new CustomEvent('hxscope-save', { detail: 'Saving…' }));
+  const result = writeQueue.then(() => {
+    if (owner !== desktopSession) throw new Error('Workspace closed.');
+    return sendJson<T>(url, init);
+  });
+  writeQueue = result.then(() => {}, error => {
+    if (!(error instanceof NoHistoryError)) failed = true;
+  });
+  try { return await result; }
+  finally {
+    if (!--writes && owner === desktopSession) {
+      window.hxscope?.activity?.(owner.id, 'save', false);
+      window.dispatchEvent(new CustomEvent('hxscope-save', { detail: failed ? 'Save failed' : 'Saved' }));
+    }
+  }
+}
+
+async function sendJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${getBaseUrl()}${url}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    signal: requests.signal,
     ...init,
+    headers: { 'Content-Type': 'application/json',
+      ...(projectPath && url !== '/api/project/open' ? { 'X-HXScope-Project': encodeURIComponent(projectPath) } : {}),
+      ...(init?.headers || {}) },
   });
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`API ${resp.status}: ${text}`);
+    let detail = text;
+    try {
+      const data = JSON.parse(text);
+      if (typeof data.detail === 'string') detail = data.detail;
+    } catch { /* Plain HTTP error. */ }
+    if (url.startsWith('/api/project/history/') && resp.status === 409 && detail === 'No edits available.') {
+      throw new NoHistoryError(detail);
+    }
+    throw new Error('API ' + resp.status + ': ' + detail);
   }
   return (await resp.json()) as T;
 }
@@ -56,8 +142,8 @@ export function openProject(projectDir: string): Promise<ProjectSummary> {
   });
 }
 
-export function fetchPeptideDetail(peptideId: number): Promise<PeptideDetailResponse> {
-  return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}`);
+export function fetchPeptideDetail(peptideId: number, signal?: AbortSignal): Promise<PeptideDetailResponse> {
+  return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}`, signal ? { signal } : undefined);
 }
 
 export function fetchUptakeGrid(): Promise<UptakeGridResponse> {
@@ -238,7 +324,7 @@ export function getExportHxmsUrl(params: HxmsExportParams = {}): string {
   if (params.temperature_k !== undefined) qs.set('temperature_k', String(params.temperature_k));
   if (params.ph_read !== undefined) qs.set('ph_read', String(params.ph_read));
   if (params.d2o_saturation !== undefined) qs.set('d2o_saturation', String(params.d2o_saturation));
-  if (params.include_confidences && params.include_confidences.length > 0) {
+  if (params.include_confidences) {
     qs.set('include_confidences', params.include_confidences.join(','));
   }
   if (params.respect_peptide_qc !== undefined) {
@@ -278,7 +364,7 @@ export function loadHxmsFromPath(body: {
 }): Promise<{ project_dir: string; peptides_count: number; files_count: number; measurements_count: number }> {
   return jsonFetch('/api/import/load-hxms', {
     method: 'POST',
-    body: JSON.stringify({ ...body, auto_open: true }),
+    body: JSON.stringify({ ...body, auto_open: false }),
   });
 }
 
@@ -288,8 +374,10 @@ export async function uploadHxmsFile(
 ): Promise<{ project_dir: string; peptides_count: number; files_count: number; measurements_count: number }> {
   const form = new FormData();
   form.append('file', file);
+  form.append('auto_open', 'false');
   if (projectName?.trim()) form.append('project_name', projectName.trim());
   const resp = await fetch(`${getBaseUrl()}/api/import/upload-hxms`, {
+    signal: requests.signal,
     method: 'POST',
     body: form,
   });
@@ -308,6 +396,7 @@ export async function uploadPeptideFile(
   if (options?.sheet_name) form.append('sheet_name', options.sheet_name);
   if (options?.delimiter) form.append('delimiter', options.delimiter);
   const resp = await fetch(`${getBaseUrl()}/api/import/upload-peptides`, {
+    signal: requests.signal,
     method: 'POST',
     body: form,
   });
