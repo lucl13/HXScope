@@ -2,6 +2,7 @@
   flex-wrap: nowrap;
   min-height: 48px;
   padding-left: max(14px, env(titlebar-area-x, 14px));
+  padding-right: max(14px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 8px));
   gap: 16px;
   -webkit-app-region: drag;
   user-select: none;

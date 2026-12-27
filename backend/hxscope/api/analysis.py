@@ -1491,9 +1491,10 @@ def build_analysis_router() -> APIRouter:
 
         with session.open_db() as db:
             proj_name = str(db.get_meta("name", proj_dir.stem))
-            with tempfile.NamedTemporaryFile(suffix=".csv", delete=True) as tmp:
-                db.export_uptake_csv(tmp.name)
-                csv_bytes = Path(tmp.name).read_bytes()
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "uptake.csv"
+                db.export_uptake_csv(str(output))
+                csv_bytes = output.read_bytes()
 
         safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in proj_name)
         return StreamingResponse(

@@ -175,7 +175,7 @@ export function ConnectionButton({ path }: { path?: string | null }) {
         <h3>{label}</h3>
         <strong>{ssh ? 'Server project' : 'Local project'}</strong>
         <code>{path || 'No project open'}</code>
-        <p>Downloads are saved on this Mac. {ssh && target.backend === 'attach'
+        <p>Downloads are saved locally. {ssh && target.backend === 'attach'
           ? 'Disconnecting leaves the server running.' : 'Disconnecting stops the backend and any running jobs.'}</p>
         <button className="btn-ghost" onClick={() => bridge?.disconnect?.()}>
           <Power size={14}/> Disconnect

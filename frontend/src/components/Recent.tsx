@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { History, LoaderCircle, Pin, PinOff, X } from 'lucide-react';
-import { alreadyOpen, targetKey, type Target } from '../../../electron/target';
+import { alreadyOpen, projectParts, targetKey, type Target } from '../../../electron/target';
+import { shortcut } from '../shortcuts';
 import { desktopSession } from '../api';
 
 const key = 'hxscope.projects.recent';
@@ -9,7 +10,7 @@ type Item = { path: string; target: Target; pinned?: boolean };
 function read(): Item[] {
   try {
     const saved: Item[] = JSON.parse(localStorage.getItem(key) || '[]');
-    return saved.sort((a,b) => Number(!!b?.pinned) - Number(!!a?.pinned)).filter(i => typeof i?.path === 'string' && i.path.startsWith('/') &&
+    return saved.sort((a,b) => Number(!!b?.pinned) - Number(!!a?.pinned)).filter(i => typeof i?.path === 'string' && projectParts(i.path).absolute &&
       (i.target?.mode === 'local' || (i.target?.mode === 'ssh' && typeof i.target.host === 'string')));
   } catch { return []; }
 }
@@ -43,7 +44,7 @@ function identity(item: Item) {
 
 export function rememberProject(path: string) {
   const target = desktopSession.target;
-  if (!target || /\/hxscope-uploads-\d+\//.test(path)) return;
+  if (!target || /[\\/]hxscope-uploads-[\w-]+[\\/]/.test(path)) return;
   const item: Item = { path, target: target.mode === 'local' ? { mode: 'local', demo: false } : target };
   updateRecent(prior => {
     const id = identity(item);
@@ -61,7 +62,7 @@ export function WelcomeRecent() {
     {items.slice(0,5).map(item => <button key={identity(item)} title={item.path}
       onClick={() => window.dispatchEvent(new CustomEvent('open-recent-item', { detail: item }))}>
       {item.pinned && <Pin size={12}/>}
-      <strong>{item.path.split('/').pop()?.replace(/\.hdxproj$/, '')}</strong>
+      <strong>{projectParts(item.path).name}</strong>
       <small>{location(item)}</small>
     </button>)}
   </div>;
@@ -69,8 +70,8 @@ export function WelcomeRecent() {
 
 export function RecentButton({ welcome = false }: { welcome?: boolean }) {
   return <button className={welcome ? 'launch-action' : 'btn-ghost'} aria-label="Open Recent"
-    title="Open Recent (⌃R)" onClick={() => window.dispatchEvent(new Event('hxscope-recent'))}>
-    <History size={welcome ? 19 : 14}/><span>Open Recent</span>{welcome && <small>⌃ R</small>}
+    title={`Open Recent (${shortcut('⌃R')})`} onClick={() => window.dispatchEvent(new Event('hxscope-recent'))}>
+    <History size={welcome ? 19 : 14}/><span>Open Recent</span>{welcome && <small>{shortcut('⌃R')}</small>}
   </button>;
 }
 
@@ -204,13 +205,13 @@ export function ProjectPicker() {
           value={query} onChange={e => { setQuery(e.target.value); setSelected(undefined); setError(''); }}/>
         <div role="listbox" id="project-list" aria-label="Recent projects">
           {rows.map((item, idx) => {
-            const slash = item.path.lastIndexOf('/');
+            const { name, parent } = projectParts(item.path);
             return <div key={identity(item)} id={'project-' + idx} role="option" aria-selected={active === idx}
               className="recent-row" title={item.path} onMouseMove={() => setSelected(identity(item))}
               onClick={() => choose(item)}>
-              <strong>{item.path.slice(slash + 1).replace(/\.hdxproj$/, '')}</strong>
+              <strong>{name}</strong>
               <span>[{location(item)}]</span>
-              <small><bdi dir="ltr">{item.path.slice(0, slash) || '/'}</bdi></small>
+              <small><bdi dir="ltr">{parent}</bdi></small>
               <button className="icon-close" style={item.pinned ? {opacity:1} : undefined}
                 aria-label={item.pinned ? 'Unpin project' : 'Pin project'} onClick={e => {
                   e.stopPropagation();

@@ -13,8 +13,8 @@ import threading
 import time
 
 
-def watch_client():
-    while os.read(0, 4096):
+def watch_client(fd):
+    while os.read(fd, 4096):
         pass
     os.kill(os.getpid(), signal.SIGTERM)
 
@@ -61,7 +61,13 @@ def main():
         if not line:
             sys.exit(0)
         config = json.loads(line)
-        threading.Thread(target=watch_client, daemon=True).start()
+        client_fd = sys.stdin.fileno()
+        if os.name == "nt":
+            # Spawned workers must not share the pipe blocked in watch_client.
+            client_fd = os.dup(client_fd)
+            with open(os.devnull, "rb") as null:
+                os.dup2(null.fileno(), sys.stdin.fileno())
+        threading.Thread(target=watch_client, args=(client_fd,), daemon=True).start()
 
     if config.get("demo"):
         demo = Path(config["demo"])
@@ -132,7 +138,11 @@ def main():
         access_log=False,
         log_level="warning",
     ))
-    if local:
+    if local and not config.get("socket"):
+        with server.config.bind_socket() as listener:
+            print("HXSCOPE_LOCAL", listener.getsockname()[1], flush=True)
+            server.run(sockets=[listener])
+    elif local:
         server.run()
     else:
         with server.config.bind_socket() as listener:

@@ -26,3 +26,14 @@ export function targetKey(t: Target) {
     t.backend === 'custom' ? [t.python, t.source] : null,
   ]);
 }
+
+export function projectParts(path: string) {
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
+  const split = Math.max(path.lastIndexOf('/'), windows ? path.lastIndexOf('\\') : -1);
+  const root = windows && split === 2 ? 3 : 1;
+  return {
+    absolute: windows || path.startsWith('/'),
+    name: path.slice(split + 1).replace(/\.hdxproj$/i, ''),
+    parent: path.slice(0, Math.max(root, split)),
+  };
+}

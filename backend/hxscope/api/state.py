@@ -26,25 +26,42 @@ class ProjectBusyError(Exception):
         ) else None
 
 
-def _claim(path: Path):
-    import fcntl
+def _lock_writer(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
 
-    fd = os.open(path / ".hxscope-review.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    handle = os.fdopen(fd, "r+b")
+        # Leave the owner ID readable while the next byte is locked.
+        os.lseek(fd, 32, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _claim(path: Path):
+    lock = path / ".hxscope-review.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if lock.is_symlink():
+        raise ValueError("Invalid HXScope review lock.")
+    fd = os.open(lock, flags, 0o600)
+    handle = os.fdopen(fd, "r+b", buffering=0)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, lock.lstat()):
             raise ValueError("Invalid HXScope review lock.")
         for attempt in range(5):
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # The owner ID is only meaningful while the lock is held.
-                os.pwrite(fd, BACKEND_ID.encode("ascii"), 0)
-                return handle
-            except BlockingIOError:
+                _lock_writer(fd)
+            except (BlockingIOError, PermissionError):
                 if attempt == 4:
-                    raise ProjectBusyError(path, os.pread(fd, 32, 0))
+                    handle.seek(0)
+                    raise ProjectBusyError(path, handle.read(32))
                 time.sleep(0.1)
+            else:
+                handle.seek(0)
+                handle.write(BACKEND_ID.encode("ascii"))
+                return handle
     except BaseException:
         handle.close()
         raise

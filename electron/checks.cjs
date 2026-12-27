@@ -1,9 +1,14 @@
 const assert = require('node:assert/strict');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, realpathSync, writeFileSync } = require('node:fs');
+const { rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
-const { Connection, sshArgs } = require('./dist/connection');
+const { bundledPython, Connection, sshArgs } = require('./dist/connection');
+
+function removeTemp(path) {
+  return rm(path, { recursive: true, force: true, maxRetries: 10 });
+}
 
 const remote = {
   mode: 'ssh', host: 'user@hxscope', python: '/envs/HX Scope/bin/python',
@@ -35,16 +40,19 @@ test('rejects invalid hosts and ports before launching SSH', () => {
 });
 
 const bundle = process.env.HXSCOPE_CHECK_APP;
+function bundleResources(root) {
+  return process.platform === 'darwin' ? join(root, 'Contents', 'Resources') : join(root, 'resources');
+}
 test('bundled Python generates and exports a private demo', { skip: !bundle }, async t => {
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-check-'));
   const demo = join(temp, 'Demo.hdxproj');
   const connection = new Connection({ mode: 'local', demo: true }, assert.fail);
   t.after(() => {
     connection.stop();
-    rmSync(temp, { recursive: true, force: true });
+    return removeTemp(temp);
   });
-  await connection.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  await connection.start({ resources, demo, python: bundledPython(resources) });
   const project = await (await connection.api('/api/project')).json();
   assert.equal(project.peptides.length, 6);
   assert.equal(project.files.length, 6);
@@ -83,7 +91,7 @@ test('SSH addresses support aliases, ports and common pasted commands', () => {
 test('lists explicit SSH aliases without wildcards or host credentials', async t => {
   const {sshAliases} = require('./dist/hosts');
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-hosts-'));
-  t.after(() => rmSync(temp, {recursive:true, force:true}));
+  t.after(() => removeTemp(temp));
   const file = join(temp, 'config');
   writeFileSync(file, 'Host a b # c\n  HostName secret\n  User user\nhost=d a\nHost * !other *.org\n');
   assert.deepEqual(await sshAliases(file), ['a','b','d']);
@@ -106,11 +114,11 @@ test('on-demand runtimes match the server architecture', () => {
   assert.throws(() => runtimeFor(__dirname, '../unknown'));
 });
 
-test('the SSH installer rejects a corrupted payload before launching Python', t => {
+test('the SSH installer rejects a corrupted payload before launching Python', { skip: process.platform === 'win32' }, t => {
   const { spawnSync } = require('node:child_process');
   const { readdirSync } = require('node:fs');
   const home = mkdtempSync(join(tmpdir(), 'hxscope-runtime-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => removeTemp(home));
   const command = sshArgs({ ...remote, backend: 'auto' }, '/tmp/api', 8765).at(-1);
   const result = spawnSync('/bin/sh', ['-c', command], {
     env: { HOME: home, PATH: '/usr/bin:/bin' },
@@ -124,7 +132,7 @@ test('the SSH installer rejects a corrupted payload before launching Python', t 
 test('SSH aliases include quoted globs and terminate cyclic includes', async t => {
   const { sshAliases } = require('./dist/hosts');
   const temp = mkdtempSync(join(tmpdir(), 'hxscope hosts-'));
-  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  t.after(() => removeTemp(temp));
   const config = join(temp, 'config');
   writeFileSync(config, 'Host main\nInclude "' + temp + '/*.conf"\n');
   writeFileSync(join(temp, 'a.conf'), 'Host alpha\nInclude "' + config + '"\n');
@@ -134,14 +142,14 @@ test('SSH aliases include quoted globs and terminate cyclic includes', async t =
 
 test('failed builds release the destination for a retry', { skip: !bundle }, async t => {
   const { existsSync, readdirSync } = require('node:fs');
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const dir = mkdtempSync(join(tmpdir(), 'hxscope-build-'));
   const connection = new Connection({ mode: 'local', demo: false }, assert.fail);
   t.after(() => {
     connection.stop();
-    rmSync(dir, { recursive: true, force: true });
+    return removeTemp(dir);
   });
-  await connection.start({ resources, python: join(resources, 'python/bin/python3.12') });
+  await connection.start({ resources, python: bundledPython(resources) });
   const output = join(dir, 'Analysis.hdxproj');
   const table = join(dir, 'peptides.csv');
   const run = join(dir, 'reference.mzML');
@@ -169,12 +177,12 @@ test('failed builds release the destination for a retry', { skip: !bundle }, asy
 
 test('bad projects leave the session intact and review history spans peptides', { skip: !bundle }, async t => {
   const { mkdirSync, readdirSync } = require('node:fs');
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const dir = mkdtempSync(join(tmpdir(), 'hxscope-history-'));
   const demo = join(dir, 'Review.hdxproj');
   const c = new Connection({ mode: 'local', demo: true }, assert.fail);
-  t.after(() => { c.stop(); rmSync(dir, { recursive: true, force: true }); });
-  await c.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  t.after(() => { c.stop(); return removeTemp(dir); });
+  await c.start({ resources, demo, python: bundledPython(resources) });
   const post = (url, body, expected) => c.api('/api/' + url, new Request('http://localhost/', {
     method: 'POST', body: JSON.stringify(body), headers: {
       'Content-Type': 'application/json', ...(expected && { 'X-HXScope-Project': encodeURIComponent(expected) }),
@@ -207,7 +215,7 @@ test('bad projects leave the session intact and review history spans peptides', 
 
 test('a project has one desktop writer and can be reopened after switching', { skip: !bundle }, async t => {
   const { cpSync, symlinkSync } = require('node:fs');
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-writer-'));
   const demo = join(temp, 'First.hdxproj');
   const other = join(temp, 'Other.hdxproj');
@@ -215,13 +223,13 @@ test('a project has one desktop writer and can be reopened after switching', { s
   const clients = [true, false].map(demo => new Connection({ mode: 'local', demo }, assert.fail));
   t.after(() => {
     clients.forEach(c => c.stop());
-    rmSync(temp, { recursive: true, force: true });
+    return removeTemp(temp);
   });
-  await Promise.all(clients.map(c => c.start({ resources, demo, python: join(resources, 'python/bin/python3.12') })));
+  await Promise.all(clients.map(c => c.start({ resources, demo, python: bundledPython(resources) })));
   const open = (n, project_dir) => clients[n].api('/api/project/open', new Request('http://localhost/', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_dir }),
   }));
-  symlinkSync(demo, alias);
+  symlinkSync(demo, alias, process.platform === 'win32' ? 'junction' : 'dir');
   cpSync(demo, other, { recursive: true });
   const busy = await open(1, alias);
   assert.equal(busy.status, 409);
@@ -234,17 +242,17 @@ test('a project has one desktop writer and can be reopened after switching', { s
 });
 
 test('missing or damaged spectra cannot replace an active project', { skip: !bundle }, async t => {
-  const { cpSync, readFileSync, unlinkSync, realpathSync } = require('node:fs');
-  const resources = join(bundle, 'Contents', 'Resources');
+  const { cpSync, readFileSync, unlinkSync } = require('node:fs');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-slices-'));
   const demo = join(temp, 'Valid.hdxproj');
   const bad = join(temp, 'Broken.hdxproj');
   const connection = new Connection({ mode: 'local', demo: true }, assert.fail);
   t.after(() => {
     connection.stop();
-    rmSync(temp, { recursive: true, force: true });
+    return removeTemp(temp);
   });
-  await connection.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  await connection.start({ resources, demo, python: bundledPython(resources) });
   cpSync(demo, bad, { recursive: true });
   const file = join(bad, 'slices', 'file_0001.slices');
   const bytes = readFileSync(file);
@@ -273,12 +281,12 @@ test('missing or damaged spectra cannot replace an active project', { skip: !bun
 });
 
 test('sample roles and reference groups update uptake in the same review edit', { skip: !bundle }, async t => {
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-uptake-'));
   const demo = join(temp, 'Demo.hdxproj');
   const c = new Connection({ mode: 'local', demo: true }, assert.fail);
-  t.after(async () => { await c.stop(); rmSync(temp, { recursive: true, force: true }); });
-  await c.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  t.after(async () => { await c.stop(); return removeTemp(temp); });
+  await c.start({ resources, demo, python: bundledPython(resources) });
   const call = async (path, data) => {
     const result = await c.api('/api/' + path, data && new Request('http://localhost/', {
       method: path === 'project/settings' ? 'PUT' : 'POST',
@@ -317,13 +325,13 @@ test('sample roles and reference groups update uptake in the same review edit', 
 
 test('cancelling a prepared project preserves the current session and releases the candidate', { skip: !bundle }, async t => {
   const { cpSync } = require('node:fs');
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-prepare-'));
   const demo = join(temp, 'First.hdxproj');
   const other = join(temp, 'Second.hdxproj');
   const c = new Connection({ mode: 'local', demo: true }, assert.fail);
-  t.after(async () => { await c.stop(); rmSync(temp, { recursive: true, force: true }); });
-  await c.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  t.after(async () => { await c.stop(); return removeTemp(temp); });
+  await c.start({ resources, demo, python: bundledPython(resources) });
   cpSync(demo, other, { recursive: true });
   const prepare = (path = '') => c.api('/api/project/prepare' + path, new Request('http://localhost/', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_dir: other }),
@@ -338,16 +346,16 @@ test('cancelling a prepared project preserves the current session and releases t
   assert.equal(await current(), original);
   const next = await (await prepare()).json();
   assert.equal((await prepare('/' + next.token + '/activate')).status, 200);
-  assert.ok((await current()).endsWith('/Second.hdxproj'));
+  assert.equal(realpathSync(await current()), realpathSync(other));
 });
 
 async function exportFixture(t) {
-  const resources = join(bundle, 'Contents', 'Resources');
+  const resources = bundleResources(bundle);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-export-'));
   const demo = join(temp, 'Demo.hdxproj');
   const c = new Connection({ mode: 'local', demo: true }, assert.fail);
-  t.after(async () => { await c.stop(); rmSync(temp, { recursive: true, force: true }); });
-  await c.start({ resources, demo, python: join(resources, 'python/bin/python3.12') });
+  t.after(async () => { await c.stop(); return removeTemp(temp); });
+  await c.start({ resources, demo, python: bundledPython(resources) });
   const project = await (await c.api('/api/project')).json();
   const edit = async (path, data) => {
     const result = await c.api('/api/' + path, new Request('http://localhost/', {
@@ -443,11 +451,11 @@ test('RT and mask sync keep rejected reference, FD and sample rows out of HXMS',
 });
 
 async function analysisFixture(t, parallel = false) {
-  const resources = join(bundle, 'Contents', 'Resources');
-  const python = join(resources, 'python/bin/python3.12');
+  const resources = bundleResources(bundle);
+  const python = bundledPython(resources);
   const temp = mkdtempSync(join(tmpdir(), 'hxscope-analysis-'));
   const c = new Connection({ mode: 'local', demo: false }, assert.fail);
-  t.after(async () => { await c.stop(); rmSync(temp, { recursive: true, force: true }); });
+  t.after(async () => { await c.stop(); return removeTemp(temp); });
   require('node:child_process').execFileSync(python, ['-I', '-B', '-c', `
 from pathlib import Path
 from hxscope.demo import _DemoSignal, _write_demo_mzxml
@@ -494,7 +502,8 @@ _write_demo_mzxml(Path('shifted.mzXML'), [_DemoSignal('GSHMTQVHVDGV', 2, 3.2, .0
       column_mapping: { sequence: 'Sequence', charge: 'Charge', start: 'Start', end: 'End', rt: 'RT', rt_unit: 'min' },
       files,
     });
-    for (let i = 0; i < 200 && ['queued', 'running'].includes(job.status); i++) {
+    const deadline = Date.now() + (parallel ? 60000 : 20000);
+    while (['queued', 'running'].includes(job.status) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 100));
       job = await call('jobs/' + job.job_id);
     }
@@ -662,4 +671,52 @@ test('reference group identity survives export, HXMS import and re-export', { sk
   };
   assert.deepEqual(pairs(text), [[0, 30], [0, 100]]);
   assert.deepEqual(pairs(await exportText()), pairs(text));
+});
+
+test('recent projects preserve local drives, network shares and server paths', () => {
+  const { projectParts } = require('./dist/target');
+  for (const [path, parent] of [
+    ['C:\\Test.hdxproj', 'C:\\'], ['D:\\HX-MS data\\Test.hdxproj', 'D:\\HX-MS data'],
+    ['\\\\lab\\data\\Test.hdxproj', '\\\\lab\\data'], ['/home/data/Test.hdxproj', '/home/data'],
+    ['/Test.hdxproj', '/'],
+  ]) assert.deepEqual(projectParts(path), { absolute: true, parent, name: 'Test' });
+  assert.equal(projectParts('relative.hdxproj').absolute, false);
+});
+
+test('TCP forwarding stays on loopback and remote commands use Unix line endings', () => {
+  const args = sshArgs({ ...remote, backend: 'auto' }, '127.0.0.1:30123', 40123);
+  assert.ok(args.includes('127.0.0.1:30123:127.0.0.1:40123'));
+  assert.doesNotMatch(args.at(-1), /\r/);
+});
+
+test('loopback backend picks a free port and requires the session token', { skip: !bundle, timeout: 90000 }, async t => {
+  const { startLocalPython } = require('./dist/connection');
+  const { createInterface } = require('node:readline');
+  const { once } = require('node:events');
+  const resources = bundleResources(bundle);
+  const child = startLocalPython({ resources, python: bundledPython(resources) });
+  t.after(() => child.kill());
+  const token = require('node:crypto').randomUUID();
+  const lines = createInterface({ input: child.stdout });
+  const ready = once(lines, 'line');
+  child.stdin.write(JSON.stringify({ token, port: 0 }) + '\n');
+  const [line] = await ready;
+  assert.match(line, /^HXSCOPE_LOCAL [1-9]\d*$/);
+  const url = 'http://127.0.0.1:' + line.split(' ')[1] + '/api/health';
+  const status = async value => {
+    const result = await fetch(url, { headers: { 'x-hxscope-session': value } });
+    await result.body?.cancel();
+    return result.status;
+  };
+  for (let i = 0; ; i++) {
+    try { assert.equal(await status('wrong'), 403); break; }
+    catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED' || i >= 50) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  assert.equal(await status(token), 200);
+  const closed = once(child, 'close');
+  child.stdin.end();
+  await closed;
 });

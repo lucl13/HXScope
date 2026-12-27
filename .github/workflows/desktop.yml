@@ -1,0 +1,119 @@
+name: Desktop builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'desktop-build/**'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.os }} x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            build: appimage
+            artifact: '*.AppImage'
+          - os: windows-2025
+            build: windows
+            artifact: '*-Setup.exe'
+    defaults:
+      run:
+        working-directory: electron
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            electron/package-lock.json
+            frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Install frontend and desktop dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: |
+          npm --prefix ../frontend ci
+          npm ci
+      - name: Install AppImage and desktop test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools xvfb xauth openssh-server libgtk-3-0 libnss3 libgbm1 libasound2
+      - name: Locate NSIS
+        if: runner.os == 'Windows'
+        run: |
+          $dir = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$dir\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$dir\makensis.exe")) { throw 'NSIS is missing' }
+          $dir >> $env:GITHUB_PATH
+      - name: Build installer
+        run: npm run ${{ matrix.build }}
+      - name: Install the Windows application
+        if: runner.os == 'Windows'
+        run: |
+          $setup = Get-Item release\*-Setup.exe
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          $dir = "$env:LOCALAPPDATA\Programs\HXScope"
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dir\HXScope.exe")) { throw 'Installation failed' }
+          "HXSCOPE_CHECK_APP=$dir" >> $env:GITHUB_ENV
+      - name: Extract the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          ./release/*.AppImage --appimage-extract > /dev/null
+          echo "HXSCOPE_CHECK_APP=$PWD/squashfs-root" >> "$GITHUB_ENV"
+      - name: Test the bundled Python environment
+        run: node --test checks.cjs
+      - name: Test Windows desktop
+        if: runner.os == 'Windows'
+        run: node smoke.cjs
+      - name: Test Linux desktop with a loopback SSH host
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/hxscope-ssh"
+          mkdir -m 700 "$dir"
+          ssh-keygen -q -t ed25519 -N '' -f "$dir/host"
+          ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
+          echo "[127.0.0.1]:22347 $(cat "$dir/host.pub")" > "$dir/known_hosts"
+          cat > "$dir/config" <<CONFIG
+          Host hxscope-loopback
+            HostName 127.0.0.1
+            Port 22347
+            IdentityFile $dir/client
+            IdentitiesOnly yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+          CONFIG
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f /dev/null -h "$dir/host" -p 22347 \
+            -o ListenAddress=127.0.0.1 -o PidFile="$dir/pid" -o PasswordAuthentication=no \
+            -o AllowUsers="$USER" -o AuthorizedKeysFile="$dir/client.pub" -o StrictModes=no
+          trap 'sudo kill "$(cat "$dir/pid")"' EXIT
+          cp -R "$HXSCOPE_CHECK_APP/resources/Demo.hdxproj" "$HOME/RemoteDemo.hdxproj"
+          export HXSCOPE_CHECK_SSH=hxscope-loopback HXSCOPE_SSH_CONFIG="$dir/config"
+          xvfb-run -a node smoke.cjs
+      - name: Uninstall the Windows application
+        if: runner.os == 'Windows'
+        run: |
+          $p = Start-Process "$env:HXSCOPE_CHECK_APP\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$env:HXSCOPE_CHECK_APP\HXScope.exe")) { throw 'Uninstall failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HXScope-${{ runner.os }}-x64
+          path: electron/release/${{ matrix.artifact }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

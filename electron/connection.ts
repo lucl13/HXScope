@@ -2,22 +2,36 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeStream } from 'node:stream/web';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { prepareRuntime, runtimeFor } from './runtime';
+import { prepareRuntime, runtimeFor, systemTool } from './runtime';
 import type { Target } from './target';
 
 type Paths = { resources: string; cache: string; python: string; source?: string; demo: string };
 
+const windows = process.platform === 'win32';
+
+export function bundledPython(resources: string) {
+  return join(resources, windows ? 'python/python.exe' : 'python/bin/python3.12');
+}
+
+function launchSSH(resources: string, args: string[]) {
+  const helper = windows ? 'python/askpass.exe' : process.platform === 'linux' ? 'askpass-linux' : 'askpass';
+  return spawn(systemTool('ssh'), args, {
+    windowsHide: true,
+    env: { ...process.env, DISPLAY: process.env.DISPLAY || ':0', SSH_ASKPASS: join(resources, helper), SSH_ASKPASS_REQUIRE: 'force' },
+  });
+}
+
 export function startLocalPython(paths: Paths) {
-  const args = ['-I', '-B', '-u', join(paths.resources, 'server.py'), '--local'];
+  const args = ['-I', '-B', '-X', 'utf8', '-u', join(paths.resources, 'server.py'), '--local'];
   if (paths.source) args.push(paths.source);
-  return spawn(paths.python, args, { cwd: homedir() });
+  return spawn(paths.python, args, { cwd: homedir(), windowsHide: true });
 }
 
 function checkPort(port: number) {
@@ -31,16 +45,16 @@ function quote(value: string) {
 const loader = 'import sys,json;exec(json.loads(sys.stdin.readline()))';
 
 function automaticCommand(resources: string) {
-  const script = readFileSync(join(resources, 'bootstrap.sh'), 'utf8');
+  const script = readFileSync(join(resources, 'bootstrap.sh'), 'utf8').replace(/\r\n/g, '\n');
   return 'exec /bin/sh -c ' + quote(script) + ' hxscope ' + quote(loader);
 }
 
 function remoteFiles(paths: Paths) {
-  const base = paths.source || join(paths.resources, 'python/lib/python3.12/site-packages');
+  const base = paths.source || join(paths.resources, windows ? 'python/Lib/site-packages' : 'python/lib/python3.12/site-packages');
   const source = join(base, 'hxscope');
-  const files: Record<string, string> = { 'server.py': readFileSync(join(paths.resources, 'server.py'), 'utf8') };
+  const files: Record<string, string> = { 'server.py': readFileSync(join(paths.resources, 'server.py'), 'utf8').replace(/\r\n/g, '\n') };
   for (const name of readdirSync(source, { recursive: true, encoding: 'utf8' }).sort()) {
-    if (name.endsWith('.py')) files['hxscope/' + name] = readFileSync(join(source, name), 'utf8');
+    if (name.endsWith('.py')) files['hxscope/' + name.replaceAll('\\', '/')] = readFileSync(join(source, name), 'utf8').replace(/\r\n/g, '\n');
   }
   const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 24);
   return { files, version };
@@ -51,7 +65,7 @@ export function sshArgs(target: Extract<Target, {mode: 'ssh'}>, socket: string, 
     throw new Error('Enter an SSH alias, hostname or user@host.');
   }
   checkPort(port);
-  const args = ['-T', '-a', '-x', '-S', 'none', '-o', 'ControlMaster=no',
+  const args = ['-T', '-a', '-x', ...(windows ? [] : ['-S', 'none', '-o', 'ControlMaster=no']),
     '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=15',
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
     '-o', 'PermitLocalCommand=no', '-o', 'RemoteCommand=none',
@@ -71,8 +85,12 @@ export function sshArgs(target: Extract<Target, {mode: 'ssh'}>, socket: string, 
 
 export class Connection {
   readonly id = randomUUID();
-  private readonly dir = mkdtempSync('/tmp/hxscope-');
-  private readonly socket = join(this.dir, 'api');
+  private readonly dir = mkdtempSync(join(windows ? tmpdir() : '/tmp', 'hxscope-'));
+  private readonly socket = windows ? undefined : join(this.dir, 'api');
+  private localPort = 0;
+  private get forward() {
+    return this.socket ?? '127.0.0.1:' + this.localPort;
+  }
   private token = randomBytes(32).toString('hex');
   private child?: ChildProcessWithoutNullStreams;
   private diagnostics = '';
@@ -102,25 +120,27 @@ export class Connection {
     this.resources = paths.resources;
     this.progress = progress;
     const script = join(paths.resources, 'server.py');
+    if (windows && remote) this.localPort = randomInt(30000, 60000);
     const child = this.child = remote
-      ? spawn('/usr/bin/ssh', sshArgs(t, this.socket, port, paths.resources), {
-          env: { ...process.env, SSH_ASKPASS: join(paths.resources, 'askpass'), SSH_ASKPASS_REQUIRE: 'force' },
-        })
+      ? launchSSH(paths.resources, sshArgs(t, this.forward, port, paths.resources))
       : warm ?? startLocalPython(paths);
 
     child.stderr.on('data', chunk => { this.diagnostics = (this.diagnostics + chunk).slice(-1800); });
     child.stdin.on('error', () => {});
-    child.once('error', e => { this.diagnostics = e.message; });
+    child.once('error', e => {
+      this.diagnostics = remote && (e as NodeJS.ErrnoException).code === 'ENOENT'
+        ? 'OpenSSH Client is missing. Install it to use Remote SSH.' : e.message;
+    });
     child.once('close', () => {
       if (!this.stopped && this.child === child) {
         if (!this.ready && this.repairing) this.stop();
         else this.lost();
       }
     });
-    let waiting = remote && !attach;
+    let waiting = remote ? !attach : windows;
     const send = (data: unknown) => child.stdin.write(JSON.stringify(data) + '\n');
     const configure = () => send({
-      token: this.token, port, socket: remote ? undefined : this.socket,
+      token: this.token, port: remote ? port : 0, socket: remote ? undefined : this.socket,
       source: remote && !auto ? t.source.trim() : undefined,
       demo: !remote && t.demo ? paths.demo : undefined,
     });
@@ -187,6 +207,17 @@ export class Connection {
         send(readFileSync(script, 'utf8'));
         configure();
       }
+    } else if (windows && !remote) {
+      const lines = createInterface({ input: child.stdout });
+      lines.on('line', line => {
+        const match = /^HXSCOPE_LOCAL (\d+)$/.exec(line);
+        if (!match) return;
+        this.localPort = Number(match[1]);
+        waiting = false;
+        lines.close();
+        child.stdout.resume();
+      });
+      configure();
     } else {
       child.stdout.resume();
       if (!attach) configure();
@@ -244,7 +275,7 @@ export class Connection {
   private async reconnect() {
     const t = this.target;
     if (t.mode !== 'ssh') return;
-    const args = sshArgs({ ...t, backend: 'attach' }, this.socket, this.remotePort, this.resources);
+    const args = sshArgs({ ...t, backend: 'attach' }, this.forward, this.remotePort, this.resources);
     let refused = 0;
     for (let attempt = 1; !this.stopped; attempt++) {
       this.progress?.('Reconnecting to ' + t.host + '… (' + attempt + ')');
@@ -253,10 +284,8 @@ export class Connection {
       previous?.kill();
       await sleep(Math.min(1000 * 2 ** (attempt - 1), 15000), undefined, { signal: this.abort.signal });
       if (this.stopped) return;
-      rmSync(this.socket, { force: true });
-      const child = this.child = spawn('/usr/bin/ssh', args, {
-        env: { ...process.env, SSH_ASKPASS: join(this.resources, 'askpass'), SSH_ASKPASS_REQUIRE: 'force' },
-      });
+      if (this.socket) rmSync(this.socket, { force: true });
+      const child = this.child = launchSSH(this.resources, args);
       child.stdout.resume();
       this.diagnostics = '';
       child.stderr.on('data', chunk => { this.diagnostics = (this.diagnostics + chunk).slice(-1800); });
@@ -293,7 +322,7 @@ export class Connection {
       refused = /connect failed: .*?(?:connection refused|connect call failed|ECONNREFUSED)/i.test(this.diagnostics) ? refused + 1 : 0;
       if (refused >= 3 && t.backend === 'auto' && this.paths) {
         child.kill();
-        rmSync(this.socket, { force: true });
+        if (this.socket) rmSync(this.socket, { force: true });
         this.ready = false;
         this.diagnostics = '';
         this.token = randomBytes(32).toString('hex');
@@ -340,7 +369,8 @@ export class Connection {
     const project = input?.headers.get('x-hxscope-project');
     if (project) headers['x-hxscope-project'] = project;
     return new Promise((resolve, reject) => {
-      const req = request({ socketPath: this.socket, path, method: input?.method, headers, agent: false }, res => {
+      const endpoint = this.socket ? { socketPath: this.socket } : { host: '127.0.0.1', port: this.localPort };
+      const req = request({ ...endpoint, path, method: input?.method, headers, agent: false }, res => {
         const status = res.statusCode ?? 502;
         const empty = [204, 205, 304].includes(status) || input?.method === 'HEAD';
         if (empty) res.resume();
@@ -375,7 +405,8 @@ export class Connection {
         if (this.target.mode === 'ssh') child.kill();
         setTimeout(() => child.kill('SIGKILL'), 4000).unref();
       }
-      rmSync(this.dir, { recursive: true, force: true });
+      try { rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 }); }
+      catch { /* A cancelled transfer can still hold the archive open. */ }
     };
     if (shutdown) return shutdown.then(cleanup);
     cleanup();

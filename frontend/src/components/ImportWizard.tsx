@@ -346,7 +346,8 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                         mode: 'directory',
                         onSelect: ([dir]) => {
                           const safe = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
-                          setOutputDir(`${dir.replace(/\/$/, '')}/${safe}.hdxproj`);
+                          const sep = local && dir.includes('\\') ? '\\' : '/';
+                          setOutputDir(dir.replace(/[\\/]$/, '') + sep + safe + '.hdxproj');
                         },
                       })
                     }

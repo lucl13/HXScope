@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { commandKey, shortcut } from '../shortcuts';
 import { desktopSession } from '../api';
 
 const actions = [
@@ -30,7 +31,7 @@ export function Commands() {
   useEffect(() => {
     const off = window.hxscope?.onCommand?.(run);
     const key = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
+      if (!commandKey(e)) return;
       const id = ({ o: 'open', n: e.shiftKey ? 'window' : 'new', p: e.shiftKey ? 'palette' : '' } as Record<string,string>)[e.key.toLowerCase()];
       if (id) { e.preventDefault(); run(id); }
     };
@@ -63,7 +64,7 @@ export function Commands() {
       <div role="listbox" ref={list}>
         {rows.map(([id,label,keys],i) => <div role="option" key={id} aria-selected={row === i}
           className="recent-row" onMouseMove={() => setRow(i)} onClick={() => run(id)}>
-          <span>{label}</span><span style={{marginLeft:'auto'}}>{keys}</span>
+          <span>{label}</span><span style={{marginLeft:'auto'}}>{shortcut(keys)}</span>
         </div>)}
         {!rows.length && <div className="recent-empty">No matching commands</div>}
       </div>

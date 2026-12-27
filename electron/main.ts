@@ -2,12 +2,21 @@ import { sshAliases } from './hosts';
 import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from 'electron';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, normalize, resolve } from 'node:path';
+import { join, normalize, posix, resolve } from 'node:path';
 import { alreadyOpen, targetKey, type Target } from './target';
 import { restoreWindow, trackWindow } from './window-state';
-import { Connection, startLocalPython } from './connection';
+import { bundledPython, Connection, startLocalPython } from './connection';
 
 const home = 'hxscope://desktop/';
+if (app.isPackaged && process.platform !== 'darwin') {
+  if (!app.requestSingleInstanceLock()) app.exit();
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win?.isMinimized()) win.restore();
+    win?.show();
+    win?.focus();
+  });
+}
 protocol.registerSchemesAsPrivileged([{
   scheme: 'hxscope', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
 }]);
@@ -25,7 +34,7 @@ const workspaces = new Map<BrowserWindow, {
 
 function projectKey(target: Target, path?: string) {
   if (!path) return undefined;
-  if (target.mode === 'ssh') return JSON.stringify([target.host, target.sshPort, normalize(path)]);
+  if (target.mode === 'ssh') return JSON.stringify([target.host, target.sshPort, posix.normalize(path)]);
   try { return 'local:' + realpathSync.native(path); }
   catch { return 'local:' + normalize(path); }
 }
@@ -94,10 +103,15 @@ function createWindow() {
     ...bounds, minWidth: Math.min(1024, bounds.width), minHeight: Math.min(680, bounds.height), title: 'HXScope',
     show: false,
     backgroundColor: '#23272e',
-    ...(process.platform === 'darwin' && {
+    autoHideMenuBar: true,
+    ...(process.platform === 'darwin' ? {
       titleBarStyle: 'hidden' as const,
       titleBarOverlay: true,
       trafficLightPosition: { x: 16, y: 17 },
+    } : {
+      titleBarStyle: 'hidden' as const,
+      titleBarOverlay: { color: '#252a32', symbolColor: '#dce1e8', height: 46 },
+      icon: app.isPackaged && process.platform === 'linux' ? join(process.resourcesPath, '../hxscope.png') : undefined,
     }),
     webPreferences: {
       preload: join(__dirname, 'preload.js'), sandbox: true,
@@ -110,8 +124,8 @@ function createWindow() {
   const paths = {
     resources: base,
     cache: join(app.getPath('userData'), 'RuntimeCache'),
-    python: app.isPackaged ? join(base, 'python/bin/python3.12')
-      : process.env.HXSCOPE_PYTHON || join(repo, 'backend/.venv/bin/python'),
+    python: app.isPackaged ? bundledPython(base)
+      : process.env.HXSCOPE_PYTHON || join(repo, process.platform === 'win32' ? 'backend/.venv/Scripts/python.exe' : 'backend/.venv/bin/python'),
     source: app.isPackaged ? undefined : join(repo, 'backend'),
     demo: join(app.getPath('userData'), 'Demo.hdxproj'),
   };
@@ -332,7 +346,7 @@ function createWindow() {
     win.loadURL(home);
   });
   win.on('close', event => {
-    if (quitting || process.platform !== 'darwin') return;
+    if (quitting) return;
     if (current || pending || activities.has('hosts')) {
       event.preventDefault();
       closeWorkspace();
@@ -353,13 +367,14 @@ function command(action: string) {
 app.whenReady().then(() => {
   registerProtocol();
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { role: 'appMenu' },
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     { label: 'File', submenu: [
       { label: 'New Project…', accelerator: 'CmdOrCtrl+N', click: () => command('new') },
       { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => createWindow() },
       { label: 'Open Project…', accelerator: 'CmdOrCtrl+O', click: () => command('open') },
       { label: 'Open Recent…', accelerator: 'Control+R', click: () => command('recent') },
-      { type: 'separator' }, { role: 'close' },
+      { type: 'separator' }, { role: 'close', accelerator: 'CmdOrCtrl+W' },
+      ...(process.platform === 'darwin' ? [] : [{ role: 'quit' as const }]),
     ] },
     { role: 'editMenu' },
     { label: 'View', submenu: [

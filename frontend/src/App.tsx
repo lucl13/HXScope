@@ -2142,7 +2142,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       {exportModalVisible && (
         <div className="modal-backdrop" onClick={() => setExportModalVisible(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Export HXMS v1.0{hostLabel && ' · Download to this Mac'}</h3>
+            <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Export HXMS v1.0{hostLabel && ' · Download locally'}</h3>
             <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
               HXMS excludes rejected references and timepoints. CSV includes all measurements.
             </p>

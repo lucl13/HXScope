@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+base=$(dirname "$0")
+export TCL_LIBRARY="$base/python/lib/tcl8.6"
+export TK_LIBRARY="$base/python/lib/tk8.6"
+exec "$base/python/bin/python3.12" -I -B "$base/askpass.py" "$1"

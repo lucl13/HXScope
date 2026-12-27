@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { shortcut } from '../shortcuts';
 import { History, Redo2, X } from 'lucide-react';
 import { listTasks, type Task, desktopSession, projectHistory, type ReviewLog } from '../api';
 import { targetKey } from '../../../electron/target';
@@ -117,7 +118,7 @@ export function WorkspaceBar({ project, move, open, review }: {
       <span>{project.reviewed_count || 0} / {project.peptides?.length} reviewed</span>
       <span className={status === 'Save failed' ? 'save-error' : ''} role="status">{status}</span>
       <button onClick={() => setShow(true)}><History size={13}/> History</button>
-      <button disabled={!redo} onClick={() => move('redo')} title="Redo (⌘⇧Z)"><Redo2 size={13}/> Redo</button>
+      <button disabled={!redo} onClick={() => move('redo')} title={`Redo (${shortcut('⇧⌘Z')})`}><Redo2 size={13}/> Redo</button>
     </>}
     <span style={{ flex: 1 }}/>
     {restored && <button onClick={() => setRestored(false)}>Session restarted · Check pending edits and jobs ×</button>}
