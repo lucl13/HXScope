@@ -540,11 +540,31 @@ kbd {
   margin-top: 16px;
   max-width: 360px;
 }
-.gs-links {
+.app-downloads {
   display: flex;
-  align-items: center;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 20px;
+}
+.app-downloads a {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 12px;
+}
+.app-downloads a span {
+  color: var(--fg-muted);
+  font-size: 10px;
+}
+.app-downloads a:hover,
+.app-downloads a:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .text-link {
   display: inline-flex;

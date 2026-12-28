@@ -7,8 +7,6 @@ import {
   type StaticDemoBundle,
 } from "./staticDemoBackend";
 
-const STATIC_API_PREFIX = "/__hxscope_static__";
-
 function triggerDownload(filename: string, content: string, mime: string): void {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -51,11 +49,10 @@ function LiveDemo() {
       const anchor = target?.closest("a") as HTMLAnchorElement | null;
       if (!anchor) return;
       const href = anchor.getAttribute("href") || "";
-      if (!href.startsWith(`${STATIC_API_PREFIX}/api/export/`)) return;
+      if (!href.startsWith("/api/export/")) return;
       event.preventDefault();
       event.stopPropagation();
-      const rel = href.slice(STATIC_API_PREFIX.length);
-      const [pathPart, queryPart = ""] = rel.split("?");
+      const [pathPart, queryPart = ""] = href.split("?");
       if (pathPart === "/api/export/csv") {
         const res = backend.exportCsv();
         triggerDownload(res.filename, res.content, res.mime);
@@ -81,7 +78,7 @@ function LiveDemo() {
 
         backend = new StaticDemoBackend(bundle, showNotice);
 
-        window.hxscope = { backendBaseUrl: STATIC_API_PREFIX };
+        // Browser API calls use /api/*; window.hxscope is reserved for Electron.
         window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
           const urlStr =
             typeof input === "string"
@@ -94,14 +91,16 @@ function LiveDemo() {
           try {
             if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
               const parsed = new URL(urlStr);
+              if (parsed.origin !== window.location.origin) {
+                return originalFetch(input, init);
+              }
               pathname = `${parsed.pathname}${parsed.search}`;
             }
           } catch {
             // Keep raw string
           }
 
-          if (pathname.startsWith(STATIC_API_PREFIX) && backend) {
-            const apiPath = pathname.slice(STATIC_API_PREFIX.length);
+          if (pathname.startsWith("/api/") && backend) {
             const method = (init?.method || "GET").toUpperCase();
             let parsedBody: Record<string, unknown> | undefined;
             if (typeof init?.body === "string" && init.body.trim()) {
@@ -111,7 +110,7 @@ function LiveDemo() {
                 parsedBody = undefined;
               }
             }
-            const res = await backend.handleRequest(apiPath, method, parsedBody);
+            const res = await backend.handleRequest(pathname, method, parsedBody);
             return new Response(JSON.stringify(res.data), {
               status: res.status,
               headers: { "Content-Type": "application/json" },

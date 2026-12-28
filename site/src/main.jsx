@@ -13,7 +13,6 @@ import {
   FileCode2,
   Keyboard,
   Sparkles,
-  BookOpen,
   Menu,
   X,
   Command,
@@ -144,7 +143,7 @@ const faqs = [
   ],
   [
     "What is the difference between the preview and the full demo?",
-    "The homepage preview is a concise snapshot of a synthetic Apo and Bound comparison across three timepoints. Opening the full demo launches the full HXScope workspace directly in your browser on a curated 16-peptide Bruker Q-TOF GR1 dataset — with Uptake Grid, precomputed PFNet overlays, interactive peak masking, QC, review tracking, and CSV/HXMS/PNG export. Install locally via pip for live RT window re-deconvolution from raw MS1 profiles.",
+    "The homepage preview shows a synthetic Apo and Bound comparison. The browser demo opens a curated 16-peptide GR1 dataset with interactive masking, envelope fitting, and precomputed PFNet overlays. Install the desktop app or Python package to analyze your own data and recalculate spectra as you adjust RT windows.",
   ],
   [
     "Which mass spectrometry formats are supported?",
@@ -345,45 +344,36 @@ function App() {
               03 <span>QUICK START</span>
             </div>
             <h2>
-              Install with pip.
+              Download the app.
               <br />
-              <span>Open in seconds.</span>
+              <span>Or use the terminal.</span>
             </h2>
             <p>
-              Requires Python 3.11 or later. Launch locally in your browser, or
-              explore the curated GR1 demo online first.
+              Work locally or connect to a server over SSH.
+              The desktop app includes Python and the analysis tools.
             </p>
-            <div className="gs-links">
+            <div className="app-downloads" aria-label="Download HXScope desktop">
               <a
-                className="text-link"
-                href="./guide.md"
-                target="_blank"
-                rel="noreferrer"
+                href="https://github.com/lucl13/HXScope/releases/download/desktop-0.1.1/HXScope-0.1.1-arm64.dmg"
               >
-                <BookOpen size={15} /> Setup guide <ArrowUpRight size={13} />
+                macOS <span>Apple Silicon</span>
               </a>
               <a
-                className="text-link muted-link"
-                href="https://github.com/lucl13/HXScope"
-                target="_blank"
-                rel="noreferrer"
+                href="https://github.com/lucl13/HXScope/releases/download/desktop-0.1.1/HXScope-0.1.1-x64-Setup.exe"
               >
-                GitHub <ArrowUpRight size={13} />
+                Windows <span>x64</span>
               </a>
               <a
-                className="text-link muted-link"
-                href="./demo.html"
-                target="_blank"
-                rel="noreferrer"
+                href="https://github.com/lucl13/HXScope/releases/download/desktop-0.1.1/HXScope-0.1.1-x86_64.AppImage"
               >
-                Live demo <ArrowUpRight size={13} />
+                Linux <span>x64</span>
               </a>
             </div>
           </div>
           <div className="terminal">
             <div className="terminal-head">
               <span>
-                <Command size={13} /> QUICK START
+                <Command size={13} /> COMMAND LINE
               </span>
               <CopyButton text={quickStartCommands} label="Copy" />
             </div>
@@ -429,9 +419,6 @@ function App() {
           </a>
           <a href="./demo.html" target="_blank" rel="noreferrer">
             Live Demo <ArrowUpRight size={12} />
-          </a>
-          <a href="./guide.md" target="_blank" rel="noreferrer">
-            Setup Guide <ArrowUpRight size={12} />
           </a>
         </div>
         <span className="copyright">© {new Date().getFullYear()} HXScope</span>
