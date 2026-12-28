@@ -37,3 +37,10 @@ export function projectParts(path: string) {
     parent: path.slice(0, Math.max(root, split)),
   };
 }
+
+export type UpdateState =
+  | { phase: 'idle' | 'checking' | 'current' | 'ready' | 'installing' | 'error' }
+  | { phase: 'available'; version: string; prerelease: boolean }
+  | { phase: 'downloading'; percent: number };
+
+export type UpdateAction = 'check' | 'update' | 'later' | 'releases';

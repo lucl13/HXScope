@@ -1,10 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopSession, Target } from './target';
+import type { DesktopSession, Target, UpdateAction, UpdateState } from './target';
 
 if (location.href === 'hxscope://desktop/') {
   const initial: DesktopSession = ipcRenderer.sendSync('hxscope:info');
   contextBridge.exposeInMainWorld('hxscope', {
     initial,
+    update: (action: UpdateAction) => ipcRenderer.send('hxscope:update', action),
+    onUpdate: (callback: (state: UpdateState) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, state: UpdateState) => callback(state);
+      ipcRenderer.on('hxscope:update-state', handler);
+      ipcRenderer.send('hxscope:update', 'status');
+      return () => ipcRenderer.removeListener('hxscope:update-state', handler);
+    },
     onSession: (callback: (session: DesktopSession) => void) => {
       const handler = (_: Electron.IpcRendererEvent, session: DesktopSession) => callback(session);
       ipcRenderer.on('hxscope:session', handler);

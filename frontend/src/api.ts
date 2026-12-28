@@ -1,4 +1,4 @@
-import type { DesktopSession, Target } from '../../electron/target';
+import type { DesktopSession, Target, UpdateAction, UpdateState } from '../../electron/target';
 import type {
   BrowseDirectoryResponse,
   BuildJobStatus,
@@ -17,6 +17,8 @@ declare global {
   interface Window {
     hxscope?: {
       initial: DesktopSession;
+      update?: (action: UpdateAction) => void;
+      onUpdate?: (callback: (state: UpdateState) => void) => () => void;
       onSession: (callback: (session: DesktopSession) => void) => () => void;
       newWindow?: () => void;
       onCommand?: (callback: (action: string) => void) => () => void;

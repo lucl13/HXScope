@@ -10,6 +10,14 @@ HXScope includes Python and the HX-MS analysis dependencies. PFNet is optional.
 
 Linux requires a graphical desktop, glibc and the standard Electron desktop libraries. If FUSE is unavailable, launch with `--appimage-extract-and-run`. Remote SSH uses the system OpenSSH client. On Linux, keep `tar` and `curl` available. Windows uses the OpenSSH Client feature.
 
+## Updates
+
+HXScope checks GitHub Releases at startup and every six hours, including desktop pre-releases. Choose **Update** to download and verify the installer. HXScope restarts when all workspaces are closed. **Later** dismisses this version until the next launch. Use **Check for Updates…** in the Command Palette, the HXScope menu on macOS or Help on Windows and Linux. Set `HXSCOPE_NO_UPDATE_CHECK=1` to disable automatic checks.
+
+Run the installed app from a writable location. On macOS, copy HXScope out of the DMG first. On Linux, run the executable AppImage directly. Updating the app does not change a separately installed CLI. Automatic SSH sessions deploy the matching backend on the next connection.
+
+For releases, use a higher three-part desktop version and a `desktop-X.Y.Z` or `vX.Y.Z` tag. Keep the generated asset names and GitHub SHA-256 digests. Only matching platform installers are offered. A wheel-only release is ignored.
+
 ## Open Recent
 
 Choose **Open Recent** on Welcome or **File → Open Recent…** anywhere in a workspace. Press **Control+R** to search up to 50 projects by name, path, or SSH host. Use the arrow keys and Return to open a project. Press Escape to dismiss the picker. The × removes only the history entry. Recent projects stay on this computer and sync across open windows. Cancel while a project loads to keep the current workspace. Older external servers may switch directly without a cancellable loading phase. Temporary HXMS conversions are excluded.

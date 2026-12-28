@@ -8,6 +8,7 @@ const actions = [
   ['ssh', 'Connect to Host…', ''], ['demo', 'Explore the demo', ''],
   ['tasks', 'Background Tasks', ''], ['history', 'Edit History', ''],
   ['undo', 'Undo', '⌘Z'], ['redo', 'Redo', '⇧⌘Z'],
+  ['updates', 'Check for Updates…', ''],
   ['grid', 'Toggle Uptake Grid', 'G'], ['close', 'Close Workspace', '⌘W'],
 ];
 
@@ -25,6 +26,7 @@ export function Commands() {
       setQuery(''); setRow(0); setShown(true); return;
     }
     setShown(false);
+    if (id === 'updates') return bridge.update?.('check');
     if (id === 'close') return bridge.disconnect?.();
     window.setTimeout(() => window.dispatchEvent(new Event('hxscope-' + id)), 0);
   };

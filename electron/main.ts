@@ -1,5 +1,9 @@
+import { UpdateController } from './update-controller';
+import { cleanWindowsInstaller } from './install';
+import { releases } from './updates';
+import type { UpdateAction } from './target';
 import { sshAliases } from './hosts';
-import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, Menu, MenuItem, protocol, session, shell } from 'electron';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, normalize, posix, resolve } from 'node:path';
@@ -25,12 +29,29 @@ let quitting = false;
 const workspaces = new Map<BrowserWindow, {
   connection: () => Connection | undefined;
   busy: () => boolean;
+  idle: () => boolean;
   opening: () => string | undefined;
   connecting: () => Connection | undefined;
   openProject: (conn: Connection, req: Request) => Promise<Response>;
   confirm: () => boolean;
   stop: () => Promise<void> | undefined;
 }>();
+
+const updates = new UpdateController(
+  app.getVersion(),
+  state => {
+    for (const win of workspaces.keys()) {
+      if (!win.isDestroyed()) win.webContents.send('hxscope:update-state', state);
+    }
+  },
+  () => !quitting && [...workspaces.values()].every(w => w.idle()),
+  () => app.quit(),
+);
+
+function checkUpdates() {
+  if (!BrowserWindow.getAllWindows().length) createWindow();
+  void updates.check(true);
+}
 
 function projectKey(target: Target, path?: string) {
   if (!path) return undefined;
@@ -157,6 +178,7 @@ function createWindow() {
     if (pending && pending.connection !== current) pending.connection.stop();
     const shutdown = current?.stop();
     pending = current = undefined;
+    setImmediate(() => void updates.resume());
     return shutdown;
   }
 
@@ -180,6 +202,14 @@ function createWindow() {
   };
   warmLocal();
 
+  ipcMain.on('hxscope:update', (event, action: UpdateAction | 'status') => {
+    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== home) return;
+    if (action === 'status') win.webContents.send('hxscope:update-state', updates.state);
+    if (action === 'check') checkUpdates();
+    if (action === 'later') updates.later();
+    if (action === 'update' && app.isPackaged) void updates.update();
+    if (action === 'releases') void shell.openExternal(releases);
+  });
   ipcMain.on('hxscope:info', event => {
     if (pending) disconnect();
     warmLocal();
@@ -191,10 +221,11 @@ function createWindow() {
   ipcMain.on('hxscope:activity', (event, id, name: string, active: boolean) => {
     if (event.sender !== win.webContents || id !== current?.id) return;
     if (active) activities.add(name);
-    else activities.delete(name);
+    else { activities.delete(name); void updates.resume(); }
   });
   ipcMain.handle('hxscope:aliases', () => sshAliases());
   ipcMain.handle('hxscope:connect', async (_, target: Target, project?: string) => {
+    if (quitting || updates.state.phase === 'installing') return 'Restarting HXScope.';
     if (pending || opening) return 'A connection is already in progress.';
     if (current && !project) return 'Disconnect the current session first.';
     if (current && activities.size) return 'Wait for the current task to finish.';
@@ -269,6 +300,7 @@ function createWindow() {
       if (pending === attempt) {
         pending = undefined;
         opening = undefined;
+        void updates.resume();
       }
     }
   });
@@ -279,6 +311,7 @@ function createWindow() {
     pending = undefined;
     opening = undefined;
     warmLocal();
+    void updates.resume();
     return true;
   });
   ipcMain.on('hxscope:disconnect', closeWorkspace);
@@ -317,6 +350,7 @@ function createWindow() {
         if (current === conn) opening = undefined;
       }
     },
+    idle: () => !current && !pending && !opening && !activities.size,
     busy: () => activities.has('build') || activities.has('save') || activities.has('pfnet'),
     confirm: () => confirmClose('Quit HXScope'),
     stop: disconnect,
@@ -366,7 +400,9 @@ function command(action: string) {
 
 app.whenReady().then(() => {
   registerProtocol();
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
+  if (app.isPackaged) void cleanWindowsInstaller().catch(() => {});
+  const updateItem = { label: 'Check for Updates…', click: checkUpdates };
+  const menu = Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     { label: 'File', submenu: [
       { label: 'New Project…', accelerator: 'CmdOrCtrl+N', click: () => command('new') },
@@ -382,9 +418,16 @@ app.whenReady().then(() => {
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' }] },
     { role: 'windowMenu' },
-  ]));
+    ...(process.platform === 'darwin' ? [] : [{ role: 'help' as const, submenu: [updateItem] }]),
+  ]);
+  if (process.platform === 'darwin') menu.items[0].submenu?.insert(1, new MenuItem(updateItem));
+  Menu.setApplicationMenu(menu);
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
   createWindow();
+  if (app.isPackaged && process.env.HXSCOPE_NO_UPDATE_CHECK !== '1') {
+    void updates.check();
+    setInterval(() => void updates.check(), 6 * 60 * 60 * 1000).unref();
+  }
   app.on('activate', () => {
     if (quitting) return;
     const win = BrowserWindow.getAllWindows()[0];
@@ -400,7 +443,7 @@ app.on('before-quit', event => {
     return;
   }
   quitting = true;
-  const stops = windows.map(w => w.stop()).filter(Boolean);
+  const stops = [...windows.map(w => w.stop()), updates.close()].filter(Boolean);
   if (stops.length) {
     event.preventDefault();
     void Promise.allSettled(stops).then(() => app.quit());

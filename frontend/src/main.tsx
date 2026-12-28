@@ -5,6 +5,7 @@ import './styles.css';
 import App from './App';
 import { desktopSession, setDesktopSession } from './api';
 import { ProjectPicker } from './components/Recent';
+import { UpdateNotice } from './components/UpdateNotice';
 import { Commands } from './components/Commands';
 import { DesktopStart } from './components/Desktop';
 
@@ -18,6 +19,7 @@ function render() {
   root.render(
     <React.StrictMode>
       {bridge && !desktopSession.target ? <DesktopStart key={revision} /> : <App key={revision} initialProject={initialProject} />}
+      {bridge && <UpdateNotice/>}
       {bridge && <Commands key={'command-' + revision}/>}
       {bridge && <ProjectPicker key={'recent-' + revision}/>}
     </React.StrictMode>,
