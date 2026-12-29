@@ -12,7 +12,7 @@ export type Remote = {
 
 export type Target = { mode: 'local'; demo: boolean } | Remote;
 
-export type DesktopSession = { target?: Target; id?: string; error?: string; restored?: boolean; summary?: unknown };
+export type DesktopSession = { dropping?: boolean; target?: Target; id?: string; error?: string; restored?: boolean; summary?: unknown };
 
 export function parseAddress(input: string) {
   const match = /^(?:ssh\s+(?:-p\s*(\d+)\s+)?)?([^\s:]+)(?::(\d+))?$/.exec(input.trim());

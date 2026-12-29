@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { History, LoaderCircle, Pin, PinOff, X } from 'lucide-react';
 import { alreadyOpen, projectParts, targetKey, type Target } from '../../../electron/target';
-import { shortcut } from '../shortcuts';
+import { shortcut, usePreferences } from '../shortcuts';
 import { desktopSession } from '../api';
 
 const key = 'hxscope.projects.recent';
@@ -69,9 +69,10 @@ export function WelcomeRecent() {
 }
 
 export function RecentButton({ welcome = false }: { welcome?: boolean }) {
+  const recentKey = shortcut(usePreferences().keys.recent);
   return <button className={welcome ? 'launch-action' : 'btn-ghost'} aria-label="Open Recent"
-    title={`Open Recent (${shortcut('⌃R')})`} onClick={() => window.dispatchEvent(new Event('hxscope-recent'))}>
-    <History size={welcome ? 19 : 14}/><span>Open Recent</span>{welcome && <small>{shortcut('⌃R')}</small>}
+    title={`Open Recent (${recentKey})`} onClick={() => window.dispatchEvent(new Event('hxscope-recent'))}>
+    <History size={welcome ? 19 : 14}/><span>Open Recent</span>{welcome && <small>{recentKey}</small>}
   </button>;
 }
 
@@ -103,12 +104,6 @@ export function ProjectPicker() {
       setQuery('');
       setError('');
     };
-    const shortcut = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key.toLowerCase() === 'r') {
-        e.preventDefault();
-        show();
-      }
-    };
     const quick = (event: Event) => {
       setQuery(''); setSelected(undefined); setItems(read());
       void choose((event as CustomEvent<Item>).detail);
@@ -119,12 +114,10 @@ export function ProjectPicker() {
       else if (opening.current) setBusy(message);
     });
     window.addEventListener('hxscope-recent', show);
-    window.addEventListener('keydown', shortcut);
     return () => {
       window.removeEventListener('open-recent-item', quick);
       progress?.();
       window.removeEventListener('hxscope-recent', show);
-      window.removeEventListener('keydown', shortcut);
     };
   }, [bridge]);
 

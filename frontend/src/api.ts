@@ -1,3 +1,4 @@
+import type { Preferences, Patch } from '../../electron/preferences';
 import type { DesktopSession, Target, UpdateAction, UpdateState } from '../../electron/target';
 import type {
   BrowseDirectoryResponse,
@@ -17,6 +18,11 @@ declare global {
   interface Window {
     hxscope?: {
       initial: DesktopSession;
+      drop: (file: File) => Promise<string | null>;
+      preferences: Preferences;
+      recording: (active: boolean) => void;
+      savePreferences: (patch: Patch) => Promise<void>;
+      onPreferences: (callback: (prefs: Preferences) => void) => () => void;
       update?: (action: UpdateAction) => void;
       onUpdate?: (callback: (state: UpdateState) => void) => () => void;
       onSession: (callback: (session: DesktopSession) => void) => () => void;

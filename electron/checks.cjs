@@ -829,3 +829,30 @@ test('AppImage updates preserve the path and roll back a failed replacement', { 
     assert.equal(readFileSync(target, 'utf8'), stage === 'working' ? next : original);
   }
 });
+
+test('desktop preferences preserve platform defaults and reject conflicting bindings', () => {
+  const { defaults, applyPreferences } = require('./dist/preferences');
+  for (const mac of [true, false]) {
+    const prefs = defaults(mac);
+    assert.equal(prefs.keys.settings, mac ? 'Command+,' : 'Control+,');
+    assert.equal(prefs.keys.recent, 'Control+R');
+    const updated = applyPreferences(prefs, { keys: { grid: 'B' }, ppmTolerance: 17, autoCheck: false }, mac);
+    assert.equal(updated.keys.grid, 'B');
+    assert.equal(updated.keys.review, 'V');
+    assert.equal(prefs.ppmTolerance, 10);
+    assert.deepEqual(applyPreferences(defaults(mac), JSON.parse(JSON.stringify(updated)), mac), updated);
+    for (const patch of [
+      { keys: { grid: 'J' } }, { keys: { recent: 'B' } }, { keys: { grid: 'Bad+Key' } },
+      { d2oFraction: 1.1 }, { ntermFastExchange: 1.2 }, { refRtWindow: 0 },
+      { ppmTolerance: null }, { fit: 'missing' }, { sshTimeout: -1 }, { autoCheck: 'false' },
+    ]) assert.throws(() => applyPreferences(prefs, patch, mac));
+  }
+});
+
+test('SSH timeout applies to managed sessions and existing servers', () => {
+  for (const backend of ['custom', 'attach']) {
+    const args = sshArgs({ ...remote, backend }, '/tmp/api', 8765, __dirname, 23);
+    assert.ok(args.includes('ConnectTimeout=23'));
+    assert.ok(!args.includes('ConnectTimeout=15'));
+  }
+});
