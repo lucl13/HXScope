@@ -65,7 +65,7 @@ HXScope asks for confirmation during a project build, HXMS import or PFNet predi
 
 Choose **Explore the demo** for a synthetic six-peptide HX-MS project. Press **G** to switch between the Uptake Grid and peptide review. The demo keeps your edits in `Demo.hdxproj` in the local HXScope profile.
 
-Choose **Local** to work with your own data. **New** imports a peptide table and mzML or mzXML runs. **Open** selects an existing `.hdxproj` directory. **Load HXMS** converts an HXMS file to a project. Choose a fresh output path for a persistent conversion. The default conversion uses private temporary storage for the current user. New projects are built in a hidden staging directory and moved into place on success. A failed build can be retried at the same destination.
+Choose **Local** to work with your own data. **New** imports a peptide table and `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d`, or Agilent `.d` runs. **Open** selects an existing `.hdxproj` directory. **Load HXMS** converts an HXMS file to a project. Choose a fresh output path for a persistent conversion. The default conversion uses private temporary storage for the current user. New projects are built in a hidden staging directory and moved into place on success. A failed build can be retried at the same destination.
 
 ## HXMS export
 

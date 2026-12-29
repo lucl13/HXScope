@@ -13,7 +13,8 @@ from pandas import DataFrame
 from openpyxl import load_workbook
 from psims.controlled_vocabulary import obo_cache
 from lxml.etree import parse
-from pyteomics.mzml import MzML'
+from pyteomics.mzml import MzML
+import opentfraw, opentimstdf, openaraw'
 if [ ! -x "$runtime/bin/python3.12" ] || ! "$runtime/bin/python3.12" -I -B -c "$probe" </dev/null 2>/dev/null; then
     tmp=$(mktemp -d "$root/.setup.XXXXXXXX")
     trap 'rm -r "$tmp"' EXIT

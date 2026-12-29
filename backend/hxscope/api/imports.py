@@ -20,6 +20,12 @@ from hxscope.io.peptide_list import (
     RTUnit,
     preview_peptide_list,
 )
+from hxscope.io.vendor_readers import (
+    check_ms_path_readable,
+    detect_ms_format,
+    is_ms_bundle_dir,
+    ms_path_size_bytes,
+)
 from hxscope.models import AnalysisConfig, FileRole, FitMode
 from hxscope.pipeline import InputFileEntry, build_project
 
@@ -184,6 +190,7 @@ def guess_ms_file_metadata(path_str: str) -> dict:
     elif "wt" in low:
         state = "WT"
 
+    fmt = detect_ms_format(p) if p.exists() else None
     return {
         "path": str(p),
         "name": p.name,
@@ -192,6 +199,7 @@ def guess_ms_file_metadata(path_str: str) -> dict:
         "timepoint_sec": timepoint_sec,
         "replicate": rep,
         "reference_group": ref_group,
+        "format_label": fmt.label if fmt and fmt.format_id != "unknown" else None,
     }
 
 
@@ -266,23 +274,40 @@ def build_import_router() -> APIRouter:
                 continue
             try:
                 if entry.is_dir():
-                    dirs.append(
-                        {
-                            "name": entry.name,
-                            "path": str(entry),
-                            "is_project": (entry / "project.sqlite").exists(),
-                        }
-                    )
+                    if is_ms_bundle_dir(entry) and ext_filter and entry.suffix.lower() in ext_filter:
+                        fmt = detect_ms_format(entry)
+                        size_mb = ms_path_size_bytes(entry) / (1024 * 1024)
+                        files.append(
+                            {
+                                "name": entry.name,
+                                "path": str(entry),
+                                "ext": entry.suffix.lower(),
+                                "size_mb": round(size_mb, 2),
+                                "is_bundle": True,
+                                "format_label": fmt.label,
+                            }
+                        )
+                    else:
+                        dirs.append(
+                            {
+                                "name": entry.name,
+                                "path": str(entry),
+                                "is_project": (entry / "project.sqlite").exists(),
+                            }
+                        )
                 elif entry.is_file():
                     if ext_filter and entry.suffix.lower() not in ext_filter:
                         continue
                     size_mb = entry.stat().st_size / (1024 * 1024)
+                    fmt = detect_ms_format(entry)
                     files.append(
                         {
                             "name": entry.name,
                             "path": str(entry),
                             "ext": entry.suffix.lower(),
                             "size_mb": round(size_mb, 2),
+                            "is_bundle": False,
+                            "format_label": fmt.label if fmt.supported else None,
                         }
                     )
             except OSError:
@@ -304,19 +329,21 @@ def build_import_router() -> APIRouter:
     @router.post("/import/build")
     def start_project_build(payload: BuildProjectRequest, request: Request) -> dict:
         if not payload.files:
-            raise HTTPException(status_code=400, detail="At least one .mzXML or .mzML file is required.")
+            raise HTTPException(
+                status_code=400,
+                detail="At least one MS acquisition (.mzML, .mzXML, .raw, or .d) is required.",
+            )
         pep_path = Path(payload.peptide_list_path).expanduser()
         if not pep_path.is_file():
             raise HTTPException(status_code=404, detail=f"Peptide list not found: {pep_path}")
         for f in payload.files:
             fp = Path(f.path).expanduser()
-            if not fp.is_file():
-                raise HTTPException(status_code=404, detail=f"MS file not found: {fp}")
-            if fp.suffix.lower() not in {".mzxml", ".mzml"}:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Unsupported MS format {fp.suffix!r} for {fp.name}; only .mzXML and .mzML are supported.",
-                )
+            try:
+                check_ms_path_readable(fp)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         fasta_p = Path(payload.fasta_path).expanduser() if payload.fasta_path else None
         if fasta_p is not None and not fasta_p.is_file():

@@ -29,6 +29,6 @@ The [desktop updater](electron/README.md#updates) checks GitHub Releases separat
 
 ## Use your own data
 
-Choose **New** to import a peptide list and `.mzML` or `.mzXML` files, or **Load HXMS** to review an existing `.hxms` file. Export curated envelopes and uptake values as HXMS, or save uptake values as CSV.
+Choose **New** to import a peptide list and `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d` (`analysis.tdf` natively; `analysis.baf` on Linux/Windows via `pyBaf2Sql` or `msconvert`), or Agilent `.d` runs, or **Load HXMS** to review an existing `.hxms` file. Export curated envelopes and uptake values as HXMS, or save uptake values as CSV.
 
 [MIT License](LICENSE)

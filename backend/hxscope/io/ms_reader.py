@@ -1,4 +1,4 @@
-"""Unified streaming & indexed fast-path reader for .mzXML and .mzML mass spectrometry files."""
+"""Unified streaming & indexed fast-path reader for .mzXML, .mzML, .raw, and .d files."""
 
 from __future__ import annotations
 
@@ -294,17 +294,58 @@ def iter_scans(
     load_arrays_for_ms2: bool = False,
     rt_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
-    """Stream scans from a .mzXML or .mzML file in acquisition order.
+    """Stream scans from a .mzXML, .mzML, Thermo .raw, Bruker .d, or Agilent .d acquisition.
 
     Uses an O(1) indexed fast-path for ProteoWizard `.mzXML` files with `<indexOffset>`,
     skipping MS2 peak payloads and out-of-window scans with zero disk decompression.
     """
+    from hxscope.io.vendor_readers import (
+        detect_ms_format,
+        iter_agilent_d_scans,
+        iter_bruker_baf_scans,
+        iter_bruker_tdf_scans,
+        iter_thermo_raw_scans,
+    )
+
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"MS file not found: {p}")
 
-    suffix = p.suffix.lower()
-    if suffix == ".mzxml":
+    info = detect_ms_format(p)
+    if info.format_id == "thermo_raw":
+        yield from iter_thermo_raw_scans(
+            p,
+            ms_levels=ms_levels,
+            load_arrays_for_ms2=load_arrays_for_ms2,
+            rt_bounds=rt_bounds,
+        )
+        return
+    if info.format_id == "bruker_tdf":
+        yield from iter_bruker_tdf_scans(
+            p,
+            ms_levels=ms_levels,
+            load_arrays_for_ms2=load_arrays_for_ms2,
+            rt_bounds=rt_bounds,
+        )
+        return
+    if info.format_id == "bruker_baf":
+        yield from iter_bruker_baf_scans(
+            p,
+            ms_levels=ms_levels,
+            load_arrays_for_ms2=load_arrays_for_ms2,
+            rt_bounds=rt_bounds,
+        )
+        return
+    if info.format_id == "agilent_d":
+        yield from iter_agilent_d_scans(
+            p,
+            ms_levels=ms_levels,
+            load_arrays_for_ms2=load_arrays_for_ms2,
+            rt_bounds=rt_bounds,
+        )
+        return
+
+    if info.format_id == "mzxml":
         offsets = _read_mzxml_scan_index(p)
         if offsets is not None:
             yield from _iter_mzxml_indexed(
@@ -319,14 +360,15 @@ def iter_scans(
 
         reader_cm = mzxml.read(str(p), use_index=False)
         is_mzml = False
-    elif suffix == ".mzml":
+    elif info.format_id == "mzml":
         from pyteomics import mzml
 
         reader_cm = mzml.MzML(str(p), use_index=False, cv=_ms_vocabulary())
         is_mzml = True
     else:
         raise ValueError(
-            f"Unsupported MS file format {p.suffix!r}; only .mzXML and .mzML are supported."
+            f"Unsupported MS format {p.suffix!r} for {p.name}; "
+            "supported formats are .mzML, .mzXML, Thermo .raw, Bruker .d, and Agilent .d."
         )
 
     level_set = set(ms_levels)
@@ -426,10 +468,12 @@ def inspect_ms_file(path: str | Path) -> MSFileSummary:
     if ms1_count + ms2_count == 0:
         rt_min, rt_max = 0.0, 0.0
 
+    from hxscope.io.vendor_readers import detect_ms_format
+
     is_cent = sum(centroid_votes) >= (len(centroid_votes) / 2.0) if centroid_votes else True
     return MSFileSummary(
         path=str(p.resolve()),
-        format=p.suffix.lower().lstrip("."),
+        format=detect_ms_format(p).format_id,
         ms1_count=ms1_count,
         ms2_count=ms2_count,
         rt_min_start=rt_min,

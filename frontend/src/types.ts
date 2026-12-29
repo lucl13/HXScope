@@ -321,7 +321,14 @@ export interface BrowseDirectoryResponse {
   current_dir: string;
   parent_dir: string | null;
   directories: Array<{ name: string; path: string; is_project: boolean }>;
-  files: Array<{ name: string; path: string; ext: string; size_mb: number }>;
+  files: Array<{
+    name: string;
+    path: string;
+    ext: string;
+    size_mb: number;
+    is_bundle?: boolean;
+    format_label?: string | null;
+  }>;
 }
 
 export interface WizardMSFileItem {
@@ -332,6 +339,7 @@ export interface WizardMSFileItem {
   timepoint_sec: number;
   replicate: number;
   reference_group: string;
+  format_label?: string | null;
 }
 
 export interface BuildJobStatus {

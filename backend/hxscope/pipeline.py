@@ -17,6 +17,7 @@ from hxscope.io.peptide_list import (
     PeptideImportReport,
     load_peptide_list,
 )
+from hxscope.io.vendor_readers import ms_path_size_bytes
 from hxscope.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult
 from hxscope.storage.project_db import ProjectDB
 from hxscope.storage.slice_store import SliceStore
@@ -310,7 +311,7 @@ def build_project(
         # 3. Process Deuterated Timepoint samples (parallel via spawn when large files & max_workers > 1)
         n_deut_workers = min(max(1, max_workers), max(1, len(deut_inputs)))
         deut_total_bytes = sum(
-            Path(entry.path).stat().st_size for _, entry in deut_inputs if Path(entry.path).exists()
+            ms_path_size_bytes(Path(entry.path)) for _, entry in deut_inputs if Path(entry.path).exists()
         )
         use_parallel = n_deut_workers > 1 and len(deut_inputs) > 1 and deut_total_bytes >= 20 * 1024 * 1024
         if use_parallel:

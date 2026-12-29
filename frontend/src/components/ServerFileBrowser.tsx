@@ -212,8 +212,13 @@ export const ServerFileBrowser: React.FC<ServerFileBrowserProps> = ({
                       onDoubleClick={() => mode === 'file' && onSelect([f.path])}
                     >
                       <div className="browser-row-main">
-                        <FileText size={14} style={{ color: 'var(--fg-muted)' }} />
+                        {f.is_bundle ? (
+                          <Folder size={14} style={{ color: 'var(--accent)' }} />
+                        ) : (
+                          <FileText size={14} style={{ color: 'var(--fg-muted)' }} />
+                        )}
                         <span className="browser-name">{f.name}</span>
+                        {f.format_label && <span className="proj-tag">{f.format_label}</span>}
                       </div>
                       <div className="browser-row-right">
                         <span className="browser-size">{f.size_mb.toFixed(1)} MB</span>

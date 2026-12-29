@@ -74,7 +74,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Step 3: .mzXML / .mzML File Assignment
+  // Step 3: MS Run File Assignment (.mzML / .mzXML / .raw / .d)
   const [msFiles, setMsFiles] = useState<WizardMSFileItem[]>([]);
   const [manualMsPath, setManualMsPath] = useState('');
 
@@ -164,7 +164,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
       return;
     }
     if (msFiles.length === 0) {
-      setError('Please add at least one .mzXML or .mzML file.');
+      setError('Please add at least one MS run (.mzML, .mzXML, .raw, or .d).');
       return;
     }
     setError(null);
@@ -240,6 +240,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
     title: string;
     mode: BrowserMode;
     extensions?: string[];
+    allowBundles?: boolean;
     onSelect: (paths: string[]) => void;
   }) => {
     if (local && cfg.mode === 'directory' && window.hxscope?.pickDirectory) {
@@ -247,7 +248,12 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
       if (dir) cfg.onSelect([dir]);
       return;
     }
-    if (local && (cfg.mode === 'file' || cfg.mode === 'files') && window.hxscope?.pickFiles) {
+    if (
+      local &&
+      !cfg.allowBundles &&
+      (cfg.mode === 'file' || cfg.mode === 'files') &&
+      window.hxscope?.pickFiles
+    ) {
       const picked = await window.hxscope.pickFiles({
         title: cfg.title,
         multiple: cfg.mode === 'files',
@@ -290,7 +296,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
             [
               [1, '1. Project & Settings'],
               [2, '2. Peptide List & Columns'],
-              [3, '3. MS Files (.mzXML/.mzML)'],
+              [3, '3. MS Runs (.mzML/.mzXML/.raw/.d)'],
               [4, '4. Build & Analyze'],
             ] as const
           ).map(([idx, label]) => (
@@ -716,7 +722,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
             </div>
           )}
 
-          {/* STEP 3: MS Files (.mzXML & .mzML) */}
+          {/* STEP 3: MS Runs (.mzML, .mzXML, .raw, .d) */}
           {step === 3 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="upload-bar">
@@ -725,22 +731,23 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   className="btn-primary"
                   onClick={() =>
                     pickWithNativeOrServer({
-                      title: 'Select .mzXML or .mzML Files',
+                      title: 'Select MS Runs (.mzML, .mzXML, .raw, .d)',
                       mode: 'files',
-                      extensions: ['.mzXML', '.mzML'],
+                      extensions: ['.mzXML', '.mzML', '.raw', '.d'],
+                      allowBundles: true,
                       onSelect: handleAddMsPaths,
                     })
                   }
                 >
                   <Plus size={13} />
-                  <span>Add {pathLabel} .mzXML / .mzML Files</span>
+                  <span>Add {pathLabel} MS Runs</span>
                 </button>
                 <input
                   className="modal-input"
                   style={{ flex: 1, padding: '5px 9px' }}
                   value={manualMsPath}
                   onChange={(e) => setManualMsPath(e.target.value)}
-                  placeholder="Or paste an .mzXML / .mzML file path and click Add..."
+                  placeholder="Or paste an .mzML / .mzXML / .raw / .d path and click Add..."
                 />
                 <button
                   type="button"
@@ -773,14 +780,22 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                     {msFiles.length === 0 ? (
                       <tr>
                         <td colSpan={7} style={{ textAlign: 'center', padding: 24, color: 'var(--fg-muted)' }}>
-                          No .mzXML or .mzML files added yet. Add at least one Non-Deuterated Reference and your Deuterated runs.
+                          No MS runs added yet. Add at least one Non-Deuterated Reference and your Deuterated runs (.mzML, .mzXML, Thermo .raw, Bruker .d, or Agilent .d).
                         </td>
                       </tr>
                     ) : (
                       msFiles.map((f, idx) => (
                         <tr key={f.path}>
-                          <td title={f.path} style={{ maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {f.name}
+                          <td title={f.path} style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <span>{f.name}</span>
+                            {f.format_label && (
+                              <span
+                                className="proj-tag"
+                                style={{ marginLeft: 6, fontSize: 10, padding: '1px 5px' }}
+                              >
+                                {f.format_label}
+                              </span>
+                            )}
                           </td>
                           <td>
                             <select
