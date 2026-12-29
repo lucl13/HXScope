@@ -1,3 +1,4 @@
+import { matchKey, shortcut, usePreferences } from './shortcuts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Circle,
@@ -15,6 +16,7 @@ import {
   Plus,
   RotateCcw,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Undo2,
@@ -56,7 +58,7 @@ import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { lastView, useHistoryState, useView, WorkspaceBar } from './components/Workspace';
 import { alreadyOpen } from '../../electron/target';
 import { RecentButton, rememberProject } from './components/Recent';
-import { ConnectionButton, useDesktopActivity } from './components/Desktop';
+import { ConnectionButton, SettingsButton, useDesktopActivity } from './components/Desktop';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
@@ -89,7 +91,9 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [filter, setFilter] = useState<FilterMode>('all');
   const [uptakeUnit, setUptakeUnit] = useState<'da' | 'pct'>('da');
   const [timeScale, setTimeScale] = useState<'log' | 'linear'>('log');
-  const [theme, setTheme] = useState<'light' | 'dark'>(window.hxscope && document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+  const { theme: preferredTheme, keys } = usePreferences();
+  const [browserTheme, setTheme] = useState<'light' | 'dark'>('dark');
+  const theme = window.hxscope ? preferredTheme : browserTheme;
   const [stateFilter, setStateFilter] = useState<string>('all');
   const [repFilter, setRepFilter] = useState<number | 'all'>('all');
   const [error, setError] = useState<string | null>(null);
@@ -532,65 +536,52 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       if (document.querySelector('.modal-backdrop')) return;
       if (!project?.peptides || !detail) return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      if ((e.target as HTMLElement)?.isContentEditable) return;
+      const action = !window.hxscope && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z'
+        ? 'undo' : matchKey(e, keys);
+      if (!action) return;
+      if (action === 'undo' || action === 'redo') {
         e.preventDefault();
-        if (e.shiftKey && desktopSession.id) void historyMove('redo');
+        if (action === 'redo' && desktopSession.id) void historyMove('redo');
         else handleUndo();
-        return;
-      }
-
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'g') {
+      } else if (action === 'grid') {
         e.preventDefault();
-        setMainTab((prev) => (prev === 'grid' ? 'detail' : 'grid'));
-        return;
-      }
-
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'j' || e.key === 'k') {
+        setMainTab(prev => prev === 'grid' ? 'detail' : 'grid');
+      } else if (['down', 'up', 'previous', 'next'].includes(action)) {
         e.preventDefault();
         const list = project.peptides;
-        const idx = list.findIndex((p) => p.peptide_id === activePeptideId);
+        const idx = list.findIndex(p => p.peptide_id === activePeptideId);
         if (idx < 0) return;
-        const stepDown = e.key === 'ArrowDown' || e.key === 'j';
+        const stepDown = action === 'down' || action === 'next';
         const next = stepDown ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
         setActivePeptideId(list[next].peptide_id);
-      } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'v') {
+      } else if (action === 'review' || action === 'toggle') {
         e.preventDefault();
-        if (e.shiftKey) {
-          handleToggleReviewed();
-        } else {
-          handleMarkReviewedAndNext();
-        }
-      } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        if (action === 'toggle') handleToggleReviewed();
+        else handleMarkReviewedAndNext();
+      } else if (action === 'right' || action === 'left') {
         e.preventDefault();
         const rows = detail.rows;
-        const idx = rows.findIndex((r) => r.file.file_id === activeFileId);
+        const idx = rows.findIndex(r => r.file.file_id === activeFileId);
         if (idx < 0) return;
-        const next = e.key === 'ArrowRight' ? Math.min(rows.length - 1, idx + 1) : Math.max(0, idx - 1);
+        const next = action === 'right' ? Math.min(rows.length - 1, idx + 1) : Math.max(0, idx - 1);
         setActiveFileId(rows[next].file.file_id);
-      } else if (activePeptideId !== null && e.shiftKey) {
-        const option = peptideQcOptions.find(({ key }) => e.code === `Digit${key}`);
-        if (option) {
-          e.preventDefault();
-          handlePeptideQc(option.level);
-        }
-      } else if (activePeptideId !== null && activeFileId !== null) {
-        const keyMap: Record<string, ConfidenceLevel> = {
-          '1': 'high',
-          '2': 'medium',
-          '3': 'low',
-          '0': 'excluded',
-        };
-        if (keyMap[e.key]) {
-          e.preventDefault();
-          setRowConfidence(activePeptideId, activeFileId, keyMap[e.key])
-            .then((res) => applyDetailOrPatch(res))
-            .catch((err) => setError(String(err)));
+      } else if (activePeptideId !== null) {
+        const qc = peptideQcOptions.find(({ key }) => action === 'peptide' + key || action === 'row' + key);
+        if (!qc) return;
+        e.preventDefault();
+        if (action.startsWith('peptide')) handlePeptideQc(qc.level);
+        else if (activeFileId !== null) {
+          setRowConfidence(activePeptideId, activeFileId, qc.level)
+            .then(res => applyDetailOrPatch(res))
+            .catch(err => setError(String(err)));
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    keys,
     project,
     detail,
     activePeptideId,
@@ -1223,7 +1214,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
               </span>
             </div>
           )}
-          <button
+          {window.hxscope ? <SettingsButton/> : <button
             className="btn-ghost compact-action"
             aria-label={theme === 'light' ? 'One Dark' : 'One Light'}
             onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
@@ -1231,16 +1222,16 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           >
             {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
             <span>{theme === 'light' ? 'One Dark' : 'One Light'}</span>
-          </button>
+          </button>}
           {project?.loaded && (
             <button
               className="btn-ghost compact-action"
-              aria-label="Settings"
+              aria-label={window.hxscope ? "Project Settings" : "Settings"}
               onClick={() => setSettingsModalVisible(true)}
               title="Edit project parameters, protein sequence, and actual sample timepoints"
             >
-              <Settings size={13} />
-              <span>Settings</span>
+              {window.hxscope ? <SlidersHorizontal size={13}/> : <Settings size={13}/>}
+              <span>{window.hxscope ? "Project" : "Settings"}</span>
             </button>
           )}
           {project?.loaded && (
@@ -1338,8 +1329,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   onClick={() => setMainTab('detail')}
                   title={
                     detail
-                      ? `${pepRange}${detail.peptide.sequence} (+${detail.peptide.charge} · max ${detail.peptide.max_exchangeable} D · m/z ${detail.peptide.monoisotopic_mz.toFixed(2)}) — shortcut: G to toggle grid`
-                      : 'Single-peptide spectrum curation view (shortcut: G to toggle)'
+                      ? `${pepRange}${detail.peptide.sequence} (+${detail.peptide.charge} · max ${detail.peptide.max_exchangeable} D · m/z ${detail.peptide.monoisotopic_mz.toFixed(2)}) · Toggle grid (${shortcut(keys.grid)})`
+                      : `Single-peptide spectrum curation view (${shortcut(keys.grid)} to toggle)`
                   }
                 >
                   <span className="tab-name">
@@ -1356,7 +1347,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   type="button"
                   className={`tab-item tab-item-grid${mainTab === 'grid' ? ' active' : ''}`}
                   onClick={() => setMainTab('grid')}
-                  title="Side-by-side uptake grid across all peptides (shortcut: G)"
+                  title={`Side-by-side uptake grid across all peptides (${shortcut(keys.grid)})`}
                 >
                   <Grid3X3 size={13} />
                   <span>Uptake Grid</span>
@@ -1392,7 +1383,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                               className={`cbtn cbtn-${level}${active ? ' active' : ''}`}
                               aria-label={label}
                               aria-pressed={active}
-                              title={`${label} (Shift+${key}) · ${hint}`}
+                              title={`${label} (${shortcut(keys[`peptide${key}`])}) · ${hint}`}
                               onClick={() => handlePeptideQc(level)}
                             >
                               {label[0]}
@@ -1405,7 +1396,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         aria-label="Reviewed"
                         aria-pressed={detail.reviewed}
                         onClick={handleToggleReviewed}
-                        title="Toggle reviewed (Shift+V). Press V to mark reviewed and advance."
+                        title={`Toggle reviewed (${shortcut(keys.toggle)}). Press ${shortcut(keys.review)} to mark reviewed and advance.`}
                       >
                         {detail.reviewed ? <CircleCheck size={14} /> : <Circle size={14} />}
                         <span>Reviewed</span>
@@ -1418,7 +1409,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                     onClick={handleUndo}
                     disabled={desktopSession.id ? !review.undo : !detail || !detail.can_undo}
                     aria-label="Undo"
-                    title="Undo last manual edit (Ctrl/Cmd+Z)"
+                    title={`Undo last manual edit (${shortcut(keys.undo)})`}
                   >
                     <Undo2 size={14} />
                   </button>

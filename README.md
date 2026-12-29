@@ -21,6 +21,12 @@ hxscope serve --demo --open
 
 The demo opens in your browser. Press `G` to explore the Uptake Grid.
 
+## Updates
+
+The installed CLI checks PyPI on interactive startup. Accept the prompt to update in the current Python environment with pip or uv and continue your command. Run `hxscope update` to check manually or `hxscope update --check` to check without installing. Redirected commands and source checkouts skip automatic checks. Set `HXSCOPE_NO_UPDATE_CHECK=1` to disable automatic checks.
+
+The [desktop updater](electron/README.md#updates) checks GitHub Releases separately.
+
 ## Use your own data
 
 Choose **New** to import a peptide list and `.mzML` or `.mzXML` files, or **Load HXMS** to review an existing `.hxms` file. Export curated envelopes and uptake values as HXMS, or save uptake values as CSV.

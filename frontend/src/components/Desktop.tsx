@@ -1,5 +1,6 @@
+import { shortcut, usePreferences } from '../shortcuts';
 import { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, ChevronDown, FlaskConical, Laptop, LoaderCircle, Power, Server, Settings2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ChevronDown, FlaskConical, Laptop, LoaderCircle, Power, Server, Settings, Settings2, X } from 'lucide-react';
 import { alreadyOpen, parseAddress, type Remote, type Target } from '../../../electron/target';
 import { desktopSession } from '../api';
 import { RecentButton, WelcomeRecent } from './Recent';
@@ -25,7 +26,14 @@ function recent(): Remote[] {
   } catch { return []; }
 }
 
+export function SettingsButton() {
+  const { keys } = usePreferences();
+  return <button className="btn-ghost app-settings" aria-label="Settings" title={`Settings (${shortcut(keys.settings)})`}
+    onClick={() => window.dispatchEvent(new Event('hxscope-settings'))}><Settings size={16}/></button>;
+}
+
 export function DesktopStart() {
+  const { showAliases } = usePreferences();
   const [hosts] = useState(recent);
   const [aliases, setAliases] = useState<string[]>([]);
   const [remote, setRemote] = useState(Boolean(desktopSession.error && hosts.length));
@@ -40,8 +48,11 @@ export function DesktopStart() {
 
   useEffect(() => bridge?.onProgress?.(message => setBusy(value => value ? message : '')), []);
   useEffect(() => {
-    if (remote) bridge?.aliases?.().then(setAliases);
-  }, [remote]);
+    let live = true;
+    if (remote && showAliases) bridge?.aliases?.().then(items => { if (live) setAliases(items); });
+    else setAliases([]);
+    return () => { live = false; };
+  }, [remote, showAliases]);
 
   async function connect(next: Target) {
     setError('');
@@ -97,6 +108,7 @@ export function DesktopStart() {
   }
 
   return <main className="desktop-start">
+    <SettingsButton/>
     <div className="connection-panel">
       <div className="app-logo"><span className="logo-hx">HX</span><span className="logo-scope">Scope</span></div>
       {busy ? <div className="connecting" role="status"><LoaderCircle size={16}/>{busy}

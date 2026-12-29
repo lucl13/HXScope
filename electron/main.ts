@@ -1,8 +1,13 @@
+import { applyPreferences, defaults, commands, type Command, type Patch } from './preferences';
+import { UpdateController } from './update-controller';
+import { cleanWindowsInstaller } from './install';
+import { releases } from './updates';
+import type { UpdateAction } from './target';
 import { sshAliases } from './hosts';
-import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from 'electron';
-import { existsSync, realpathSync } from 'node:fs';
+import { app, BrowserWindow, dialog, Menu, MenuItem, protocol, session, shell } from 'electron';
+import { existsSync, statSync, realpathSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, normalize, posix, resolve } from 'node:path';
+import { isAbsolute, join, normalize, posix, resolve } from 'node:path';
 import { alreadyOpen, targetKey, type Target } from './target';
 import { restoreWindow, trackWindow } from './window-state';
 import { bundledPython, Connection, startLocalPython } from './connection';
@@ -21,16 +26,38 @@ protocol.registerSchemesAsPrivileged([{
   scheme: 'hxscope', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
 }]);
 
+const mac = process.platform === 'darwin';
+let preferences = defaults(mac);
+const preferencePath = () => join(app.getPath('userData'), 'preferences.json');
+
 let quitting = false;
 const workspaces = new Map<BrowserWindow, {
   connection: () => Connection | undefined;
   busy: () => boolean;
+  idle: () => boolean;
   opening: () => string | undefined;
+  imported: () => string | undefined;
   connecting: () => Connection | undefined;
   openProject: (conn: Connection, req: Request) => Promise<Response>;
   confirm: () => boolean;
   stop: () => Promise<void> | undefined;
 }>();
+
+const updates = new UpdateController(
+  app.getVersion(),
+  state => {
+    for (const win of workspaces.keys()) {
+      if (!win.isDestroyed()) win.webContents.send('hxscope:update-state', state);
+    }
+  },
+  () => !quitting && [...workspaces.values()].every(w => w.idle()),
+  () => app.quit(),
+);
+
+function checkUpdates() {
+  if (!BrowserWindow.getAllWindows().length) createWindow();
+  void updates.check(true);
+}
 
 function projectKey(target: Target, path?: string) {
   if (!path) return undefined;
@@ -45,15 +72,13 @@ function focusExisting(source: BrowserWindow, key?: string, backendId?: string, 
   for (const [win, workspace] of workspaces) {
     if (win.isDestroyed()) continue;
     const active = workspace.connection();
-    if (win === source) {
-      if (key && active && projectKey(active.target, active.project) === key) return true;
-      continue;
-    }
-    const sameProject = key && (workspace.opening() === key ||
+    if (win === source && !key) continue;
+    const sameProject = key && (workspace.imported() === key || workspace.opening() === key ||
       (active && projectKey(active.target, active.project) === key));
-    const sameBackend = [active, workspace.connecting()].some(conn => conn &&
+    const sameBackend = win !== source && [active, workspace.connecting()].some(conn => conn &&
       ((backendId && conn.backendId === backendId) || (attached && targetKey(conn.target) === attached)));
     if (!sameProject && !sameBackend) continue;
+    if (win === source) return true;
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
@@ -97,7 +122,7 @@ function registerProtocol() {
 
 }
 
-function createWindow() {
+function createWindow(drop?: string) {
   const { bounds, maximized } = restoreWindow();
   const win = new BrowserWindow({
     ...bounds, minWidth: Math.min(1024, bounds.width), minHeight: Math.min(680, bounds.height), title: 'HXScope',
@@ -130,7 +155,9 @@ function createWindow() {
     demo: join(app.getPath('userData'), 'Demo.hdxproj'),
   };
 
-  let opening: string | undefined;
+  const local = { mode: 'local', demo: false } as const;
+  let opening = projectKey(local, drop);
+  let imported: { key: string; project: string } | undefined;
   let current: Connection | undefined;
   let pending: { connection: Connection; activating: boolean } | undefined;
   let warmPython: ReturnType<typeof startLocalPython> | undefined;
@@ -138,7 +165,7 @@ function createWindow() {
   const activities = new Set<string>();
 
   function confirmClose(action: string) {
-    if (!current || !activities.size) return true;
+    if (!current || ![...activities].some(name => name !== 'settings')) return true;
     const attached = current.target.mode === 'ssh' && current.target.backend === 'attach';
     return dialog.showMessageBoxSync(win, {
       type: 'warning',
@@ -150,13 +177,14 @@ function createWindow() {
   }
 
   function disconnect() {
-    opening = undefined;
+    opening = imported = undefined;
     activities.clear();
     warmPython?.kill();
     warmPython = undefined;
     if (pending && pending.connection !== current) pending.connection.stop();
     const shutdown = current?.stop();
     pending = current = undefined;
+    setImmediate(() => void updates.resume());
     return shutdown;
   }
 
@@ -180,10 +208,18 @@ function createWindow() {
   };
   warmLocal();
 
+  ipcMain.on('hxscope:update', (event, action: UpdateAction | 'status') => {
+    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== home) return;
+    if (action === 'status') win.webContents.send('hxscope:update-state', updates.state);
+    if (action === 'check') checkUpdates();
+    if (action === 'later') updates.later();
+    if (action === 'update' && app.isPackaged) void updates.update();
+    if (action === 'releases') void shell.openExternal(releases);
+  });
   ipcMain.on('hxscope:info', event => {
     if (pending) disconnect();
     warmLocal();
-    event.returnValue = { target: current?.target, id: current?.id };
+    event.returnValue = { target: current?.target, id: current?.id, dropping: !!drop };
   });
   ipcMain.on('hxscope:project', (event, id, path: string) => {
     if (current && current.id === id && event.sender === win.webContents) current.project = path;
@@ -191,10 +227,44 @@ function createWindow() {
   ipcMain.on('hxscope:activity', (event, id, name: string, active: boolean) => {
     if (event.sender !== win.webContents || id !== current?.id) return;
     if (active) activities.add(name);
-    else activities.delete(name);
+    else { activities.delete(name); void updates.resume(); }
   });
-  ipcMain.handle('hxscope:aliases', () => sshAliases());
-  ipcMain.handle('hxscope:connect', async (_, target: Target, project?: string) => {
+  ipcMain.on('hxscope:preferences', event => { event.returnValue = preferences; });
+  ipcMain.on('hxscope:recording', (_, active) => win.webContents.setIgnoreMenuShortcuts(!!active));
+  win.webContents.on('did-start-loading', () => win.webContents.setIgnoreMenuShortcuts(false));
+  ipcMain.handle('hxscope:save-preferences', (event, patch: Patch) => {
+    if (event.senderFrame?.url !== home) throw new Error('Invalid settings source.');
+    const next = applyPreferences(preferences, patch, mac);
+    const file = preferencePath();
+    writeFileSync(file + '.tmp', JSON.stringify(next), { mode: 0o600 });
+    renameSync(file + '.tmp', file);
+    const enable = !preferences.autoCheck && next.autoCheck;
+    preferences = next;
+    if (patch.keys) installMenu();
+    for (const other of workspaces.keys()) other.webContents.send('hxscope:preferences', preferences);
+    if (enable) autoCheck();
+  });
+  ipcMain.handle('hxscope:aliases', () => preferences.showAliases ? sshAliases() : []);
+  ipcMain.handle('hxscope:drop', (_, file: string) => {
+    if (pending || opening) return 'A connection is already in progress.';
+    if (typeof file !== 'string' || !isAbsolute(file)) return 'Drop a local file or project folder.';
+    const info = statSync(file, { throwIfNoEntry: false });
+    if (!info) return 'Cannot access the dropped file.';
+    if (!(/\.hxms$/i.test(file) && info.isFile()) &&
+        !(/\.hdxproj$/i.test(file) && info.isDirectory() && existsSync(join(file, 'project.sqlite')))) {
+      return 'Drop a .hdxproj folder or .hxms file.';
+    }
+    if (focusExisting(win, projectKey(local, file))) return alreadyOpen;
+    if (current?.target.mode === 'ssh' || current?.project || activities.size) {
+      createWindow(file);
+      return null;
+    }
+    return connect(local, file, true);
+  });
+  ipcMain.handle('hxscope:connect', (_, target: Target, project?: string) => connect(target, project));
+
+  async function connect(target: Target, project?: string, dropped = false) {
+    if (quitting || updates.state.phase === 'installing') return 'Restarting HXScope.';
     if (pending || opening) return 'A connection is already in progress.';
     if (current && !project) return 'Disconnect the current session first.';
     if (current && activities.size) return 'Wait for the current task to finish.';
@@ -210,7 +280,7 @@ function createWindow() {
     const connection: Connection = reuse ?? new Connection(target, message => {
       if (pending?.connection === connection) connection.stop();
       if (current === connection) showWelcome(message);
-    });
+    }, preferences.sshTimeout);
     opening = key;
     const attempt = { connection, activating: false };
     pending = attempt;
@@ -230,6 +300,16 @@ function createWindow() {
         throw new Error(alreadyOpen);
       }
       let summary;
+      const hxms = dropped && project && /\.hxms$/i.test(project);
+      if (hxms && pending === attempt) {
+        const result = await connection.api('/api/import/load-hxms', new Request('http://localhost/', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hxms_path: project, auto_open: false }),
+        }), 300000);
+        const data = await result.json().catch(() => null);
+        if (!result.ok || !data?.project_dir) throw new Error(data?.detail || 'Cannot load HXMS file.');
+        project = data.project_dir;
+      }
       if (project && pending === attempt) {
         const post = async (path: string) => {
           const result = await connection.api('/api/project/' + path, new Request('http://localhost/', {
@@ -259,6 +339,7 @@ function createWindow() {
       activities.clear();
       if (!reuse) current?.stop();
       connection.project = summary?.project_dir ?? requested;
+      imported = hxms && key && project ? { key, project } : undefined;
       current = connection;
       win.webContents.send('hxscope:session', { target, id: current.id, summary });
       return null;
@@ -269,9 +350,10 @@ function createWindow() {
       if (pending === attempt) {
         pending = undefined;
         opening = undefined;
+        void updates.resume();
       }
     }
-  });
+  }
   ipcMain.on('hxscope:retry', () => current?.retry());
   ipcMain.handle('hxscope:cancel', () => {
     if (!pending || pending.activating) return false;
@@ -279,6 +361,7 @@ function createWindow() {
     pending = undefined;
     opening = undefined;
     warmLocal();
+    void updates.resume();
     return true;
   });
   ipcMain.on('hxscope:disconnect', closeWorkspace);
@@ -298,6 +381,7 @@ function createWindow() {
   workspaces.set(win, {
     connection: () => current,
     opening: () => opening,
+    imported: () => imported && current?.project === imported.project ? imported.key : undefined,
     connecting: () => pending?.connection,
     async openProject(conn, req) {
       const { project_dir: path } = await req.clone().json();
@@ -317,6 +401,7 @@ function createWindow() {
         if (current === conn) opening = undefined;
       }
     },
+    idle: () => !current && !pending && !opening && !activities.size,
     busy: () => activities.has('build') || activities.has('save') || activities.has('pfnet'),
     confirm: () => confirmClose('Quit HXScope'),
     stop: disconnect,
@@ -335,7 +420,7 @@ function createWindow() {
     return { action: 'deny' };
   });
   win.webContents.on('before-input-event', (event, input) => {
-    if (input.meta && input.key.toLowerCase() === 'r' && (pending || current)) {
+    if (input.meta && !input.shift && !input.alt && !input.control && input.key.toLowerCase() === 'r' && (pending || current)) {
       event.preventDefault();
     }
   });
@@ -347,10 +432,24 @@ function createWindow() {
   });
   win.on('close', event => {
     if (quitting) return;
+    if (activities.has('settings')) {
+      event.preventDefault();
+      win.webContents.send('hxscope:command', 'dismiss-settings');
+      return;
+    }
     if (current || pending || activities.has('hosts')) {
       event.preventDefault();
       closeWorkspace();
     }
+  });
+  if (drop) win.webContents.once('did-finish-load', async () => {
+    if (!drop || win.isDestroyed()) return;
+    const file = drop;
+    drop = opening = undefined;
+    const error = await connect(local, file, true);
+    if (!error || win.isDestroyed()) return;
+    if (error === alreadyOpen) win.close();
+    else showWelcome(error);
   });
   win.loadURL(home);
   return win;
@@ -364,27 +463,47 @@ function command(action: string) {
   else send();
 }
 
-app.whenReady().then(() => {
-  registerProtocol();
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
+function installMenu() {
+  const item = (id: Command, click: () => void = () => command(id)) => ({
+    label: commands[id][0], accelerator: preferences.keys[id] || undefined, click,
+  });
+  const updateItem = item('updates', checkUpdates);
+  const settings = [item('settings'), item('shortcuts')];
+  const menu = Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     { label: 'File', submenu: [
-      { label: 'New Project…', accelerator: 'CmdOrCtrl+N', click: () => command('new') },
-      { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => createWindow() },
-      { label: 'Open Project…', accelerator: 'CmdOrCtrl+O', click: () => command('open') },
-      { label: 'Open Recent…', accelerator: 'Control+R', click: () => command('recent') },
-      { type: 'separator' }, { role: 'close', accelerator: 'CmdOrCtrl+W' },
+      item('new'), item('window', () => createWindow()), item('open'), item('recent'),
+      ...(mac ? [] : settings),
+      { type: 'separator' }, item('close', () => BrowserWindow.getFocusedWindow()?.close()),
       ...(process.platform === 'darwin' ? [] : [{ role: 'quit' as const }]),
     ] },
     { role: 'editMenu' },
     { label: 'View', submenu: [
-      { label: 'Command Palette…', accelerator: 'CmdOrCtrl+Shift+P', click: () => command('palette') },
+      item('palette'),
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' }] },
     { role: 'windowMenu' },
-  ]));
+    ...(process.platform === 'darwin' ? [] : [{ role: 'help' as const, submenu: [updateItem] }]),
+  ]);
+  if (mac) [updateItem, ...settings].forEach((entry, i) => menu.items[0].submenu?.insert(i + 1, new MenuItem(entry)));
+  Menu.setApplicationMenu(menu);
+}
+
+function autoCheck() {
+  if (preferences.autoCheck && app.isPackaged && process.env.HXSCOPE_NO_UPDATE_CHECK !== '1') void updates.check();
+}
+
+app.whenReady().then(() => {
+  registerProtocol();
+  if (app.isPackaged) void cleanWindowsInstaller().catch(() => {});
+  try {
+    preferences = applyPreferences(preferences, JSON.parse(readFileSync(preferencePath(), 'utf8')), mac);
+  } catch { /* Use defaults on first launch or invalid settings. */ }
+  installMenu();
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
   createWindow();
+  autoCheck();
+  setInterval(autoCheck, 6 * 60 * 60 * 1000).unref();
   app.on('activate', () => {
     if (quitting) return;
     const win = BrowserWindow.getAllWindows()[0];
@@ -400,7 +519,7 @@ app.on('before-quit', event => {
     return;
   }
   quitting = true;
-  const stops = windows.map(w => w.stop()).filter(Boolean);
+  const stops = [...windows.map(w => w.stop()), updates.close()].filter(Boolean);
   if (stops.length) {
     event.preventDefault();
     void Promise.allSettled(stops).then(() => app.quit());

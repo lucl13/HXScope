@@ -19,17 +19,49 @@ async function smoke() {
     page.on('pageerror', error => console.error(error.message));
     const demo = page.getByText('Explore the demo', { exact: true });
     const peptides = page.locator('.pep-seq');
+    const press = key => page.keyboard.press((process.platform === 'darwin' ? 'Meta+' : 'Control+') + key);
+    await demo.waitFor();
+    await press(',');
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    await settings.getByText('Keyboard Shortcuts', { exact: true }).click();
+    const grid = settings.getByRole('button', { name: 'Change shortcut for Toggle Uptake Grid' });
+    await grid.click();
+    await page.keyboard.press('j');
+    await settings.getByText('Already assigned to Next Peptide', { exact: true }).waitFor();
+    await grid.click();
+    await page.keyboard.press('b');
+    await grid.getByText('B', { exact: true }).waitFor();
+    await press('w');
+    await settings.waitFor({ state: 'hidden' });
     await demo.click();
     await peptides.first().waitFor();
     assert.equal(await page.locator('.connection-badge').innerText(), 'Local');
     assert.equal(await peptides.count(), 6);
+    await page.locator('.tab-item-peptide.active').waitFor();
+    await page.keyboard.press('b');
+    await page.locator('.tab-item-grid.active').waitFor();
+    await page.keyboard.press('b');
+    await page.locator('.tab-item-peptide.active').waitFor();
     await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
     await demo.waitFor();
     await page.getByRole('button', { name: 'Open Recent' }).click();
     await page.getByRole('option').filter({ hasText: 'Demo' }).first().click();
     await peptides.first().waitFor();
     assert.equal(await peptides.count(), 6);
-    console.log('Demo, Close Workspace and Open Recent passed.');
+    await page.evaluate(() => window.hxscope.disconnect());
+    await demo.waitFor();
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await cdp.send('Input.dispatchDragEvent', {
+          type, x: 300, y: 200, data: { items: [], files: [join(dir, 'Demo.hdxproj')], dragOperationsMask: 1 },
+        });
+      }
+    } finally { await cdp.detach(); }
+    await peptides.first().waitFor();
+    assert.equal(await peptides.count(), 6);
+    assert.equal(desktop.windows().length, 1);
+    console.log('Settings, shortcut conflict and remapping, demo, close, recent projects and drag-and-drop passed.');
     if (process.env.HXSCOPE_CHECK_SSH) {
       await page.evaluate(() => window.hxscope.disconnect());
       await page.getByText('Connect to Host…', { exact: true }).click();

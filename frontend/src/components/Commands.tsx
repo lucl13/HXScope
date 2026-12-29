@@ -1,17 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { commandKey, shortcut } from '../shortcuts';
+import { matchKey, shortcut, usePreferences } from '../shortcuts';
 import { desktopSession } from '../api';
+import { commands, type Command } from '../../../electron/preferences';
 
-const actions = [
-  ['open', 'Open Project…', '⌘O'], ['recent', 'Open Recent…', '⌃R'],
-  ['new', 'New Project…', '⌘N'], ['window', 'New Window', '⇧⌘N'],
-  ['ssh', 'Connect to Host…', ''], ['demo', 'Explore the demo', ''],
-  ['tasks', 'Background Tasks', ''], ['history', 'Edit History', ''],
-  ['undo', 'Undo', '⌘Z'], ['redo', 'Redo', '⇧⌘Z'],
-  ['grid', 'Toggle Uptake Grid', 'G'], ['close', 'Close Workspace', '⌘W'],
-];
+const actions: Command[] = ['open', 'recent', 'new', 'window', 'ssh', 'demo', 'tasks', 'history',
+  'undo', 'redo', 'settings', 'shortcuts', 'updates', 'grid', 'close'];
 
 export function Commands() {
+  const { keys } = usePreferences();
   const [shown, setShown] = useState(false);
   const [query, setQuery] = useState('');
   const [row, setRow] = useState(0);
@@ -19,28 +15,33 @@ export function Commands() {
   const connected = !!desktopSession.id;
   const run = (id: string) => {
     const bridge = window.hxscope!;
-    if (id === 'window') return bridge.newWindow?.();
     if (document.querySelector('.modal-backdrop:not(.command-overlay), .connecting')) return;
     if (id === 'palette') {
       setQuery(''); setRow(0); setShown(true); return;
     }
     setShown(false);
+    if (id === 'window') return bridge.newWindow?.();
+    if (id === 'updates') return bridge.update?.('check');
     if (id === 'close') return bridge.disconnect?.();
     window.setTimeout(() => window.dispatchEvent(new Event('hxscope-' + id)), 0);
   };
   useEffect(() => {
     const off = window.hxscope?.onCommand?.(run);
     const key = (e: KeyboardEvent) => {
-      if (!commandKey(e)) return;
-      const id = ({ o: 'open', n: e.shiftKey ? 'window' : 'new', p: e.shiftKey ? 'palette' : '' } as Record<string,string>)[e.key.toLowerCase()];
-      if (id) { e.preventDefault(); run(id); }
+      const id = matchKey(e, keys);
+      if (!id || (id !== 'palette' && !actions.includes(id)) || ['undo','redo','grid'].includes(id)) return;
+      if (document.querySelector('.modal-backdrop, .connecting')) return;
+      if (!e.ctrlKey && !e.metaKey && (e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable]')) return;
+      e.preventDefault();
+      if (!e.repeat) run(id);
     };
     window.addEventListener('keydown', key);
     return () => { off?.(); window.removeEventListener('keydown', key); };
-  }, []);
+  }, [keys]);
   useEffect(() => { list.current?.children[row]?.scrollIntoView({ block: 'nearest' }); }, [row]);
   if (!shown) return null;
-  const rows = actions.filter(([id, label]) => {
+  const rows = actions.filter(id => {
+    const label = commands[id][0];
     if (['ssh','demo'].includes(id) && connected) return false;
     if (['tasks','close'].includes(id) && !connected) return false;
     if (id === 'undo' && !document.querySelector('[data-undo=true]')) return false;
@@ -55,16 +56,16 @@ export function Commands() {
         onKeyDown={e => {
           if (e.key === 'Escape') setShown(false);
           if (!rows.length) return;
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) run(rows[row][0]);
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && rows[row]) run(rows[row]);
           if (['ArrowDown','ArrowUp'].includes(e.key)) {
             e.preventDefault();
             setRow((row + rows.length + (e.key === 'ArrowDown' ? 1 : -1)) % rows.length);
           }
         }}/>
       <div role="listbox" ref={list}>
-        {rows.map(([id,label,keys],i) => <div role="option" key={id} aria-selected={row === i}
+        {rows.map((id,i) => <div role="option" key={id} aria-selected={row === i}
           className="recent-row" onMouseMove={() => setRow(i)} onClick={() => run(id)}>
-          <span>{label}</span><span style={{marginLeft:'auto'}}>{shortcut(keys)}</span>
+          <span>{commands[id][0]}</span><span style={{marginLeft:'auto'}}>{shortcut(keys[id])}</span>
         </div>)}
         {!rows.length && <div className="recent-empty">No matching commands</div>}
       </div>

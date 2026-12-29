@@ -1,3 +1,4 @@
+import { getPreferences } from '../shortcuts';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
@@ -41,6 +42,7 @@ interface ImportWizardProps {
 type StepIdx = 1 | 2 | 3 | 4;
 
 export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBuilt, minimized, minimize }) => {
+  const prefs = getPreferences();
   const [step, setStep] = useState<StepIdx>(1);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,12 +50,12 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
   const [projectName, setProjectName] = useState(hostLabel ? 'New_HXMS_Project' : 'New_HDX_Project');
   const [outputDir, setOutputDir] = useState(hostLabel ? '~/New_HXMS_Project.hdxproj' : '/tmp/New_HDX_Project.hdxproj');
   const [fastaPath, setFastaPath] = useState('');
-  const [ppmTolerance, setPpmTolerance] = useState(10);
-  const [d2oFraction, setD2oFraction] = useState(0.9);
-  const [ntermFastExchange, setNtermFastExchange] = useState(1);
-  const [refRtWindow, setRefRtWindow] = useState(1.5);
-  const [deutRtWindow, setDeutRtWindow] = useState(0.75);
-  const [defaultFitMode, setDefaultFitMode] = useState<FitMode>('unimodal');
+  const [ppmTolerance, setPpmTolerance] = useState(prefs.ppmTolerance);
+  const [d2oFraction, setD2oFraction] = useState(prefs.d2oFraction);
+  const [ntermFastExchange, setNtermFastExchange] = useState(prefs.ntermFastExchange);
+  const [refRtWindow, setRefRtWindow] = useState(prefs.refRtWindow);
+  const [deutRtWindow, setDeutRtWindow] = useState(prefs.deutRtWindow);
+  const [defaultFitMode, setDefaultFitMode] = useState<FitMode>(prefs.fit);
 
   // Step 2: Arbitrary Peptide List & Interactive Column Mapping
   const [pepPreview, setPepPreview] = useState<PeptideListPreviewResponse | null>(null);

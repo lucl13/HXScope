@@ -14,18 +14,12 @@ import webbrowser
 from pathlib import Path
 
 from hxscope import __version__
-
-from hxscope.demo import create_demo_project
-from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
-from hxscope.io.hxms_import import load_hxms_to_project
-from hxscope.io.peptide_list import PeptideColumnMapping, preview_peptide_list
-from hxscope.models import AnalysisConfig
-from hxscope.pipeline import InputFileEntry, build_project
-from hxscope.storage.project_db import ProjectDB
-from hxscope.storage.slice_store import SliceStore
+from hxscope.updates import check
 
 
 def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
+    from hxscope.io.peptide_list import preview_peptide_list
+
     prev = preview_peptide_list(args.path, max_rows=args.rows)
     print(
         json.dumps(
@@ -45,6 +39,10 @@ def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
+    from hxscope.io.peptide_list import PeptideColumnMapping
+    from hxscope.models import AnalysisConfig
+    from hxscope.pipeline import InputFileEntry, build_project
+
     with open(args.manifest, "r", encoding="utf-8") as fh:
         spec = json.load(fh)
 
@@ -82,6 +80,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
+    from hxscope.demo import create_demo_project
+
     summary = create_demo_project(args.output)
     print(
         json.dumps(
@@ -98,6 +98,8 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_csv(args: argparse.Namespace) -> int:
+    from hxscope.storage.project_db import ProjectDB
+
     with ProjectDB(args.project) as db:
         out = db.export_uptake_csv(args.output)
     print(f"Exported CSV to {out}")
@@ -105,6 +107,10 @@ def _cmd_export_csv(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_hxms(args: argparse.Namespace) -> int:
+    from hxscope.io.hxms_export import HxmsExportOptions, export_hxms_file
+    from hxscope.storage.project_db import ProjectDB
+    from hxscope.storage.slice_store import SliceStore
+
     confs = tuple(
         c.strip().lower()
         for c in args.include_confidences.split(",")
@@ -129,6 +135,8 @@ def _cmd_export_hxms(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_hxms(args: argparse.Namespace) -> int:
+    from hxscope.io.hxms_import import load_hxms_to_project
+
     summary = load_hxms_to_project(
         args.hxms,
         output_project_dir=args.output,
@@ -164,6 +172,8 @@ def _open_browser_when_ready(host: str, port: int, url: str, timeout_sec: float 
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    from hxscope.demo import create_demo_project
+
     import uvicorn
 
     if args.demo:
@@ -199,7 +209,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hxscope", description="HXScope CLI")
+    parser.add_argument("--version", action="version", version=f"HXScope {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    update = sub.add_parser("update", help="Check PyPI and offer to update HXScope")
+    update.add_argument("--check", action="store_true", help="Check without installing")
 
     p_insp = sub.add_parser(
         "inspect-peptides",
@@ -263,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.set_defaults(func=_cmd_serve)
 
     args = parser.parse_args(argv)
+    if args.command == "update":
+        return check(manual=True, check_only=args.check)
+    if argv is None and check():
+        return 1
     return int(args.func(args))
 
 

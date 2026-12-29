@@ -60,13 +60,13 @@ function remoteFiles(paths: Paths) {
   return { files, version };
 }
 
-export function sshArgs(target: Extract<Target, {mode: 'ssh'}>, socket: string, port: number, resources = join(__dirname, '..')) {
+export function sshArgs(target: Extract<Target, {mode: 'ssh'}>, socket: string, port: number, resources = join(__dirname, '..'), timeout = 15) {
   if (!/^(?:[\w.][\w.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(target.host)) {
     throw new Error('Enter an SSH alias, hostname or user@host.');
   }
   checkPort(port);
   const args = ['-T', '-a', '-x', ...(windows ? [] : ['-S', 'none', '-o', 'ControlMaster=no']),
-    '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=15',
+    '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=' + timeout,
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
     '-o', 'PermitLocalCommand=no', '-o', 'RemoteCommand=none',
     '-L', socket + ':127.0.0.1:' + port];
@@ -107,7 +107,7 @@ export class Connection {
   private ready = false;
   private progress?: (message: string, summary?: unknown) => void;
 
-  constructor(readonly target: Target, private onLost: (message: string) => void) {}
+  constructor(readonly target: Target, private onLost: (message: string) => void, private readonly timeout = 15) {}
 
   async start(paths: Paths, warm?: ChildProcessWithoutNullStreams, progress?: (message: string, summary?: unknown) => void) {
     this.paths = paths;
@@ -122,7 +122,7 @@ export class Connection {
     const script = join(paths.resources, 'server.py');
     if (windows && remote) this.localPort = randomInt(30000, 60000);
     const child = this.child = remote
-      ? launchSSH(paths.resources, sshArgs(t, this.forward, port, paths.resources))
+      ? launchSSH(paths.resources, sshArgs(t, this.forward, port, paths.resources, this.timeout))
       : warm ?? startLocalPython(paths);
 
     child.stderr.on('data', chunk => { this.diagnostics = (this.diagnostics + chunk).slice(-1800); });
@@ -275,7 +275,7 @@ export class Connection {
   private async reconnect() {
     const t = this.target;
     if (t.mode !== 'ssh') return;
-    const args = sshArgs({ ...t, backend: 'attach' }, this.forward, this.remotePort, this.resources);
+    const args = sshArgs({ ...t, backend: 'attach' }, this.forward, this.remotePort, this.resources, this.timeout);
     let refused = 0;
     for (let attempt = 1; !this.stopped; attempt++) {
       this.progress?.('Reconnecting to ' + t.host + '… (' + attempt + ')');

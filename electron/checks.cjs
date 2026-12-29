@@ -720,3 +720,139 @@ test('loopback backend picks a free port and requires the session token', { skip
   child.stdin.end();
   await closed;
 });
+
+const { selectUpdate, download } = require('./dist/updates');
+const { UpdateController } = require('./dist/update-controller');
+
+function desktopRelease(version, suffix = 'arm64.dmg') {
+  return {
+    tag_name: 'desktop-' + version, prerelease: true, draft: false,
+    assets: [{ name: 'HXScope-' + version + '-' + suffix, state: 'uploaded', size: 3, digest: 'sha256:' + 'a'.repeat(64) }],
+  };
+}
+
+test('desktop updates match the platform and compare versions numerically', () => {
+  for (const [platform, suffix] of [['darwin-arm64', 'arm64.dmg'], ['win32-x64', 'x64-Setup.exe'], ['linux-x64', 'x86_64.AppImage']]) {
+    const entries = [
+      { ...desktopRelease('0.3.0', suffix), draft: true },
+      desktopRelease('0.1.9', suffix), desktopRelease('0.1.10', suffix),
+      { tag_name: 'v0.2.0', assets: [] }, desktopRelease('0.2.1', 'other'),
+    ];
+    const update = selectUpdate(entries, '0.1.8', platform);
+    assert.equal(update.version, '0.1.10');
+    assert.ok(update.prerelease);
+    assert.ok(update.url.endsWith('/desktop-0.1.10/HXScope-0.1.10-' + suffix));
+    assert.equal(selectUpdate(entries, '0.1.10', platform), undefined);
+  }
+  const invalid = desktopRelease('2.0.0');
+  invalid.assets[0].digest = '';
+  assert.throws(() => selectUpdate([invalid], '1.0.0', 'darwin-arm64'));
+});
+
+test('download rejects truncated or modified assets before installation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hxscope-download-'));
+  t.after(() => removeTemp(dir));
+  const path = join(dir, 'download');
+  const asset = selectUpdate([desktopRelease('1.2.0')], '1.1.0', 'darwin-arm64');
+  t.mock.method(globalThis, 'fetch', async () => Object.defineProperty(new Response('abc'), 'url', { value: asset.url }));
+  const receive = () => download(asset, path, new AbortController().signal, () => {});
+  await assert.rejects(receive(), /Invalid installer/);
+  assert.ok(!require('node:fs').existsSync(path));
+  asset.digest = require('node:crypto').createHash('sha256').update('abc').digest('hex');
+  asset.size++;
+  await assert.rejects(receive(), /Invalid installer/);
+  asset.size--;
+  await receive();
+  assert.equal(require('node:fs').readFileSync(path, 'utf8'), 'abc');
+});
+
+test('updates require consent and wait for all workspaces before restarting once', async () => {
+  const asset = selectUpdate([desktopRelease('1.2.0')], '1.1.0', 'darwin-arm64');
+  const events = [];
+  let idle = false;
+  const controller = new UpdateController('1.1.0', () => {}, () => idle, () => events.push('restart'),
+    async () => asset, async () => {
+      events.push('download');
+      return { install: async () => events.push('install'), discard: async () => events.push('discard') };
+    });
+  await controller.check();
+  assert.equal(controller.state.phase, 'available');
+  controller.later();
+  await controller.check();
+  assert.equal(controller.state.phase, 'idle');
+  await controller.check(true);
+  assert.deepEqual(events, []);
+  await Promise.all([controller.update(), controller.update()]);
+  assert.equal(controller.state.phase, 'ready');
+  assert.deepEqual(events, ['download']);
+  idle = true;
+  await Promise.all([controller.resume(), controller.resume()]);
+  assert.deepEqual(events, ['download', 'install', 'restart']);
+});
+
+test('offline startup stays quiet and cancelling a download prevents restart', async () => {
+  let offline = true;
+  let discarded = false;
+  const controller = new UpdateController('1.1.0', () => {}, () => true, assert.fail,
+    async () => {
+      if (offline) throw Error('Offline');
+      return selectUpdate([desktopRelease('1.2.0')], '1.1.0', 'darwin-arm64');
+    }, async () => ({ install: assert.fail, discard: async () => { discarded = true; } }));
+  await controller.check();
+  assert.equal(controller.state.phase, 'idle');
+  await controller.check(true);
+  assert.equal(controller.state.phase, 'error');
+  offline = false;
+  await controller.check(true);
+  const pending = controller.update();
+  controller.later();
+  await pending;
+  assert.ok(discarded);
+  assert.equal(controller.state.phase, 'idle');
+});
+
+test('AppImage updates preserve the path and roll back a failed replacement', { skip: process.platform === 'win32' }, async t => {
+  const { unixInstall } = require('./dist/install');
+  const { execFileSync } = require('node:child_process');
+  const { readFileSync } = require('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'hxscope image '));
+  t.after(() => removeTemp(dir));
+  const target = join(dir, 'HXScope App.AppImage');
+  const original = '#!/bin/sh\nexit 0\n';
+  writeFileSync(target, original, { mode: 0o755 });
+  for (const stage of ['missing', 'broken', 'working']) {
+    const folder = mkdtempSync(join(dir, '.hxscope-update-'));
+    const candidate = join(folder, 'new.AppImage');
+    const next = '#!/bin/sh\n# Update\nexit ' + (stage === 'broken' ? 1 : 0) + '\n';
+    if (stage !== 'missing') writeFileSync(candidate, next, { mode: 0o755 });
+    execFileSync('/bin/sh', ['-c', unixInstall, 'hxscope', '2147483647', target, candidate, folder, 'linux']);
+    assert.equal(readFileSync(target, 'utf8'), stage === 'working' ? next : original);
+  }
+});
+
+test('desktop preferences preserve platform defaults and reject conflicting bindings', () => {
+  const { defaults, applyPreferences } = require('./dist/preferences');
+  for (const mac of [true, false]) {
+    const prefs = defaults(mac);
+    assert.equal(prefs.keys.settings, mac ? 'Command+,' : 'Control+,');
+    assert.equal(prefs.keys.recent, 'Control+R');
+    const updated = applyPreferences(prefs, { keys: { grid: 'B' }, ppmTolerance: 17, autoCheck: false }, mac);
+    assert.equal(updated.keys.grid, 'B');
+    assert.equal(updated.keys.review, 'V');
+    assert.equal(prefs.ppmTolerance, 10);
+    assert.deepEqual(applyPreferences(defaults(mac), JSON.parse(JSON.stringify(updated)), mac), updated);
+    for (const patch of [
+      { keys: { grid: 'J' } }, { keys: { recent: 'B' } }, { keys: { grid: 'Bad+Key' } },
+      { d2oFraction: 1.1 }, { ntermFastExchange: 1.2 }, { refRtWindow: 0 },
+      { ppmTolerance: null }, { fit: 'missing' }, { sshTimeout: -1 }, { autoCheck: 'false' },
+    ]) assert.throws(() => applyPreferences(prefs, patch, mac));
+  }
+});
+
+test('SSH timeout applies to managed sessions and existing servers', () => {
+  for (const backend of ['custom', 'attach']) {
+    const args = sshArgs({ ...remote, backend }, '/tmp/api', 8765, __dirname, 23);
+    assert.ok(args.includes('ConnectTimeout=23'));
+    assert.ok(!args.includes('ConnectTimeout=15'));
+  }
+});

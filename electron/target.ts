@@ -12,7 +12,7 @@ export type Remote = {
 
 export type Target = { mode: 'local'; demo: boolean } | Remote;
 
-export type DesktopSession = { target?: Target; id?: string; error?: string; restored?: boolean; summary?: unknown };
+export type DesktopSession = { dropping?: boolean; target?: Target; id?: string; error?: string; restored?: boolean; summary?: unknown };
 
 export function parseAddress(input: string) {
   const match = /^(?:ssh\s+(?:-p\s*(\d+)\s+)?)?([^\s:]+)(?::(\d+))?$/.exec(input.trim());
@@ -37,3 +37,10 @@ export function projectParts(path: string) {
     parent: path.slice(0, Math.max(root, split)),
   };
 }
+
+export type UpdateState =
+  | { phase: 'idle' | 'checking' | 'current' | 'ready' | 'installing' | 'error' }
+  | { phase: 'available'; version: string; prerelease: boolean }
+  | { phase: 'downloading'; percent: number };
+
+export type UpdateAction = 'check' | 'update' | 'later' | 'releases';
