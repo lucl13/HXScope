@@ -40,8 +40,12 @@ declare global {
         title?: string;
         multiple?: boolean;
         extensions?: string[];
+        defaultPath?: string;
       }) => Promise<string[]>;
-      pickDirectory?: (options?: { title?: string }) => Promise<string | null>;
+      pickDirectory?: (options?: {
+        title?: string;
+        defaultPath?: string;
+      }) => Promise<string | null>;
     };
   }
 }
@@ -442,6 +446,24 @@ export function suggestMsMetadata(paths: string[]): Promise<{ files: WizardMSFil
     body: JSON.stringify({ paths }),
   });
 }
+
+export interface Baf2SqlStatus {
+  available: boolean;
+  via: 'baf2sql' | 'msconvert' | null;
+  library_path: string | null;
+  installable: boolean;
+  platform: string;
+  target_path: string;
+  size_mb: number;
+  reason: string | null;
+}
+
+export const fetchBaf2SqlStatus = () => jsonFetch<Baf2SqlStatus>('/api/import/baf2sql/status');
+
+export const installBaf2Sql = (acceptedTerms: boolean) => jsonFetch<Baf2SqlStatus>('/api/import/baf2sql/install', {
+  method: 'POST',
+  body: JSON.stringify({ accepted_terms: acceptedTerms }),
+});
 
 export function startProjectBuild(body: {
   project_name: string;

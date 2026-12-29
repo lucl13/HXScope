@@ -38,7 +38,7 @@ const packages = stage + '/python/lib/python3.12/site-packages';
 run('uv', 'pip', 'install', '--python', python, '--target', packages, '--only-binary=:all:', '--link-mode', 'copy',
   '-r', 'requirements-macos.txt');
 cpSync('../backend/hxscope', packages + '/hxscope', {
-  recursive: true, filter: path => !/__pycache__|_frontend_dist/.test(path),
+  recursive: true, filter: path => !/__pycache__|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
 });
 // Keep startup bytecode and the analyzed demo inside the signed bundle.
 run(python, '-I', '-c', `

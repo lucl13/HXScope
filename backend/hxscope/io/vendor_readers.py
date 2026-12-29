@@ -14,15 +14,22 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
+import hashlib
+from http.client import HTTPException as HTTPDownloadError
 import importlib.util
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from typing import TYPE_CHECKING, Iterator, Optional
+from urllib.request import urlopen
 
 import numpy as np
 
@@ -474,6 +481,102 @@ def iter_agilent_d_scans(
 # 4. Bruker Q-TOF .d (analysis.baf via native baf2sql C library or msconvert)
 # ---------------------------------------------------------------------------
 
+BAF2SQL_SOURCE = "https://github.com/gtluu/pyBaf2Sql/tree/b9fdcca8e78693245af304a8561f5abf8e18e95c"
+_BAF2SQL_BASE_URL = "https://raw.githubusercontent.com/gtluu/pyBaf2Sql/b9fdcca8e78693245af304a8561f5abf8e18e95c/Baf2Sql/"
+_BAF2SQL_DOWNLOADS = {
+    "Linux": ("libbaf2sql_c.so", "0e239c8e657ba03a94e8744ae2ac36bf46aa4431fd587cdcb152b6167d474f4a", 20.4),
+    "Windows": ("baf2sql_c.dll", "e916692e005e295ada0dc751064bc100216082e9fe6fa5c6c32e24986c161f73", 16.9),
+}
+_BAF2SQL_INSTALL_LOCK = threading.Lock()
+
+
+def get_baf2sql_status() -> dict:
+    """Describe BAF support on this backend host without downloading anything."""
+    system, machine = platform.system(), platform.machine()
+    installable = system in _BAF2SQL_DOWNLOADS and machine.lower() in {"x86_64", "amd64"}
+    filename, _, size_mb = _BAF2SQL_DOWNLOADS.get(system, _BAF2SQL_DOWNLOADS["Linux"])
+    library = resolve_baf2sql_library()
+    converter = resolve_msconvert_binary() if library is None else None
+    return {
+        "available": library is not None or converter is not None,
+        "via": "baf2sql" if library is not None else "msconvert" if converter is not None else None,
+        "library_path": str(library) if library is not None else None,
+        "installable": installable,
+        "platform": f"{system}-{machine}",
+        "target_path": str(Path.home() / ".hxscope" / "lib" / filename),
+        "size_mb": size_mb,
+        "reason": None if installable else (
+            "Bruker distributes baf2sql for Linux x86_64 and Windows x86_64 only. "
+            f"Direct installation is unavailable on {system}-{machine}. "
+            "Use Remote SSH to a Linux x86_64 host, or convert to profile .mzML on a supported host."
+        ),
+    }
+
+
+def _baf2sql_manual_instructions(target: Path, url: str, digest: str) -> str:
+    permissions = f" Set permissions to 0755 (chmod 755 {shlex.quote(str(target))})." if platform.system() == "Linux" else ""
+    return (
+        "Offline installation: after accepting Bruker's license terms, download "
+        f"{url} on an internet-connected computer. Verify SHA-256: {digest}. "
+        f"Create {target.parent} on this backend host and copy the verified file to {target}."
+        f"{permissions} In Remote SSH mode, this path is on the server, under the SSH user's home. "
+        "Refresh BAF support status in MS Runs; no restart is needed."
+    )
+
+
+def install_baf2sql_library(*, accepted_terms: bool = False) -> dict:
+    """Install the pinned library only after explicit license acknowledgement."""
+    if accepted_terms is not True:
+        raise ValueError("Accept Bruker's license terms for baf2sql from gtluu/pyBaf2Sql before installing.")
+    with _BAF2SQL_INSTALL_LOCK:
+        status = get_baf2sql_status()
+        if not status["installable"]:
+            raise ValueError(status["reason"])
+        if status["available"]:
+            return status
+        filename, expected_hash, _ = _BAF2SQL_DOWNLOADS[platform.system()]
+        url = _BAF2SQL_BASE_URL + filename
+        target = Path(status["target_path"])
+        temporary = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            digest = hashlib.sha256()
+            size = 0
+            deadline = time.monotonic() + 120
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".baf2sql-", suffix=target.suffix, delete=False) as output:
+                temporary = Path(output.name)
+                with urlopen(url, timeout=30) as response:
+                    if response.status != 200 or not response.url.startswith("https://"):
+                        raise RuntimeError("The BAF library download did not return HTTP 200 over HTTPS.")
+                    while chunk := response.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > 32 * 1024 * 1024 or time.monotonic() > deadline:
+                            raise RuntimeError("The BAF library download exceeded its size or time limit.")
+                        digest.update(chunk)
+                        output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if digest.hexdigest() != expected_hash:
+                raise RuntimeError("BAF library SHA-256 verification failed; nothing was installed.")
+            temporary.chmod(0o755 if platform.system() == "Linux" else 0o600)
+            # A child process releases Windows DLL locks and isolates loader crashes.
+            probe = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", "import ctypes, sys; ctypes.CDLL(sys.argv[1])", str(temporary)],
+                capture_output=True, text=True, timeout=30,
+            )
+            if probe.returncode:
+                raise RuntimeError(f"BAF library could not load on this host: {probe.stderr.strip()[-1000:]}")
+            os.replace(temporary, target)
+        except (OSError, RuntimeError, HTTPDownloadError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"Could not install Bruker BAF support: {exc}\n"
+                + _baf2sql_manual_instructions(target, url, expected_hash)
+            ) from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return get_baf2sql_status()
+
 
 def resolve_baf2sql_library() -> Optional[Path]:
     """Locate Bruker's baf2sql C shared library (Linux x86_64 .so or Windows .dll)."""
@@ -557,12 +660,12 @@ def _baf_unavailable_message(path: Path) -> str:
         return (
             f"Bruker Q-TOF BAF folder ({path.name}) cannot be decoded natively on macOS "
             "because Bruker only provides baf2sql libraries for Linux (x86_64) and Windows. "
-            "Use HXScope Remote SSH on a Linux server with pyBaf2Sql installed, or convert "
+            "Use HXScope Remote SSH on a Linux x86_64 server and choose Install Bruker BAF Support, or convert "
             "to profile .mzML on Windows/Linux with ProteoWizard msconvert."
         )
     return (
         f"Bruker Q-TOF BAF folder ({path.name}) requires either Bruker's baf2sql library "
-        "(install pyBaf2Sql: pip install git+https://github.com/gtluu/pyBaf2Sql.git, or set "
+        "(choose Install Bruker BAF Support in MS Runs, run hxscope install-baf2sql, or set "
         "HXSCOPE_BAF2SQL_LIB) or ProteoWizard msconvert on PATH / HXSCOPE_MSCONVERT."
     )
 

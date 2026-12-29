@@ -3,7 +3,6 @@ import {
   ArrowUpDown,
   Check,
   ChevronDown,
-  Lock,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -258,7 +257,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   }, [filtered, onFilteredIdsChange]);
 
   const virtual = filtered.length > 150;
-  const rowHeight = 64;
+  const rowHeight = 48;
   const [viewport, setViewport] = useState({ top: 0, height: 900 });
   useEffect(() => {
     const tree = treeRef.current;
@@ -345,17 +344,29 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
           />
         </div>
 
-        <div className="search-wrap">
-          <span className="search-icon">
-            <Search size={13} />
-          </span>
-          <input
-            className="search-input"
-            type="text"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter sequence or range..."
-          />
+        <div className="search-row">
+          <div className="search-wrap">
+            <span className="search-icon">
+              <Search size={12} />
+            </span>
+            <input
+              className="search-input"
+              type="text"
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="Filter sequence or range…"
+            />
+          </div>
+          <button
+            type="button"
+            className={`more-filter-btn${moreOpen || extraActiveCount > 0 ? ' active' : ''}`}
+            onClick={() => setMoreOpen((v) => !v)}
+            title="Toggle additional filters (timepoint flags, state, charge, residue overlap)"
+            aria-label="Additional filters"
+          >
+            <SlidersHorizontal size={12} />
+            {extraActiveCount > 0 && <span className="more-filter-cnt">{extraActiveCount}</span>}
+          </button>
         </div>
 
         {/* Row 1: Primary curation scope */}
@@ -396,33 +407,6 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
               </button>
             );
           })}
-        </div>
-
-        {/* Row 3: Compact sort selector + expandable extra filters */}
-        <div className="filter-tools-row">
-          <label className="sort-select-wrap" title="Sort peptide list">
-            <ArrowUpDown size={11} />
-            <select
-              className="sort-select"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SortMode)}
-            >
-              <option value="position">Pos (Start)</option>
-              <option value="min_r2">Lowest R²</option>
-              <option value="qc_asc">Confidence</option>
-              <option value="charge">Charge (z)</option>
-              {hasPfnet && <option value="pfnet_ae">PFNet Max AE</option>}
-            </select>
-          </label>
-          <button
-            type="button"
-            className={`more-filter-btn${moreOpen || extraActiveCount > 0 ? ' active' : ''}`}
-            onClick={() => setMoreOpen((v) => !v)}
-            title="Toggle additional filters (timepoint flags, state, charge, residue overlap)"
-          >
-            <SlidersHorizontal size={11} />
-            <span>Filters{extraActiveCount > 0 ? ` (${extraActiveCount})` : ''}</span>
-          </button>
         </div>
 
         {/* Collapsible extra filters drawer */}
@@ -521,14 +505,30 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
       </div>
 
       <div className="tree-group-hdr">
-        <ChevronDown size={13} />
-        <span>{projectLabel.toUpperCase()}</span>
+        <span className="tree-group-title">
+          <ChevronDown size={12} />
+          <span>{projectLabel.toUpperCase()}</span>
+        </span>
+        <label className="sort-inline" title="Sort peptide list">
+          <ArrowUpDown size={10} />
+          <select
+            className="sort-select"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as SortMode)}
+          >
+            <option value="position">Pos</option>
+            <option value="min_r2">Lowest R²</option>
+            <option value="qc_asc">QC</option>
+            <option value="charge">Charge</option>
+            {hasPfnet && <option value="pfnet_ae">PFNet AE</option>}
+          </select>
+        </label>
       </div>
 
       <div className="pep-tree" ref={treeRef} style={virtual ? {
         overflowAnchor: 'none',
       } : undefined}>
-        {first > 0 && <div style={{ flex: 'none', height: first * rowHeight - 4 }}/>}
+        {first > 0 && <div style={{ flex: 'none', height: first * rowHeight }}/>}
         {filtered.length === 0 ? (
           <div className="empty-filter-note">
             No peptides match current filters.
@@ -542,7 +542,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
             return (
               <div
                 key={p.peptide_id}
-                style={virtual ? { height: rowHeight - 4 } : undefined}
+                style={virtual ? { height: rowHeight - 2 } : undefined}
                 data-peptide-id={p.peptide_id}
                 className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
                   p.peptide_qc === 'excluded' ? ' rejected' : ''
@@ -560,15 +560,12 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
                   </span>
                   <span className="pep-tags">
                     <span
-                      className={`pep-qc-pill st-${p.peptide_qc}${
-                        p.peptide_qc_manual ? ' manual' : ''
-                      }`}
+                      className={`pep-qc-pill st-${p.peptide_qc}`}
                       title={`Peptide QC: ${p.peptide_qc.toUpperCase()} (${
                         p.peptide_qc_manual ? 'Manual' : 'Auto'
                       })`}
                     >
                       {PEP_QC_SHORT[p.peptide_qc]}
-                      {p.peptide_qc_manual && <Lock size={8} strokeWidth={2.5} />}
                     </span>
                     <span className="z-tag">+{p.charge}</span>
                   </span>
@@ -590,7 +587,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
           })
         )}
         {first + visible.length < filtered.length && <div style={{ flex: 'none',
-          height: (filtered.length - first - visible.length) * rowHeight - 4 }}/>}
+          height: (filtered.length - first - visible.length) * rowHeight }}/>}
       </div>
     </aside>
   );

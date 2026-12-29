@@ -117,8 +117,8 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => !saving && onClose()}>
-      <div className="modal-box modal-box-wide" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop">
+      <div className="modal-box modal-box-wide" role="dialog" aria-modal="true" aria-label="Project Settings">
         <div className="modal-hdr-row">
           <div>
             <h3 style={{ margin: '0 0 4px 0', fontSize: 15 }}>Project Settings &amp; Sample Table</h3>

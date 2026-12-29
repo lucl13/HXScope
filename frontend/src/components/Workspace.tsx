@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { shortcut, usePreferences } from '../shortcuts';
 import { History, Redo2, X } from 'lucide-react';
 import { listTasks, type Task, desktopSession, projectHistory, type ReviewLog } from '../api';
+import { ConnectionButton } from './Desktop';
 import { targetKey } from '../../../electron/target';
 import type { ProjectSummary } from '../types';
 
@@ -114,19 +115,28 @@ export function WorkspaceBar({ project, move, open, review }: {
     window.addEventListener('hxscope-history', history);
     return () => window.removeEventListener('hxscope-history', history);
   }, []);
+  const counts = project?.confidence_counts || {};
   return <footer className="workspace-bar" data-undo={undo} data-redo={redo}>
+    <ConnectionButton path={project?.project_dir} statusBar />
     {project?.loaded && <>
-      <span>{project.reviewed_count || 0} / {project.peptides?.length} reviewed</span>
+      <span className="status-qc" title="Measurement confidence counts (High / Medium / Low)">
+        <span className="status-qc-item high"><span className="sdot" />{counts.high || 0}</span>
+        <span className="status-qc-item med"><span className="sdot" />{counts.medium || 0}</span>
+        <span className="status-qc-item low"><span className="sdot" />{counts.low || 0}</span>
+      </span>
+      <span className="status-sep" />
+      <span>{project.reviewed_count || 0}/{project.peptides?.length ?? 0} reviewed</span>
+      <span className="status-sep" />
       <span className={status === 'Save failed' ? 'save-error' : ''} role="status">{status}</span>
-      <button onClick={() => setShow(true)}><History size={13}/> History</button>
-      <button disabled={!redo} onClick={() => move('redo')} title={`Redo (${shortcut(keys.redo)})`}><Redo2 size={13}/> Redo</button>
+      <button onClick={() => setShow(true)}><History size={12}/> History</button>
+      <button disabled={!redo} onClick={() => move('redo')} title={`Redo (${shortcut(keys.redo)})`}><Redo2 size={12}/> Redo</button>
     </>}
     <span style={{ flex: 1 }}/>
     {restored && <button onClick={() => setRestored(false)}>Session restarted · Check pending edits and jobs ×</button>}
-    {desktopSession.target?.mode === 'ssh' && <span title="Server round trip">{taskError ? 'SSH' : 'SSH connected'} · {latency}</span>}
+    {desktopSession.target?.mode === 'ssh' && <span className="status-meta" title="Server round trip">{taskError ? 'SSH' : 'SSH connected'} · {latency}</span>}
     <button onClick={() => setPanel(true)}>Tasks{active && ' · ' + active.current + '/' + active.total}</button>
-    {panel && <div className="modal-backdrop" onClick={() => setPanel(false)}>
-      <section className="modal-box work-list" role="dialog" aria-label="Background Tasks" onClick={e => e.stopPropagation()}>
+    {panel && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setPanel(false); }}>
+      <section className="modal-box work-list" role="dialog" aria-label="Background Tasks">
         <button className="icon-close" aria-label="Close tasks" onClick={() => setPanel(false)}><X size={16}/></button>
         <h3>Background Tasks</h3>
         {taskError ? <p>{taskError}</p> : !tasks.length && <p>No tasks in this session</p>}
@@ -141,8 +151,8 @@ export function WorkspaceBar({ project, move, open, review }: {
         </div>)}
       </section>
     </div>}
-    {show && <div className="modal-backdrop" onClick={() => setShow(false)}>
-      <section className="modal-box work-list" role="dialog" aria-label="Edit History" onClick={e => e.stopPropagation()}>
+    {show && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setShow(false); }}>
+      <section className="modal-box work-list" role="dialog" aria-label="Edit History">
         <button className="icon-close" aria-label="Close history" onClick={() => setShow(false)}><X size={16}/></button>
         <h3>Edit History</h3>
         {error && <div className="error-banner">{error}</div>}

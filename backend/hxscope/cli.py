@@ -17,6 +17,35 @@ from hxscope import __version__
 from hxscope.updates import check
 
 
+def _cmd_install_baf2sql(args: argparse.Namespace) -> int:
+    from hxscope.io.vendor_readers import BAF2SQL_SOURCE, get_baf2sql_status, install_baf2sql_library
+
+    status = get_baf2sql_status()
+    if status["available"]:
+        print(json.dumps(status, indent=2))
+        return 0
+    if not status["installable"]:
+        print(status["reason"], file=sys.stderr)
+        return 1
+    print(f"Bruker's baf2sql library (~{status['size_mb']} MB) comes from gtluu/pyBaf2Sql: {BAF2SQL_SOURCE}")
+    print(f"Subject to Bruker's license terms. Install on {status['platform']} at {status['target_path']}.")
+    accepted = args.accept_terms
+    if not accepted and sys.stdin.isatty():
+        try:
+            accepted = input("Acknowledge the source and accept Bruker's license terms? [y/N] ").strip().lower() in {"y", "yes"}
+        except (EOFError, KeyboardInterrupt):
+            accepted = False
+    if not accepted:
+        print("Not installed. Explicit consent is required; use --accept-terms for headless installation.", file=sys.stderr)
+        return 1
+    try:
+        print(json.dumps(install_baf2sql_library(accepted_terms=True), indent=2))
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
     from hxscope.io.peptide_list import preview_peptide_list
 
@@ -214,6 +243,10 @@ def main(argv: list[str] | None = None) -> int:
 
     update = sub.add_parser("update", help="Check PyPI and offer to update HXScope")
     update.add_argument("--check", action="store_true", help="Check without installing")
+
+    baf = sub.add_parser("install-baf2sql", help="Install optional Bruker BAF support on this host")
+    baf.add_argument("--accept-terms", action="store_true", help="Acknowledge gtluu/pyBaf2Sql as the source and accept Bruker's baf2sql license terms")
+    baf.set_defaults(func=_cmd_install_baf2sql)
 
     p_insp = sub.add_parser(
         "inspect-peptides",

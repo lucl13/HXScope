@@ -27,6 +27,7 @@ export function Commands() {
   };
   useEffect(() => {
     const off = window.hxscope?.onCommand?.(run);
+    const openPalette = () => run('palette');
     const key = (e: KeyboardEvent) => {
       const id = matchKey(e, keys);
       if (!id || (id !== 'palette' && !actions.includes(id)) || ['undo','redo','grid'].includes(id)) return;
@@ -35,8 +36,13 @@ export function Commands() {
       e.preventDefault();
       if (!e.repeat) run(id);
     };
+    window.addEventListener('hxscope-palette', openPalette);
     window.addEventListener('keydown', key);
-    return () => { off?.(); window.removeEventListener('keydown', key); };
+    return () => {
+      off?.();
+      window.removeEventListener('hxscope-palette', openPalette);
+      window.removeEventListener('keydown', key);
+    };
   }, [keys]);
   useEffect(() => { list.current?.children[row]?.scrollIntoView({ block: 'nearest' }); }, [row]);
   if (!shown) return null;
@@ -49,8 +55,8 @@ export function Commands() {
     if (['history','grid','undo','redo'].includes(id) && !document.querySelector('.pep-seq')) return false;
     return label.toLowerCase().includes(query.replace(/^>/, '').trim().toLowerCase());
   });
-  return <div className="modal-backdrop recent-overlay command-overlay" onClick={() => setShown(false)}>
-    <section role="dialog" aria-label="Command Palette" className="recent-panel" onClick={e => e.stopPropagation()}>
+  return <div className="modal-backdrop recent-overlay command-overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShown(false); }}>
+    <section role="dialog" aria-label="Command Palette" className="recent-panel">
       <input autoFocus className="modal-input" value={query} placeholder="Type a command" aria-label="Command"
         onChange={e => { setQuery(e.target.value); setRow(0); }}
         onKeyDown={e => {

@@ -7,7 +7,16 @@ const { _electron } = require('playwright-core');
 async function smoke() {
   const dir = mkdtempSync(join(tmpdir(), 'hxscope-smoke-'));
   const bundle = process.env.HXSCOPE_CHECK_APP;
-  const executablePath = bundle ? resolve(bundle, process.platform === 'win32' ? 'HXScope.exe' : 'HXScope') : require('electron');
+  const executablePath = bundle
+    ? resolve(
+        bundle,
+        process.platform === 'darwin'
+          ? 'Contents/MacOS/HXScope'
+          : process.platform === 'win32'
+            ? 'HXScope.exe'
+            : 'HXScope',
+      )
+    : require('electron');
   let desktop;
   try {
     desktop = await _electron.launch({
@@ -38,6 +47,7 @@ async function smoke() {
     assert.equal(await page.locator('.connection-badge').innerText(), 'Local');
     assert.equal(await peptides.count(), 6);
     await page.locator('.tab-item-peptide.active').waitFor();
+    await page.locator('.pep-qc-bar').waitFor();
     await page.keyboard.press('b');
     await page.locator('.tab-item-grid.active').waitFor();
     await page.keyboard.press('b');
@@ -66,9 +76,16 @@ async function smoke() {
       await page.evaluate(() => window.hxscope.disconnect());
       await page.getByText('Connect to Host…', { exact: true }).click();
       await page.getByText(process.env.HXSCOPE_CHECK_SSH, { exact: true }).click();
-      await page.getByText('Open Project', { exact: true }).waitFor({ timeout: 600000 });
+      const openBtn = page.getByText('Open Project', { exact: true });
+      const errBanner = page.locator('.connection-panel .error-banner');
+      await Promise.race([
+        openBtn.waitFor({ timeout: 300000 }),
+        errBanner.waitFor({ timeout: 300000 }).then(async () => {
+          throw new Error('SSH connection failed: ' + await errBanner.innerText());
+        }),
+      ]);
       assert.equal(await page.locator('.connection-badge').innerText(), 'SSH: ' + process.env.HXSCOPE_CHECK_SSH);
-      await page.getByText('Open Project', { exact: true }).click();
+      await openBtn.click();
       await page.getByText('RemoteDemo.hdxproj', { exact: true }).first().dblclick();
       await peptides.first().waitFor();
       console.log('Automatic SSH setup, remote browsing and project open passed.');

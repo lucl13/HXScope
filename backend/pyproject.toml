@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "HXScope"
-version = "0.1.0"
+version = "0.1.2"
 description = "Interactive HX-MS spectral analysis, peak curation, and isotopic envelope review studio"
 dynamic = ["readme"]
 requires-python = ">=3.11"
@@ -68,6 +68,7 @@ hxscope = "hxscope.cli:main"
 
 [tool.hatch.build]
 artifacts = ["hxscope/_frontend_dist/**"]
+exclude = ["**/libbaf2sql_c.so*", "**/baf2sql_c.dll"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["hxscope"]

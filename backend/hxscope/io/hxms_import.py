@@ -15,6 +15,7 @@ from typing import Optional
 
 import numpy as np
 
+from hxscope import __version__
 from hxscope.core.chemistry import (
     DEUTERIUM_SHIFT,
     isotope_channel_mzs,
@@ -488,7 +489,7 @@ def load_hxms_to_project(
         db.set_meta("ph_read", ph_read)
         db.set_meta("source_type", "hxms")
         db.set_meta("source_hxms", str(hxms_p))
-        db.set_meta("version", "0.1.0")
+        db.set_meta("version", __version__)
         db.save_config(cfg)
         db.save_peptides(targets)
         for spec in sorted(file_key_to_spec.values(), key=lambda s: s.file_id):

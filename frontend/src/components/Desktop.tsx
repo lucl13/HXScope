@@ -29,7 +29,7 @@ function recent(): Remote[] {
 export function SettingsButton() {
   const { keys } = usePreferences();
   return <button className="btn-ghost app-settings" aria-label="Settings" title={`Settings (${shortcut(keys.settings)})`}
-    onClick={() => window.dispatchEvent(new Event('hxscope-settings'))}><Settings size={16}/></button>;
+    onClick={() => window.dispatchEvent(new Event('hxscope-settings'))}><Settings size={14}/></button>;
 }
 
 export function DesktopStart() {
@@ -171,18 +171,22 @@ export function DesktopStart() {
   </main>;
 }
 
-export function ConnectionButton({ path }: { path?: string | null }) {
+export function ConnectionButton({ path, statusBar = false }: { path?: string | null; statusBar?: boolean }) {
   const [open, setOpen] = useState(false);
   const target = desktopSession.target;
   if (!target) return null;
   const ssh = target.mode === 'ssh';
   const label = ssh ? 'SSH: ' + target.host : 'Local';
   return <>
-    <button className="btn-ghost connection-badge" onClick={() => setOpen(true)} title={label + ' • Manage connection'}>
-      {ssh ? <Server size={14}/> : <Laptop size={14}/>} <span>{label}</span><ChevronDown size={13}/>
+    <button
+      className={statusBar ? `status-remote connection-badge${ssh ? ' ssh' : ''}` : 'btn-ghost connection-badge'}
+      onClick={() => setOpen(true)}
+      title={label + ' • Manage connection'}
+    >
+      {ssh ? <Server size={12}/> : <Laptop size={12}/>} <span>{label}</span>{!statusBar && <ChevronDown size={13}/>}
     </button>
-    {open && <div className="modal-backdrop" onClick={() => setOpen(false)}>
-      <div className="modal-box session-info" onClick={e => e.stopPropagation()}>
+    {open && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setOpen(false); }}>
+      <div className="modal-box session-info">
         <button className="icon-close" onClick={() => setOpen(false)} aria-label="Close"><X size={16}/></button>
         <h3>{label}</h3>
         <strong>{ssh ? 'Server project' : 'Local project'}</strong>

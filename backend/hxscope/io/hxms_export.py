@@ -19,6 +19,7 @@ from typing import Literal, Optional
 
 import numpy as np
 
+from hxscope import __version__
 from hxscope.core.chemistry import DEUTERIUM_SHIFT, PROTON_MASS
 from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
 from hxscope.core.isotopes import C13_SHIFT
@@ -352,7 +353,7 @@ def build_hxms_text(
         f"METADATA    D2O_SATURATION      {d2o_sat:g}",
         "REMARK      DATATYPE            ENVELOPE",
         f"REMARK      HXMS_DATA_FORMAT    v1.0_{today_str}",
-        "REMARK      SOFTWARE            HXScope_0.1.0",
+        f"REMARK      SOFTWARE            HXScope_{__version__}",
     ]
     if len(rep_map) > 1:
         rep_desc = _rep_description(rep_map)

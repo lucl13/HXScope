@@ -1,10 +1,13 @@
-name: Release Wheel (GitHub + PyPI)
+name: Release (GitHub + PyPI)
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-wheel:
@@ -37,28 +40,151 @@ jobs:
           name: hxscope-wheel
           path: dist/hxscope-*.whl
 
+  build-desktop:
+    name: Desktop ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            build: dmg
+            artifact: '*.dmg'
+          - os: ubuntu-22.04
+            arch: x64
+            build: appimage
+            artifact: '*.AppImage'
+          - os: windows-2025
+            arch: x64
+            build: windows
+            artifact: '*-Setup.exe'
+    defaults:
+      run:
+        working-directory: electron
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            electron/package-lock.json
+            frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Install frontend and desktop dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: |
+          npm --prefix ../frontend ci
+          npm ci
+      - name: Install AppImage and desktop test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools xvfb xauth openssh-server libgtk-3-0 libnss3 libgbm1 libasound2
+      - name: Locate NSIS
+        if: runner.os == 'Windows'
+        run: |
+          $dir = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$dir\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$dir\makensis.exe")) { throw 'NSIS is missing' }
+          $dir >> $env:GITHUB_PATH
+      - name: Build installer
+        run: npm run ${{ matrix.build }}
+      - name: Prepare macOS bundle for testing
+        if: runner.os == 'macOS'
+        run: echo "HXSCOPE_CHECK_APP=$PWD/build/stage/out/HXScope-darwin-arm64/HXScope.app" >> "$GITHUB_ENV"
+      - name: Install the Windows application
+        if: runner.os == 'Windows'
+        run: |
+          $setup = Get-Item release\*-Setup.exe
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          $dir = "$env:LOCALAPPDATA\Programs\HXScope"
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dir\HXScope.exe")) { throw 'Installation failed' }
+          "HXSCOPE_CHECK_APP=$dir" >> $env:GITHUB_ENV
+      - name: Extract the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          ./release/*.AppImage --appimage-extract > /dev/null
+          echo "HXSCOPE_CHECK_APP=$PWD/squashfs-root" >> "$GITHUB_ENV"
+      - name: Test the bundled Python environment
+        run: node --test checks.cjs
+      - name: Test macOS desktop
+        if: runner.os == 'macOS'
+        run: node smoke.cjs
+      - name: Test Windows desktop
+        if: runner.os == 'Windows'
+        run: node smoke.cjs
+      - name: Test Linux desktop with a loopback SSH host
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/hxscope-ssh"
+          mkdir -m 700 "$dir"
+          ssh-keygen -q -t ed25519 -N '' -f "$dir/host"
+          ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
+          echo "[127.0.0.1]:22347 $(cat "$dir/host.pub")" > "$dir/known_hosts"
+          cat > "$dir/config" <<CONFIG
+          Host hxscope-loopback
+            HostName 127.0.0.1
+            Port 22347
+            IdentityFile $dir/client
+            IdentitiesOnly yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+          CONFIG
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f /dev/null -h "$dir/host" -p 22347 \
+            -o ListenAddress=127.0.0.1 -o PidFile="$dir/pid" -o PasswordAuthentication=no \
+            -o UsePAM=yes -o AllowUsers="$USER" -o AuthorizedKeysFile="$dir/client.pub" -o StrictModes=no
+          trap 'sudo kill "$(cat "$dir/pid")"' EXIT
+          ssh -F "$dir/config" hxscope-loopback true
+          cp -R "$HXSCOPE_CHECK_APP/resources/Demo.hdxproj" "$HOME/RemoteDemo.hdxproj"
+          export HXSCOPE_CHECK_SSH=hxscope-loopback HXSCOPE_SSH_CONFIG="$dir/config"
+          xvfb-run -a node smoke.cjs
+      - name: Uninstall the Windows application
+        if: runner.os == 'Windows'
+        run: |
+          $p = Start-Process "$env:HXSCOPE_CHECK_APP\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$env:HXSCOPE_CHECK_APP\HXScope.exe")) { throw 'Uninstall failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HXScope-${{ runner.os }}-${{ matrix.arch }}
+          path: electron/release/${{ matrix.artifact }}
+          if-no-files-found: error
+          compression-level: 0
+
   github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-wheel
+    needs: [build-wheel, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download wheel artifact
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: hxscope-wheel
-          path: dist
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/hxscope-*.whl
+          files: release-assets/*
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-wheel
+    needs: [build-wheel, build-desktop]
     runs-on: ubuntu-latest
     environment:
       name: pypi

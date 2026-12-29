@@ -15,7 +15,6 @@ import {
   Moon,
   Plus,
   RotateCcw,
-  Settings,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -53,16 +52,22 @@ import {
   uploadHxmsFile,
 } from './api';
 import { ImportWizard } from './components/ImportWizard';
+import { FileMenu } from './components/FileMenu';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { lastView, useHistoryState, useView, WorkspaceBar } from './components/Workspace';
 import { alreadyOpen } from '../../electron/target';
 import { RecentButton, rememberProject } from './components/Recent';
-import { ConnectionButton, SettingsButton, useDesktopActivity } from './components/Desktop';
+import { SettingsButton, useDesktopActivity } from './components/Desktop';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
 import { UptakeGridView } from './components/UptakeGridView';
+import {
+  parentDir,
+  rememberParentDirectory,
+  resolveDefaultDirectory,
+} from './fileDialogMemory';
 import { getCanonicalStates } from './stateColors';
 import type {
   ConfidenceLevel,
@@ -72,6 +77,8 @@ import type {
   RowPatchResponse,
   UptakeGridResponse,
 } from './types';
+
+const HXMS_EXTENSIONS = ['.hxms'];
 
 const peptideQcOptions = [
   { level: 'high', label: 'High', key: '1' },
@@ -121,7 +128,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [showPfnet, setShowPfnet] = useState(true);
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(286);
+  const [sidebarWidth, setSidebarWidth] = useState(264);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [mainTab, setMainTab] = useState<'detail' | 'grid'>('detail');
   useView(project?.project_dir, activePeptideId, mainTab === 'grid');
@@ -879,21 +886,37 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   }, []);
 
   const handleOpenProjectClick = useCallback(async () => {
+    const defaultPath = resolveDefaultDirectory([
+      projectPathInput,
+      parentDir(project?.project_dir),
+    ]);
     if (local && window.hxscope?.pickDirectory) {
-      const dir = await window.hxscope.pickDirectory({ title: 'Open .hdxproj Directory' });
+      const dir = await window.hxscope.pickDirectory({
+        title: 'Open .hdxproj Directory',
+        defaultPath,
+      });
       if (dir) {
+        rememberParentDirectory(dir);
         await handleOpenProjectPath(dir);
       }
       return;
     }
     setOpenModalVisible(true);
-  }, [handleOpenProjectPath]);
+  }, [handleOpenProjectPath, project?.project_dir, projectPathInput]);
 
   useEffect(() => {
     if (!desktopSession.id) return;
     const actions: Record<string, () => void> = {
       new: () => { setMinimized(false); setWizardVisible(true); },
       open: () => void handleOpenProjectClick(),
+      'load-hxms': () => { setHxmsLoadError(null); setHxmsModalVisible(true); },
+      'project-settings': () => { if (project?.loaded) setSettingsModalVisible(true); },
+      export: () => {
+        if (!project?.loaded) return;
+        setHxmsProteinName(project.protein_name || project.name || 'PROTEIN');
+        setHxmsD2o(String(project.config?.d2o_fraction ?? 0.863));
+        setExportModalVisible(true);
+      },
       grid: () => setMainTab(prev => prev === 'detail' ? 'grid' : 'detail'),
       undo: () => void historyMove('undo'),
       redo: () => void historyMove('redo'),
@@ -919,6 +942,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           hxms_path: hxmsPath.trim(),
           output_dir: hxmsOutDirInput.trim() || undefined,
         });
+        rememberParentDirectory(hxmsPath.trim());
         setHxmsModalVisible(false);
         setHxmsBrowserVisible(false);
         await handleOpenProjectPath(res.project_dir);
@@ -1150,88 +1174,47 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
 
   return (
     <div className="app-frame">
-      {/* Top Application Bar */}
+      {/* Top VS Code Titlebar */}
       <header className="titlebar">
         <div className="tb-left">
           <div className="app-logo">
             <span className="logo-hx">HX</span>
             <span className="logo-scope">Scope</span>
           </div>
-          <span className="tb-divider" />
-          <ConnectionButton path={project?.project_dir} />
-          <span className="proj-chip" title={project?.project_dir || ''}>
-            {project?.loaded ? `${project.name}.hdxproj` : 'No project open'}
-          </span>
-          <span className="tb-divider" />
-          <button
-            className={project?.loaded ? 'btn-ghost' : 'btn-primary'}
-            disabled={websiteDemo}
-            title={websiteDemo ? 'Use the installed app to import your own data' : undefined}
-            onClick={() => { setMinimized(false); setWizardVisible(true); }}
-          >
-            <Plus size={13} />
-            <span>New</span>
-          </button>
-          <button
-            className="btn-ghost"
-            disabled={websiteDemo}
-            title={websiteDemo ? 'The website demo uses an isolated example project' : undefined}
-            onClick={handleOpenProjectClick}
-          >
-            <FolderOpen size={13} />
-            <span>Open</span>
-          </button>
-          <button
-            className="btn-ghost"
-            disabled={websiteDemo}
-            onClick={() => {
+          <FileMenu
+            projectLoaded={Boolean(project?.loaded)}
+            desktop={Boolean(window.hxscope)}
+            websiteDemo={websiteDemo}
+            onNew={() => { setMinimized(false); setWizardVisible(true); }}
+            onOpen={() => void handleOpenProjectClick()}
+            onRecent={() => window.dispatchEvent(new Event('hxscope-recent'))}
+            onLoadHxms={() => {
               setHxmsLoadError(null);
               setHxmsModalVisible(true);
             }}
-            title={websiteDemo
-              ? 'Use the installed app to load your own HXMS files'
-              : 'Load an existing .hxms file directly for uptake, envelope, and PFNet QC'}
-          >
-            <FileText size={13} />
-            <span>Load HXMS</span>
-          </button>
+            onProjectSettings={() => setSettingsModalVisible(true)}
+            onExport={openExportDialog}
+            onNewWindow={window.hxscope?.newWindow}
+            onCloseWorkspace={window.hxscope?.disconnect}
+          />
+        </div>
+
+        <div className="tb-center">
+          <span className="titlebar-project" title={project?.project_dir || ''}>
+            {project?.loaded ? `${project.name}.hdxproj` : 'No project open'}
+          </span>
         </div>
 
         <div className="tb-right">
           {project?.loaded && (
-            <div className="summary-pills">
-              <span className="sum-pill sum-high" title="High confidence measurements">
-                <span className="sdot" />
-                {counts.high || 0}
-              </span>
-              <span className="sum-pill sum-med" title="Medium confidence (review)">
-                <span className="sdot" />
-                {counts.medium || 0}
-              </span>
-              <span className="sum-pill sum-low" title="Low confidence measurements">
-                <span className="sdot" />
-                {counts.low || 0}
-              </span>
-            </div>
-          )}
-          {window.hxscope ? <SettingsButton/> : <button
-            className="btn-ghost compact-action"
-            aria-label={theme === 'light' ? 'One Dark' : 'One Light'}
-            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-            title="Switch between Zed One Dark and Zed One Light"
-          >
-            {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
-            <span>{theme === 'light' ? 'One Dark' : 'One Light'}</span>
-          </button>}
-          {project?.loaded && (
             <button
               className="btn-ghost compact-action"
-              aria-label={window.hxscope ? "Project Settings" : "Settings"}
+              aria-label="Project Settings"
               onClick={() => setSettingsModalVisible(true)}
               title="Edit project parameters, protein sequence, and actual sample timepoints"
             >
-              {window.hxscope ? <SlidersHorizontal size={13}/> : <Settings size={13}/>}
-              <span>{window.hxscope ? "Project" : "Settings"}</span>
+              <SlidersHorizontal size={12} />
+              <span>Project</span>
             </button>
           )}
           {project?.loaded && (
@@ -1249,16 +1232,24 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   : 'Open PFNet options (PFNet environment not detected)'
               }
             >
-              <Sparkles size={13} />
+              <Sparkles size={12} />
               <span>PFNet</span>
             </button>
           )}
           {project?.loaded && (
-            <button className="btn-primary" onClick={openExportDialog}>
-              <Download size={13} />
-              <span>Export HXMS</span>
+            <button className="btn-primary tb-export-btn" onClick={openExportDialog} title="Export HXMS / CSV">
+              <Download size={12} />
+              <span>Export</span>
             </button>
           )}
+          {window.hxscope ? <SettingsButton/> : <button
+            className="btn-ghost compact-action"
+            aria-label={theme === 'light' ? 'One Dark' : 'One Light'}
+            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            title="Switch between Zed One Dark and Zed One Light"
+          >
+            {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+          </button>}
         </div>
       </header>
 
@@ -1699,9 +1690,16 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         <ServerFileBrowser
           title="Open .hdxproj Project"
           mode="project"
-          initialDirectory={projectPathInput || undefined}
+          initialDirectory={resolveDefaultDirectory([
+            projectPathInput,
+            parentDir(project?.project_dir),
+          ])}
           onSelect={([dir]) => {
-            setProjectPathInput(dir.substring(0, dir.lastIndexOf('/')) || '/');
+            const parent = parentDir(dir);
+            if (parent) {
+              setProjectPathInput(parent);
+              rememberParentDirectory(dir);
+            }
             handleOpenProjectPath(dir);
           }}
           onClose={() => setOpenModalVisible(false)}
@@ -1710,11 +1708,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
 
       {/* Load .hxms Modal */}
       {hxmsModalVisible && (
-        <div
-          className="modal-backdrop"
-          onClick={() => !hxmsLoading && setHxmsModalVisible(false)}
-        >
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop">
+          <div className="modal-box" role="dialog" aria-modal="true" aria-label="Load HXMS File">
             <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Load HXMS File</h3>
             <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
               Opens any standard <code>.hxms</code> file directly in HXScope with raw uptake,
@@ -1738,8 +1733,18 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                     className="btn-ghost"
                     onClick={async () => {
                       if (!local || !window.hxscope?.pickFiles) return setHxmsBrowserVisible(true);
-                      const [file] = await window.hxscope.pickFiles({ title: 'Open HXMS', extensions: ['hxms'] });
-                      if (file) setHxmsPathInput(file);
+                      const [file] = await window.hxscope.pickFiles({
+                        title: 'Open HXMS',
+                        extensions: ['hxms'],
+                        defaultPath: resolveDefaultDirectory([
+                          parentDir(hxmsPathInput),
+                          parentDir(project?.project_dir),
+                        ]),
+                      });
+                      if (file) {
+                        rememberParentDirectory(file);
+                        setHxmsPathInput(file);
+                      }
                     }}
                     disabled={hxmsLoading}
                   >
@@ -1824,9 +1829,16 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         <ServerFileBrowser
           title="Select .hxms File"
           mode="file"
-          extensions={['.hxms']}
+          extensions={HXMS_EXTENSIONS}
+          initialDirectory={resolveDefaultDirectory([
+            parentDir(hxmsPathInput),
+            parentDir(project?.project_dir),
+          ])}
           onSelect={([filePath]) => {
-            if (filePath) setHxmsPathInput(filePath);
+            if (filePath) {
+              rememberParentDirectory(filePath);
+              setHxmsPathInput(filePath);
+            }
             setHxmsBrowserVisible(false);
           }}
           onClose={() => setHxmsBrowserVisible(false)}
@@ -1834,11 +1846,26 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       )}
 
       {/* 4-Step Visual Import Wizard */}
-      {desktopSession.id && <WorkspaceBar review={review} project={project} move={historyMove} open={handleOpenProjectPath}/>}
+      {desktopSession.id ? (
+        <WorkspaceBar review={review} project={project} move={historyMove} open={handleOpenProjectPath}/>
+      ) : project?.loaded ? (
+        <footer className="workspace-bar">
+          <span className="status-qc" title="Measurement confidence counts (High / Medium / Low)">
+            <span className="status-qc-item high"><span className="sdot" />{counts.high || 0}</span>
+            <span className="status-qc-item med"><span className="sdot" />{counts.medium || 0}</span>
+            <span className="status-qc-item low"><span className="sdot" />{counts.low || 0}</span>
+          </span>
+          <span className="status-sep" />
+          <span>{project.reviewed_count || 0}/{project.peptides?.length ?? 0} reviewed</span>
+          <span style={{ flex: 1 }} />
+          <span className="status-meta">{project.name}.hdxproj</span>
+        </footer>
+      ) : null}
       {wizardVisible && (
         <ImportWizard
           minimized={minimized}
           minimize={desktopSession.id ? () => setMinimized(true) : undefined}
+          projectDir={project?.project_dir}
           onClose={() => setWizardVisible(false)}
           onProjectBuilt={(dir) => handleOpenProjectPath(dir)}
         />
@@ -1862,11 +1889,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
 
       {/* Run PFNet Prediction Modal */}
       {pfnetModalVisible && (
-        <div
-          className="modal-backdrop"
-          onClick={() => !pfnetJobStatus.running && setPfnetModalVisible(false)}
-        >
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop">
+          <div className="modal-box" role="dialog" aria-modal="true" aria-label="PFNet Prediction">
             {desktopSession.id && pfnetJobStatus.running && <button className="btn-ghost" onClick={() => setPfnetModalVisible(false)}>Run in Background</button>}
             <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>PFNet Prediction &amp; QC Overlay</h3>
             <p style={{ margin: '0 0 12px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
@@ -2131,8 +2155,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
 
       {/* Export HXMS / CSV Modal */}
       {exportModalVisible && (
-        <div className="modal-backdrop" onClick={() => setExportModalVisible(false)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop">
+          <div className="modal-box" role="dialog" aria-modal="true" aria-label="Export HXMS">
             <h3 style={{ margin: '0 0 6px 0', fontSize: 15 }}>Export HXMS v1.0{hostLabel && ' · Download locally'}</h3>
             <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--fg-muted)' }}>
               HXMS excludes rejected references and timepoints. CSV includes all measurements.

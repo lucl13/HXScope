@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from hxscope.io.hxms_import import load_hxms_to_project
 from hxscope.io.peptide_list import (
@@ -23,6 +23,8 @@ from hxscope.io.peptide_list import (
 from hxscope.io.vendor_readers import (
     check_ms_path_readable,
     detect_ms_format,
+    get_baf2sql_status,
+    install_baf2sql_library,
     is_ms_bundle_dir,
     ms_path_size_bytes,
 )
@@ -82,6 +84,10 @@ class BrowseFilesRequest(BaseModel):
 
 class SuggestMSMetadataRequest(BaseModel):
     paths: list[str]
+
+
+class InstallBaf2SqlRequest(BaseModel):
+    accepted_terms: StrictBool
 
 
 class BuildColumnMappingPayload(BaseModel):
@@ -221,6 +227,19 @@ def _preview_dict(path: Path, sheet_name: Optional[str], delimiter: Optional[str
 
 def build_import_router() -> APIRouter:
     router = APIRouter(prefix="/api", tags=["import"])
+
+    @router.get("/import/baf2sql/status")
+    def baf2sql_status() -> dict:
+        return get_baf2sql_status()
+
+    @router.post("/import/baf2sql/install")
+    def install_baf2sql(payload: InstallBaf2SqlRequest) -> dict:
+        try:
+            return install_baf2sql_library(accepted_terms=payload.accepted_terms)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.post("/import/upload-peptides")
     async def upload_peptide_file(

@@ -8,6 +8,7 @@ import multiprocessing
 from pathlib import Path
 from typing import Callable, Optional
 
+from hxscope import __version__
 from hxscope.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift, fd_control_centroid
 from hxscope.core.reference import analyze_reference_peptide, reference_rank, reference_sources
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
@@ -163,7 +164,7 @@ def build_project(
         db.set_meta("name", project_name)
         db.set_meta("protein_name", protein_name)
         db.set_meta("protein_sequence", protein_seq)
-        db.set_meta("version", "0.1.0")
+        db.set_meta("version", __version__)
         db.save_config(cfg)
         db.save_peptides(targets)
 

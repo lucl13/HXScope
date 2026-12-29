@@ -9,6 +9,7 @@ import { existsSync, statSync, realpathSync, readFileSync, writeFileSync, rename
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join, normalize, posix, resolve } from 'node:path';
 import { alreadyOpen, targetKey, type Target } from './target';
+import { rememberedDirForSelection, resolveExistingDir } from './file-dialog';
 import { restoreWindow, trackWindow } from './window-state';
 import { bundledPython, Connection, startLocalPython } from './connection';
 
@@ -29,6 +30,7 @@ protocol.registerSchemesAsPrivileged([{
 const mac = process.platform === 'darwin';
 let preferences = defaults(mac);
 const preferencePath = () => join(app.getPath('userData'), 'preferences.json');
+let lastPickDir: string | undefined;
 
 let quitting = false;
 const workspaces = new Map<BrowserWindow, {
@@ -132,10 +134,10 @@ function createWindow(drop?: string) {
     ...(process.platform === 'darwin' ? {
       titleBarStyle: 'hidden' as const,
       titleBarOverlay: true,
-      trafficLightPosition: { x: 16, y: 17 },
+      trafficLightPosition: { x: 13, y: 12 },
     } : {
       titleBarStyle: 'hidden' as const,
-      titleBarOverlay: { color: '#252a32', symbolColor: '#dce1e8', height: 46 },
+      titleBarOverlay: { color: '#252a32', symbolColor: '#dce1e8', height: 38 },
       icon: app.isPackaged && process.platform === 'linux' ? join(process.resourcesPath, '../hxscope.png') : undefined,
     }),
     webPreferences: {
@@ -366,15 +368,20 @@ function createWindow(drop?: string) {
   });
   ipcMain.on('hxscope:disconnect', closeWorkspace);
   ipcMain.handle('hxscope:pick', async (_, directory: boolean, options = {} as {
-    title?: string; multiple?: boolean; extensions?: string[];
+    title?: string; multiple?: boolean; extensions?: string[]; defaultPath?: string;
   }) => {
     if (current?.target.mode !== 'local') throw new Error('Local picker unavailable.');
+    const defaultPath = resolveExistingDir(options.defaultPath) ?? resolveExistingDir(lastPickDir);
     const result = await dialog.showOpenDialog(win, {
       title: options.title,
+      ...(defaultPath ? { defaultPath } : {}),
       properties: directory ? ['openDirectory', 'createDirectory']
         : options.multiple ? ['openFile', 'multiSelections'] : ['openFile'],
       filters: options.extensions?.length ? [{ name: 'Matching files', extensions: options.extensions }] : undefined,
     });
+    if (!result.canceled && result.filePaths.length > 0) {
+      lastPickDir = rememberedDirForSelection(result.filePaths, directory) ?? lastPickDir;
+    }
     return result.canceled ? [] : result.filePaths;
   });
   ipcMain.on('hxscope:new-window', () => createWindow());
@@ -473,7 +480,11 @@ function installMenu() {
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     { label: 'File', submenu: [
       item('new'), item('window', () => createWindow()), item('open'), item('recent'),
-      ...(mac ? [] : settings),
+      { label: 'Load .hxms File…', click: () => command('load-hxms') },
+      { type: 'separator' },
+      { label: 'Project Settings…', click: () => command('project-settings') },
+      { label: 'Export HXMS / CSV…', click: () => command('export') },
+      ...(mac ? [] : [{ type: 'separator' as const }, ...settings]),
       { type: 'separator' }, item('close', () => BrowserWindow.getFocusedWindow()?.close()),
       ...(process.platform === 'darwin' ? [] : [{ role: 'quit' as const }]),
     ] },

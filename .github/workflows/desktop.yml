@@ -11,17 +11,23 @@ permissions:
 
 jobs:
   desktop:
-    name: ${{ matrix.os }} x64
+    name: ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
+          - os: macos-15
+            arch: arm64
+            build: dmg
+            artifact: '*.dmg'
           - os: ubuntu-22.04
+            arch: x64
             build: appimage
             artifact: '*.AppImage'
           - os: windows-2025
+            arch: x64
             build: windows
             artifact: '*-Setup.exe'
     defaults:
@@ -61,6 +67,9 @@ jobs:
           $dir >> $env:GITHUB_PATH
       - name: Build installer
         run: npm run ${{ matrix.build }}
+      - name: Prepare macOS bundle for testing
+        if: runner.os == 'macOS'
+        run: echo "HXSCOPE_CHECK_APP=$PWD/build/stage/out/HXScope-darwin-arm64/HXScope.app" >> "$GITHUB_ENV"
       - name: Install the Windows application
         if: runner.os == 'Windows'
         run: |
@@ -76,6 +85,9 @@ jobs:
           echo "HXSCOPE_CHECK_APP=$PWD/squashfs-root" >> "$GITHUB_ENV"
       - name: Test the bundled Python environment
         run: node --test checks.cjs
+      - name: Test macOS desktop
+        if: runner.os == 'macOS'
+        run: node smoke.cjs
       - name: Test Windows desktop
         if: runner.os == 'Windows'
         run: node smoke.cjs
@@ -100,8 +112,9 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo /usr/sbin/sshd -f /dev/null -h "$dir/host" -p 22347 \
             -o ListenAddress=127.0.0.1 -o PidFile="$dir/pid" -o PasswordAuthentication=no \
-            -o AllowUsers="$USER" -o AuthorizedKeysFile="$dir/client.pub" -o StrictModes=no
+            -o UsePAM=yes -o AllowUsers="$USER" -o AuthorizedKeysFile="$dir/client.pub" -o StrictModes=no
           trap 'sudo kill "$(cat "$dir/pid")"' EXIT
+          ssh -F "$dir/config" hxscope-loopback true
           cp -R "$HXSCOPE_CHECK_APP/resources/Demo.hdxproj" "$HOME/RemoteDemo.hdxproj"
           export HXSCOPE_CHECK_SSH=hxscope-loopback HXSCOPE_SSH_CONFIG="$dir/config"
           xvfb-run -a node smoke.cjs
@@ -112,7 +125,7 @@ jobs:
           if ($p.ExitCode -ne 0 -or (Test-Path "$env:HXSCOPE_CHECK_APP\HXScope.exe")) { throw 'Uninstall failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: HXScope-${{ runner.os }}-x64
+          name: HXScope-${{ runner.os }}-${{ matrix.arch }}
           path: electron/release/${{ matrix.artifact }}
           if-no-files-found: error
           compression-level: 0

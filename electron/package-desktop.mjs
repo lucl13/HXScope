@@ -155,7 +155,7 @@ run('uv', 'pip', 'install', '--python-version', '3.12', '--python-platform', win
 // uv's command wrappers refer to the build host. Only Python imports are used.
 for (const name of ['bin', 'Scripts', '.lock']) rmSync(join(packages, name), { recursive: true, force: true });
 cpSync('../backend/hxscope', join(packages, 'hxscope'), {
-  recursive: true, filter: path => !/__pycache__|_frontend_dist/.test(path),
+  recursive: true, filter: path => !/__pycache__|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
 });
 const demo = join(resources, 'Demo.hdxproj');
 const generate = 'import sys;sys.path.insert(0,sys.argv[1]);from hxscope.demo import create_demo_project;create_demo_project(sys.argv[2])';

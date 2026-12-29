@@ -6,6 +6,7 @@ import {
   ChevronRight,
   FileSpreadsheet,
   FolderOpen,
+  LoaderCircle,
   Play,
   Plus,
   Trash2,
@@ -13,8 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  type Baf2SqlStatus,
+  fetchBaf2SqlStatus,
   fetchJobStatus,
   hostLabel,
+  installBaf2Sql,
   local,
   pathLabel,
   previewPeptidePath,
@@ -31,24 +35,44 @@ import type {
 } from '../types';
 import { BrowserMode, ServerFileBrowser } from './ServerFileBrowser';
 import { useDesktopActivity } from './Desktop';
+import {
+  isPlaceholderOutputDir,
+  joinPath,
+  parentDir,
+  rememberDirectory,
+  rememberParentDirectory,
+  resolveDefaultDirectory,
+} from '../fileDialogMemory';
 
 interface ImportWizardProps {
   onClose: () => void;
   minimized?: boolean;
   minimize?: () => void;
+  projectDir?: string | null;
   onProjectBuilt: (projectDir: string) => void;
 }
 
 type StepIdx = 1 | 2 | 3 | 4;
 
-export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBuilt, minimized, minimize }) => {
+export const ImportWizard: React.FC<ImportWizardProps> = ({
+  onClose,
+  onProjectBuilt,
+  minimized,
+  minimize,
+  projectDir,
+}) => {
   const prefs = getPreferences();
   const [step, setStep] = useState<StepIdx>(1);
   const [error, setError] = useState<string | null>(null);
 
   // Step 1: Project & Global Analysis Config
-  const [projectName, setProjectName] = useState(hostLabel ? 'New_HXMS_Project' : 'New_HDX_Project');
-  const [outputDir, setOutputDir] = useState(hostLabel ? '~/New_HXMS_Project.hdxproj' : '/tmp/New_HDX_Project.hdxproj');
+  const defaultProjectName = hostLabel ? 'New_HXMS_Project' : 'New_HDX_Project';
+  const [projectName, setProjectName] = useState(defaultProjectName);
+  const [outputDir, setOutputDir] = useState(() => {
+    const baseDir = resolveDefaultDirectory([parentDir(projectDir)]);
+    if (baseDir) return joinPath(baseDir, defaultProjectName + '.hdxproj');
+    return hostLabel ? `~/${defaultProjectName}.hdxproj` : `/tmp/${defaultProjectName}.hdxproj`;
+  });
   const [fastaPath, setFastaPath] = useState('');
   const [ppmTolerance, setPpmTolerance] = useState(prefs.ppmTolerance);
   const [d2oFraction, setD2oFraction] = useState(prefs.d2oFraction);
@@ -77,6 +101,40 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
   // Step 3: MS Run File Assignment (.mzML / .mzXML / .raw / .d)
   const [msFiles, setMsFiles] = useState<WizardMSFileItem[]>([]);
   const [manualMsPath, setManualMsPath] = useState('');
+  const hasBaf = msFiles.some((file) => file.format_label === 'Bruker BAF (.d)');
+  const [bafStatus, setBafStatus] = useState<Baf2SqlStatus | null>(null);
+  const [bafError, setBafError] = useState<string | null>(null);
+  const [bafAccepted, setBafAccepted] = useState(false);
+  const [bafInstalling, setBafInstalling] = useState(false);
+  const [bafRefresh, setBafRefresh] = useState(0);
+  useDesktopActivity('Install Bruker BAF Support', bafInstalling);
+
+  useEffect(() => {
+    if (!hasBaf || step !== 3) return;
+    let live = true;
+    setBafStatus(null);
+    setBafError(null);
+    setBafAccepted(false);
+    fetchBaf2SqlStatus().then(
+      (status) => { if (live) setBafStatus(status); },
+      (err) => { if (live) setBafError(String(err)); },
+    );
+    return () => { live = false; };
+  }, [hasBaf, step, bafRefresh]);
+
+  const handleInstallBaf = async () => {
+    if (!bafAccepted || bafInstalling) return;
+    setBafInstalling(true);
+    setBafError(null);
+    try {
+      setBafStatus(await installBaf2Sql(bafAccepted));
+      setBafStatus(await fetchBaf2SqlStatus());
+    } catch (err) {
+      setBafError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBafInstalling(false);
+    }
+  };
 
   // Step 4: Background Build Job
   const [job, setJob] = useState<BuildJobStatus | null>(null);
@@ -88,6 +146,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
     title: string;
     mode: BrowserMode;
     extensions?: string[];
+    initialDirectory?: string;
     onSelect: (paths: string[]) => void;
   } | null>(null);
 
@@ -131,6 +190,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
         max_rows: 12,
       });
       applyPreview(prev);
+      rememberParentDirectory(prev.path);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -145,6 +205,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
       if (novel.length === 0) return;
       const res = await suggestMsMetadata(novel);
       setMsFiles((prev) => [...prev, ...res.files]);
+      rememberParentDirectory(novel[novel.length - 1]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -236,16 +297,27 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
     return map;
   }, [colSeq, colStart, colEnd, colCharge, colRt]);
 
+  const customOutputParent = isPlaceholderOutputDir(outputDir) ? undefined : parentDir(outputDir);
+
   const pickWithNativeOrServer = async (cfg: {
     title: string;
     mode: BrowserMode;
     extensions?: string[];
     allowBundles?: boolean;
+    defaultDirCandidates?: Array<string | null | undefined>;
     onSelect: (paths: string[]) => void;
   }) => {
+    const defaultPath = resolveDefaultDirectory([
+      ...(cfg.defaultDirCandidates ?? []),
+      customOutputParent,
+      parentDir(projectDir),
+    ]);
     if (local && cfg.mode === 'directory' && window.hxscope?.pickDirectory) {
-      const dir = await window.hxscope.pickDirectory({ title: cfg.title });
-      if (dir) cfg.onSelect([dir]);
+      const dir = await window.hxscope.pickDirectory({ title: cfg.title, defaultPath });
+      if (dir) {
+        rememberDirectory(dir);
+        cfg.onSelect([dir]);
+      }
       return;
     }
     if (
@@ -258,11 +330,27 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
         title: cfg.title,
         multiple: cfg.mode === 'files',
         extensions: cfg.extensions?.map((e) => e.replace(/^\./, '')),
+        defaultPath,
       });
-      if (picked.length > 0) cfg.onSelect(picked);
+      if (picked.length > 0) {
+        rememberParentDirectory(picked[0]);
+        cfg.onSelect(picked);
+      }
       return;
     }
-    setBrowserCfg(cfg);
+    setBrowserCfg({
+      title: cfg.title,
+      mode: cfg.mode,
+      extensions: cfg.extensions,
+      initialDirectory: defaultPath,
+      onSelect: (paths) => {
+        if (paths.length > 0) {
+          if (cfg.mode === 'directory') rememberDirectory(paths[0]);
+          else rememberParentDirectory(paths[0]);
+        }
+        cfg.onSelect(paths);
+      },
+    });
   };
 
   const progressPct =
@@ -272,8 +360,9 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
 
   if (minimized) return null;
   return (
-    <div className="modal-backdrop" onClick={() => !building && onClose()}>
-      <div className="wizard-modal" onClick={(e) => e.stopPropagation()}>
+    <>
+    <div className="modal-backdrop">
+      <div className="wizard-modal" role="dialog" aria-modal="true" aria-label="New HX-MS Project Wizard">
         {/* Header */}
         <div className="wiz-hdr">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -283,7 +372,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           <button
             className="icon-close"
             type="button"
-            disabled={building}
+            disabled={building || bafInstalling}
             onClick={onClose}
           >
             <X size={16} />
@@ -304,7 +393,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
               key={idx}
               type="button"
               className={`wiz-step-pill${step === idx ? ' active' : step > idx ? ' done' : ''}`}
-              disabled={building || idx === 4}
+              disabled={building || bafInstalling || idx === 4}
               onClick={() => idx < 4 && setStep(idx)}
             >
               {label}
@@ -327,11 +416,17 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   onChange={(e) => {
                     const name = e.target.value;
                     setProjectName(name);
-                    const parent = hostLabel ? '~/' : '/tmp/';
                     const previous = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
-                    if (outputDir === parent + previous + '.hdxproj') {
-                      const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
-                      setOutputDir(`${parent}${safe}.hdxproj`);
+                    const prevLeaf = previous + '.hdxproj';
+                    const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
+                    const outParent = parentDir(outputDir);
+                    if (
+                      outParent &&
+                      (outputDir === joinPath(outParent, prevLeaf) ||
+                        outputDir.endsWith('/' + prevLeaf) ||
+                        outputDir.endsWith('\\' + prevLeaf))
+                    ) {
+                      setOutputDir(joinPath(outParent, safe + '.hdxproj'));
                     }
                   }}
                 />
@@ -352,10 +447,10 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                       pickWithNativeOrServer({
                         title: 'Select Output Parent Directory',
                         mode: 'directory',
+                        defaultDirCandidates: [customOutputParent],
                         onSelect: ([dir]) => {
                           const safe = projectName.replace(/[^A-Za-z0-9._-]/g, '_') || 'HXMS_Project';
-                          const sep = local && dir.includes('\\') ? '\\' : '/';
-                          setOutputDir(dir.replace(/[\\/]$/, '') + sep + safe + '.hdxproj');
+                          setOutputDir(joinPath(dir, safe + '.hdxproj'));
                         },
                       })
                     }
@@ -383,6 +478,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                         title: 'Select FASTA File',
                         mode: 'file',
                         extensions: ['.fasta', '.fa', '.faa', '.txt'],
+                        defaultDirCandidates: [parentDir(fastaPath)],
                         onSelect: ([p]) => setFastaPath(p),
                       })
                     }
@@ -471,39 +567,62 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           {step === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="upload-bar">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".csv,.tsv,.txt,.xlsx,.xls"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) handleUploadPeptides(f);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <Upload size={13} />
-                  <span>{local ? 'Choose CSV / TSV / Excel' : 'Upload local table to server'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() =>
-                    pickWithNativeOrServer({
-                      title: 'Select Peptide List File',
-                      mode: 'file',
-                      extensions: ['.csv', '.tsv', '.txt', '.xlsx', '.xls'],
-                      onSelect: ([p]) => handleLoadPeptidePath(p),
-                    })
-                  }
-                >
-                  <FolderOpen size={13} />
-                  <span>Browse {pathLabel} File</span>
-                </button>
+                {local && window.hxscope?.pickFiles ? (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() =>
+                      pickWithNativeOrServer({
+                        title: 'Select Peptide List File',
+                        mode: 'file',
+                        extensions: ['.csv', '.tsv', '.txt', '.xlsx', '.xls'],
+                        defaultDirCandidates: [parentDir(pepPathInput), parentDir(fastaPath)],
+                        onSelect: ([p]) => handleLoadPeptidePath(p),
+                      })
+                    }
+                  >
+                    <FolderOpen size={13} />
+                    <span>Choose CSV / TSV / Excel</span>
+                  </button>
+                ) : (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".csv,.tsv,.txt,.xlsx,.xls"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleUploadPeptides(f);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Upload size={13} />
+                      <span>{local ? 'Choose CSV / TSV / Excel' : 'Upload local table to server'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() =>
+                        pickWithNativeOrServer({
+                          title: 'Select Peptide List File',
+                          mode: 'file',
+                          extensions: ['.csv', '.tsv', '.txt', '.xlsx', '.xls'],
+                          defaultDirCandidates: [parentDir(pepPathInput), parentDir(fastaPath)],
+                          onSelect: ([p]) => handleLoadPeptidePath(p),
+                        })
+                      }
+                    >
+                      <FolderOpen size={13} />
+                      <span>Browse {pathLabel} File</span>
+                    </button>
+                  </>
+                )}
                 <input
                   className="modal-input"
                   style={{ flex: 1, padding: '5px 9px' }}
@@ -735,6 +854,11 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                       mode: 'files',
                       extensions: ['.mzXML', '.mzML', '.raw', '.d'],
                       allowBundles: true,
+                      defaultDirCandidates: [
+                        parentDir(msFiles[msFiles.length - 1]?.path),
+                        parentDir(pepPathInput),
+                        parentDir(fastaPath),
+                      ],
                       onSelect: handleAddMsPaths,
                     })
                   }
@@ -762,6 +886,42 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
                   Add
                 </button>
               </div>
+
+              {hasBaf && (!bafStatus?.available || bafError) && (
+                <div className="baf-support-notice" aria-busy={bafInstalling}>
+                  <strong>Bruker Q-TOF BAF support</strong>
+                  {!bafStatus && !bafError && <p role="status">Checking support on the active backend host…</p>}
+                  {bafStatus && !bafStatus.available && (
+                    <>
+                      <p>Backend: {hostLabel || 'Server'} · {bafStatus.platform}</p>
+                      {bafStatus.installable ? (
+                        <>
+                          <p>
+                            Reading <code>analysis.baf</code> requires Bruker's baf2sql library
+                            (~{bafStatus.size_mb.toFixed(0)} MB), provided via{' '}
+                            <a href="https://github.com/gtluu/pyBaf2Sql/tree/b9fdcca8e78693245af304a8561f5abf8e18e95c"
+                              target="_blank" rel="noreferrer">gtluu/pyBaf2Sql</a> and subject to Bruker's license terms.
+                            Installation runs on this backend host.
+                          </p>
+                          <label className="baf-support-consent">
+                            <input type="checkbox" checked={bafAccepted} disabled={bafInstalling}
+                              onChange={(e) => setBafAccepted(e.target.checked)} />
+                            I acknowledge this source and accept Bruker's license terms for baf2sql.
+                          </label>
+                          <button type="button" className="btn-primary" disabled={!bafAccepted || bafInstalling}
+                            onClick={handleInstallBaf}>
+                            {bafInstalling && <LoaderCircle size={13} className="baf-support-spinner" />}
+                            {bafInstalling ? 'Downloading, verifying and installing…' : 'Install Bruker BAF Support'}
+                          </button>
+                        </>
+                      ) : <p>{bafStatus.reason}</p>}
+                    </>
+                  )}
+                  {bafError && <p role="alert" className="baf-support-error">{bafError}</p>}
+                  <button type="button" className="btn-ghost" disabled={bafInstalling}
+                    onClick={() => setBafRefresh((value) => value + 1)}>Refresh BAF support status</button>
+                </div>
+              )}
 
               <div className="preview-table-wrap" style={{ maxHeight: 350 }}>
                 <table className="wiz-table">
@@ -935,7 +1095,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
         <div className="wiz-ftr">
           <div>
             {step > 1 && step < 4 && (
-              <button type="button" className="btn-ghost" onClick={() => setStep((s) => (s - 1) as StepIdx)}>
+              <button type="button" className="btn-ghost" disabled={bafInstalling} onClick={() => setStep((s) => (s - 1) as StepIdx)}>
                 <ChevronLeft size={13} />
                 <span>Back</span>
               </button>
@@ -943,7 +1103,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             {step < 4 && (
-              <button type="button" className="btn-ghost" onClick={onClose}>
+              <button type="button" className="btn-ghost" disabled={bafInstalling} onClick={onClose}>
                 Cancel
               </button>
             )}
@@ -968,7 +1128,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
               <button
                 type="button"
                 className="btn-primary"
-                disabled={msFiles.length === 0}
+                disabled={msFiles.length === 0 || bafInstalling}
                 onClick={handleStartBuild}
               >
                 <Play size={13} />
@@ -994,12 +1154,14 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           </div>
         </div>
       </div>
+    </div>
 
       {browserCfg && (
         <ServerFileBrowser
           title={browserCfg.title}
           mode={browserCfg.mode}
           extensions={browserCfg.extensions}
+          initialDirectory={browserCfg.initialDirectory}
           onSelect={(paths) => {
             const cb = browserCfg.onSelect;
             setBrowserCfg(null);
@@ -1008,6 +1170,6 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({ onClose, onProjectBu
           onClose={() => setBrowserCfg(null)}
         />
       )}
-    </div>
+    </>
   );
 };

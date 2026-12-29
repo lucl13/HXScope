@@ -271,7 +271,7 @@ test('missing or damaged spectra cannot replace an active project', { skip: !bun
     assert.equal(result.status, 422);
     assert.match((await result.json()).detail, /file_0001\.slices/);
     const summary = await (await connection.api('/api/project')).json();
-    assert.equal(summary.project_dir, realpathSync(demo));
+    assert.equal(realpathSync.native(summary.project_dir), realpathSync.native(demo));
     assert.equal((await connection.api('/api/peptides/1')).status, 200);
   }
   writeFileSync(file, bytes);
@@ -346,7 +346,7 @@ test('cancelling a prepared project preserves the current session and releases t
   assert.equal(await current(), original);
   const next = await (await prepare()).json();
   assert.equal((await prepare('/' + next.token + '/activate')).status, 200);
-  assert.equal(realpathSync(await current()), realpathSync(other));
+  assert.equal(realpathSync.native(await current()), realpathSync.native(other));
 });
 
 async function exportFixture(t) {
@@ -855,4 +855,28 @@ test('SSH timeout applies to managed sessions and existing servers', () => {
     assert.ok(args.includes('ConnectTimeout=23'));
     assert.ok(!args.includes('ConnectTimeout=15'));
   }
+});
+
+test('file dialog directory memory resolves existing ancestors and bundle parents', async t => {
+  const { mkdirSync } = require('node:fs');
+  const { resolveExistingDir, rememberedDirForSelection } = require('./dist/file-dialog');
+  const root = mkdtempSync(join(tmpdir(), 'hxscope-dialog-'));
+  t.after(() => removeTemp(root));
+  const nested = join(root, 'exp1', 'raw');
+  mkdirSync(nested, { recursive: true });
+  const file = join(nested, 'sample.mzML');
+  writeFileSync(file, '');
+
+  assert.equal(resolveExistingDir(nested), nested);
+  assert.equal(resolveExistingDir(file), nested);
+  assert.equal(resolveExistingDir(join(nested, 'missing', 'New_Project.hdxproj')), nested);
+  assert.equal(resolveExistingDir('~/exp1/raw', root), nested);
+  assert.equal(resolveExistingDir('/nonexistent-hxscope-root-xyz/sub/dir'), undefined);
+  assert.equal(resolveExistingDir(''), undefined);
+
+  assert.equal(rememberedDirForSelection([nested], true), nested);
+  assert.equal(rememberedDirForSelection([join(nested, 'Demo.hdxproj')], true), nested);
+  assert.equal(rememberedDirForSelection([join(nested, 'run1.d')], true), nested);
+  assert.equal(rememberedDirForSelection([file], false), nested);
+  assert.equal(rememberedDirForSelection([], false), undefined);
 });

@@ -33,6 +33,10 @@ pnpm-debug.log*
 *.sqlite-journal
 *.sqlite-wal
 
+# Optional Bruker libraries are installed only in the user's cache.
+libbaf2sql_c.so*
+baf2sql_c.dll
+
 # Local benchmark/scratch outputs & agent memory notes
 /test/
 PLAN.md

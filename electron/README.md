@@ -67,6 +67,25 @@ Choose **Explore the demo** for a synthetic six-peptide HX-MS project. Press **G
 
 Choose **Local** to work with your own data. **New** imports a peptide table and `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d`, or Agilent `.d` runs. **Open** selects an existing `.hdxproj` directory. **Load HXMS** converts an HXMS file to a project. Choose a fresh output path for a persistent conversion. The default conversion uses private temporary storage for the current user. New projects are built in a hidden staging directory and moved into place on success. A failed build can be retried at the same destination.
 
+## Optional Bruker BAF support
+
+For Q-TOF `.d` folders containing `analysis.baf`, **MS Runs** offers **Install Bruker BAF Support** on Linux x86_64 and Windows x86_64. Acknowledge the source and accept Bruker's license terms before installing. HXScope downloads approximately 20 MB (Linux) or 17 MB (Windows) from [gtluu/pyBaf2Sql](https://github.com/gtluu/pyBaf2Sql/tree/b9fdcca8e78693245af304a8561f5abf8e18e95c), verifies the pinned SHA-256, tests loading, and installs atomically in the backend user's `~/.hxscope/lib/`. Build the project immediately afterward; no reconnect or restart is required.
+
+With Remote SSH, installation happens on the server, regardless of the desktop OS. Local macOS and ARM servers cannot install these libraries; use Remote SSH to Linux x86_64 or convert to profile `.mzML`. Existing `baf2sql` or `msconvert` installations are detected without downloading. The repository, wheel and desktop installers do not include Bruker binaries. Startup and SSH bootstrap do not download them.
+
+### Offline BAF installation
+
+If the backend has no outbound internet, the install error supplies its exact destination path. After accepting Bruker's license terms, download the appropriate file on an internet-connected computer. Both URLs are pinned to commit `b9fdcca8e78693245af304a8561f5abf8e18e95c` and serve regular Git blobs, not Git LFS pointers.
+
+| Backend | Download | SHA-256 |
+| --- | --- | --- |
+| Linux x86_64 | [libbaf2sql_c.so](https://raw.githubusercontent.com/gtluu/pyBaf2Sql/b9fdcca8e78693245af304a8561f5abf8e18e95c/Baf2Sql/libbaf2sql_c.so) | `0e239c8e657ba03a94e8744ae2ac36bf46aa4431fd587cdcb152b6167d474f4a` |
+| Windows x86_64 | [baf2sql_c.dll](https://raw.githubusercontent.com/gtluu/pyBaf2Sql/b9fdcca8e78693245af304a8561f5abf8e18e95c/Baf2Sql/baf2sql_c.dll) | `e916692e005e295ada0dc751064bc100216082e9fe6fa5c6c32e24986c161f73` |
+
+Verify with `shasum -a 256 FILE` (macOS), `sha256sum FILE` (Linux), or `Get-FileHash FILE -Algorithm SHA256` (PowerShell). Only copy the file if the hash matches the table. On Linux, create `~/.hxscope/lib/`, copy the verified file there as `libbaf2sql_c.so` (using SCP for a remote server), and run `chmod 755 ~/.hxscope/lib/libbaf2sql_c.so`. On Windows, create `$HOME\.hxscope\lib` and copy the verified file there as `baf2sql_c.dll`, keeping the directory writable only by the intended user and administrators. Use the same backend account that runs HXScope; the cache is separate from `~/.hxscope-server/python/` and survives runtime upgrades. Choose **Refresh BAF support status** in MS Runs after copying.
+
+Terminal users can also run `hxscope install-baf2sql` with an interactive confirmation, or `hxscope install-baf2sql --accept-terms` for explicit headless consent.
+
 ## HXMS export
 
 Samples with different reference groups receive distinct REP indices even when the state and replicate number match. The REP header identifies the groups. Check the suggested state and reference group before building a project, especially when filenames contain NP, AP or FP.

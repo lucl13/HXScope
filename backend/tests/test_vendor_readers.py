@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+from http.client import IncompleteRead
+import io
 import sys
 import types
+from urllib.error import URLError
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -211,3 +215,184 @@ def test_agilent_d_adapter(tmp_path: Path, monkeypatch):
     assert scans[0].rt_min == pytest.approx(1.5)
     assert scans[0].is_centroided is False
     assert scans[0].intensity.tolist() == pytest.approx([10.0, 80.0])
+
+
+@pytest.fixture
+def baf_host(tmp_path, monkeypatch):
+    from hxscope.io import vendor_readers as vendor
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(vendor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(vendor.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("HXSCOPE_BAF2SQL_LIB", raising=False)
+    monkeypatch.setattr(vendor, "resolve_msconvert_binary", lambda: None)
+    monkeypatch.setattr(vendor, "urlopen", lambda *a, **kw: pytest.fail("Unexpected download"))
+    return vendor
+
+
+def mock_baf_download(vendor, monkeypatch, content=b"verified test library", download=None):
+    digest = hashlib.sha256(content).hexdigest()
+    monkeypatch.setattr(vendor, "_BAF2SQL_DOWNLOADS", {
+        "Linux": ("libbaf2sql_c.so", digest, 20.4),
+        "Windows": ("baf2sql_c.dll", digest, 16.9),
+    })
+    calls = []
+
+    def fetch(url, timeout):
+        calls.append(url)
+        response = io.BytesIO(content if download is None else download)
+        response.status = 200
+        response.url = url
+        return response
+
+    monkeypatch.setattr(vendor, "urlopen", fetch)
+    return calls
+
+
+@pytest.mark.parametrize("system,machine,installable", [
+    ("Linux", "x86_64", True), ("Windows", "AMD64", True),
+    ("Darwin", "arm64", False), ("Linux", "aarch64", False),
+    ("Windows", "ARM64", False), ("Linux", "i686", False),
+])
+def test_baf_status_platforms_without_download(baf_host, monkeypatch, system, machine, installable):
+    monkeypatch.setattr(baf_host.platform, "system", lambda: system)
+    monkeypatch.setattr(baf_host.platform, "machine", lambda: machine)
+    with TestClient(create_app()) as client:
+        response = client.get("/api/import/baf2sql/status")
+        assert response.status_code == 200
+        status = response.json()
+    assert status["installable"] is installable
+    assert status["platform"] == f"{system}-{machine}"
+    assert status["available"] is False
+    assert status["via"] is None
+    assert status["library_path"] is None
+    if not installable:
+        assert "Remote SSH" in status["reason"]
+        assert "profile .mzML" in status["reason"]
+        with pytest.raises(ValueError, match="Direct installation is unavailable"):
+            baf_host.install_baf2sql_library(accepted_terms=True)
+
+
+def test_baf_status_prefers_library_over_msconvert(baf_host, monkeypatch, tmp_path):
+    library = tmp_path / "existing.so"
+    monkeypatch.setattr(baf_host, "resolve_baf2sql_library", lambda: library)
+    monkeypatch.setattr(baf_host, "resolve_msconvert_binary", lambda: Path("msconvert"))
+    status = baf_host.get_baf2sql_status()
+    assert status["available"] and status["via"] == "baf2sql"
+    assert status["library_path"] == str(library)
+    assert baf_host.install_baf2sql_library(accepted_terms=True) == status
+    monkeypatch.setattr(baf_host, "resolve_baf2sql_library", lambda: None)
+    status = baf_host.get_baf2sql_status()
+    assert status["available"] and status["via"] == "msconvert"
+    assert status["library_path"] is None
+
+
+@pytest.mark.parametrize("system,machine,filename", [
+    ("Linux", "x86_64", "libbaf2sql_c.so"),
+    ("Windows", "AMD64", "baf2sql_c.dll"),
+])
+def test_baf_install_verifies_probes_and_activates_atomically(baf_host, monkeypatch, tmp_path, system, machine, filename):
+    monkeypatch.setattr(baf_host.platform, "system", lambda: system)
+    monkeypatch.setattr(baf_host.platform, "machine", lambda: machine)
+    calls = mock_baf_download(baf_host, monkeypatch)
+    target = tmp_path / ".hxscope" / "lib" / filename
+    probes = []
+
+    def probe(args, **kwargs):
+        staged = Path(args[-1])
+        assert staged.parent == target.parent
+        assert staged.read_bytes() == b"verified test library"
+        assert not target.exists()
+        assert "ctypes.CDLL" in args[-2]
+        if system == "Linux":
+            assert staged.stat().st_mode & 0o777 == 0o755
+        probes.append(staged)
+        return types.SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(baf_host.subprocess, "run", probe)
+    with TestClient(create_app()) as client:
+        response = client.post("/api/import/baf2sql/install", json={"accepted_terms": True})
+        assert response.status_code == 200, response.text
+        assert response.json()["available"] is True
+        assert client.get("/api/import/baf2sql/status").json()["via"] == "baf2sql"
+        assert client.post("/api/import/baf2sql/install", json={"accepted_terms": True}).status_code == 200
+    assert len(calls) == len(probes) == 1
+    assert calls[0].endswith("/b9fdcca8e78693245af304a8561f5abf8e18e95c/Baf2Sql/" + filename)
+    assert list(target.parent.iterdir()) == [target]
+    acquisition = tmp_path / "run.d"
+    acquisition.mkdir()
+    (acquisition / "analysis.baf").touch()
+    baf_host.check_ms_path_readable(acquisition)
+
+
+def test_baf_checksum_rejection_keeps_existing_file_and_cleans_partial(baf_host, monkeypatch, tmp_path):
+    target = tmp_path / ".hxscope" / "lib" / "libbaf2sql_c.so"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"previous file")
+    monkeypatch.setattr(baf_host, "resolve_baf2sql_library", lambda: None)
+    mock_baf_download(baf_host, monkeypatch, download=b"corrupted library")
+    monkeypatch.setattr(baf_host.subprocess, "run", lambda *a, **kw: pytest.fail("Loaded unverified bytes"))
+    with TestClient(create_app()) as client:
+        response = client.post("/api/import/baf2sql/install", json={"accepted_terms": True})
+    assert response.status_code == 503
+    assert "SHA-256 verification failed" in response.json()["detail"]
+    assert target.read_bytes() == b"previous file"
+    assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("failure", ["offline", "interrupted", "loader", "timeout", "replace"])
+def test_baf_install_failures_clean_up_and_explain_offline_copy(baf_host, monkeypatch, tmp_path, failure):
+    mock_baf_download(baf_host, monkeypatch)
+
+    def fail_download(*args, **kwargs):
+        if failure == "interrupted":
+            raise IncompleteRead(b"partial", 1024)
+        raise URLError("No outbound internet")
+
+    def probe(*args, **kwargs):
+        if failure == "timeout":
+            raise baf_host.subprocess.TimeoutExpired("probe", 30)
+        return types.SimpleNamespace(returncode=1 if failure == "loader" else 0, stderr="Missing dependency")
+
+    def fail_replace(*args):
+        raise PermissionError("Target is locked")
+
+    monkeypatch.setattr(baf_host.subprocess, "run", probe)
+    if failure in {"offline", "interrupted"}:
+        monkeypatch.setattr(baf_host, "urlopen", fail_download)
+    if failure == "replace":
+        monkeypatch.setattr(baf_host.os, "replace", fail_replace)
+    with TestClient(create_app()) as client:
+        response = client.post("/api/import/baf2sql/install", json={"accepted_terms": True})
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "Offline installation" in detail
+    assert baf_host._BAF2SQL_BASE_URL + "libbaf2sql_c.so" in detail
+    assert baf_host._BAF2SQL_DOWNLOADS["Linux"][1] in detail
+    assert str(tmp_path / ".hxscope" / "lib" / "libbaf2sql_c.so") in detail
+    assert list((tmp_path / ".hxscope" / "lib").iterdir()) == []
+
+
+@pytest.mark.parametrize("payload,code", [
+    ({"accepted_terms": False}, 400), ({}, 422),
+    ({"accepted_terms": "true"}, 422), ({"accepted_terms": 1}, 422),
+])
+def test_baf_install_requires_explicit_boolean_consent(baf_host, payload, code):
+    with TestClient(create_app()) as client:
+        response = client.post("/api/import/baf2sql/install", json=payload)
+        assert response.status_code == code
+    with pytest.raises(ValueError, match="Accept Bruker's license terms"):
+        baf_host.install_baf2sql_library()
+
+
+def test_baf_cli_consent_and_headless_install(baf_host, monkeypatch, capsys):
+    from hxscope.cli import main
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert main(["install-baf2sql"]) == 1
+    assert "--accept-terms" in capsys.readouterr().err
+    calls = mock_baf_download(baf_host, monkeypatch)
+    monkeypatch.setattr(baf_host.subprocess, "run", lambda *a, **kw: types.SimpleNamespace(returncode=0, stderr=""))
+    assert main(["install-baf2sql", "--accept-terms"]) == 0
+    assert len(calls) == 1
+    assert '"available": true' in capsys.readouterr().out
