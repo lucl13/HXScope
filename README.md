@@ -29,10 +29,6 @@ The [desktop updater](electron/README.md#updates) checks GitHub Releases separat
 
 ## Use your own data
 
-Choose **New** to import a peptide list and `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d` (`analysis.tdf` natively; `analysis.baf` with optional BAF support), or Agilent `.d` runs, or **Load HXMS** to review an existing `.hxms` file. Export curated envelopes and uptake values as HXMS, or save uptake values as CSV.
-
-For Bruker Q-TOF `analysis.baf`, add a `.d` run in **MS Runs**, acknowledge the source and Bruker license terms, then choose **Install Bruker BAF Support**. Linux x86_64 and Windows x86_64 are supported, including a Linux backend reached through Remote SSH from macOS or Windows. The optional library comes from [gtluu/pyBaf2Sql at a pinned commit](https://github.com/gtluu/pyBaf2Sql/tree/b9fdcca8e78693245af304a8561f5abf8e18e95c); HXScope verifies SHA-256 and tests loading before installing to `~/.hxscope/lib/` on the backend host. No restart is needed. Bruker binaries are not bundled, and startup and SSH setup never download them.
-
-Terminal users can run `hxscope install-baf2sql` and accept the prompt, or explicitly acknowledge the source and license terms with `hxscope install-baf2sql --accept-terms` for headless use. Offline failures include the exact download URL, checksum and destination; see the [offline instructions](electron/README.md#offline-baf-installation). Local macOS users can use Remote SSH to Linux x86_64 or convert to profile `.mzML` on a supported host. An existing ProteoWizard `msconvert` installation also remains supported.
+HXScope supports MS runs in `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d`, and Agilent `.d` formats.
 
 [MIT License](LICENSE)
