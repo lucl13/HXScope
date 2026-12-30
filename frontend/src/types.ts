@@ -372,3 +372,38 @@ export interface BuildJobStatus {
   } | null;
   error: string | null;
 }
+
+export interface StructureChainInfo {
+  id: string;
+  residue_count: number;
+  res_min: number;
+  res_max: number;
+  suggested_offset: number;
+  match_fraction: number;
+}
+
+export interface StructureMeta {
+  name: string;
+  filename: string;
+  format: 'pdb' | 'cif';
+  source: string;
+  chain: string;
+  residue_offset: number;
+  match_fraction: number;
+  chains: StructureChainInfo[];
+}
+
+export interface StructureResponse {
+  loaded: boolean;
+  meta: StructureMeta | null;
+  content: string | null;
+  protein_sequence: string;
+  pfnet_log_kex: Array<number | null> | null;
+  pfnet_dg_kj_mol: Array<number | null> | null;
+  pfnet_log_pf: Array<number | null> | null;
+  pfnet_confidence: Array<number | null> | null;
+  pfnet_sequence: string | null;
+}
+
+export type StructureColorMode = 'peptide' | 'coverage' | 'uptake' | 'diff' | 'pfnet';
+export type StructureRepMode = 'cartoon' | 'surface' | 'cartoon_sticks';

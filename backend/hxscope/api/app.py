@@ -15,6 +15,7 @@ from hxscope import __version__
 from hxscope.api.analysis import build_analysis_router
 from hxscope.api.imports import build_import_router
 from hxscope.api.pfnet import build_pfnet_router
+from hxscope.api.structure import build_structure_router
 from hxscope.api.state import BACKEND_ID, ProjectBusyError, ProjectSession
 from hxscope.jobs.runner import JobManager
 from hxscope.storage.slice_store import SliceArchiveError
@@ -79,6 +80,7 @@ def create_app(
     app.include_router(build_analysis_router())
     app.include_router(build_import_router())
     app.include_router(build_pfnet_router())
+    app.include_router(build_structure_router())
 
     if ui_available and dist_path is not None:
         assets_dir = dist_path / "assets"

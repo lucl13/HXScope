@@ -492,7 +492,6 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
     if (!gridData || orderedTiles.length === 0) return;
     setExporting(true);
     try {
-      const dpr = 2;
       const tileW = 248;
       const tileH = 212;
       const gap = 14;
@@ -502,6 +501,12 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
       const nRows = Math.ceil(orderedTiles.length / nCols);
       const canvasW = outerPad * 2 + nCols * tileW + (nCols - 1) * gap;
       const canvasH = outerPad * 2 + headerH + nRows * tileH + (nRows - 1) * gap;
+      // 3x supersampling (~300 DPI), safely capped to browser canvas limits
+      const maxCanvasEdge = 15000;
+      const dpr = Math.max(
+        1.5,
+        Math.min(3, maxCanvasEdge / Math.max(canvasW, canvasH)),
+      );
 
       const cv = document.createElement('canvas');
       cv.width = canvasW * dpr;
@@ -511,17 +516,14 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
       ctx.scale(dpr, dpr);
 
       const isLight = theme === 'light';
-      const bg = isLight ? '#f4f5f7' : '#23272e';
-      const cardBg = isLight ? '#ffffff' : '#2c313a';
-      const cardBorder = isLight ? 'rgba(36,37,41,0.12)' : 'rgba(255,255,255,0.09)';
+      const cardBorder = isLight ? 'rgba(36,37,41,0.16)' : 'rgba(255,255,255,0.14)';
       const fg = isLight ? '#242529' : '#dce0e5';
       const muted = isLight ? '#646873' : '#878a98';
       const gridCol = isLight ? 'rgba(36,37,41,0.10)' : 'rgba(255,255,255,0.08)';
       const purple = plotColors?.pfnet || (isLight ? '#a449ab' : '#c678dd');
       const fdStroke = plotColors?.fd_line || muted;
 
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, canvasW, canvasH);
+      ctx.clearRect(0, 0, canvasW, canvasH);
 
       // Title & legend header
       ctx.fillStyle = fg;
@@ -569,13 +571,11 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
         const ox = outerPad + col * (tileW + gap);
         const oy = outerPad + headerH + row * (tileH + gap);
 
-        // Card container
-        ctx.fillStyle = cardBg;
+        // Card container (transparent fill for clean slide/figure overlays)
         ctx.strokeStyle = cardBorder;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.roundRect(ox, oy, tileW, tileH, 8);
-        ctx.fill();
         ctx.stroke();
 
         // Tile title
@@ -713,10 +713,12 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
             const v = unit === 'da' ? (p.uptake_da ?? 0) : (p.uptake_pct ?? 0);
             ctx.beginPath();
             ctx.arc(xOf(p.timepoint_sec), yOf(v), 2.8, 0, Math.PI * 2);
-            ctx.fillStyle = p.confidence === 'low' ? cardBg : colHex;
-            ctx.fill();
+            if (p.confidence !== 'low') {
+              ctx.fillStyle = colHex;
+              ctx.fill();
+            }
             ctx.strokeStyle = colHex;
-            ctx.lineWidth = p.confidence === 'low' ? 1.4 : 0.8;
+            ctx.lineWidth = p.confidence === 'low' ? 1.5 : 0.8;
             ctx.stroke();
           });
         });

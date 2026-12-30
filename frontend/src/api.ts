@@ -10,6 +10,7 @@ import type {
   PreviewEvaluateResponse,
   ProjectSummary,
   RowPatchResponse,
+  StructureResponse,
   UptakeGridResponse,
   WizardMSFileItem,
 } from './types';
@@ -584,4 +585,63 @@ export function startProjectBuild(body: ProjectProtein & {
 
 export function fetchJobStatus(jobId: string): Promise<BuildJobStatus> {
   return jsonFetch<BuildJobStatus>(`/api/jobs/${jobId}`);
+}
+
+export function fetchStructure(): Promise<StructureResponse> {
+  return jsonFetch<StructureResponse>('/api/structure');
+}
+
+export async function uploadStructureFile(file: File): Promise<StructureResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  const resp = await fetch(`${getBaseUrl()}/api/structure/upload`, {
+    signal: requests.signal,
+    method: 'POST',
+    body: form,
+  });
+  if (!resp.ok) {
+    let msg = `Structure upload failed (${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      const txt = await resp.text();
+      if (txt) msg = txt;
+    }
+    throw new Error(msg);
+  }
+  return (await resp.json()) as StructureResponse;
+}
+
+export function loadStructurePath(path: string): Promise<StructureResponse> {
+  return jsonFetch<StructureResponse>('/api/structure/load-path', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function fetchRemoteStructure(
+  source: 'rcsb' | 'alphafold',
+  identifier: string,
+): Promise<StructureResponse> {
+  return jsonFetch<StructureResponse>('/api/structure/fetch', {
+    method: 'POST',
+    body: JSON.stringify({ source, identifier }),
+  });
+}
+
+export function updateStructureSettings(body: {
+  chain?: string;
+  residue_offset?: number;
+}): Promise<StructureResponse> {
+  return jsonFetch<StructureResponse>('/api/structure/settings', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteStructure(): Promise<StructureResponse> {
+  return jsonFetch<StructureResponse>('/api/structure', {
+    method: 'DELETE',
+  });
 }

@@ -46,6 +46,7 @@ jobs:
             tests/test_pfnet_forward.py \
             tests/test_vendor_readers.py \
             tests/test_project_management.py \
+            tests/test_structure_api.py \
             tests/test_cli_and_api.py \
             tests/test_api_import_wizard.py \
             tests/test_api_analysis.py \

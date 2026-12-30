@@ -1,6 +1,7 @@
 import { matchKey, shortcut, usePreferences } from './shortcuts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   Circle,
   CircleCheck,
   Download,
@@ -63,6 +64,7 @@ import { alreadyOpen } from '../../electron/target';
 import { RecentButton, rememberProject } from './components/Recent';
 import { SettingsButton, useDesktopActivity } from './components/Desktop';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
+import { StructureViewerView } from './components/StructureViewerView';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
 import { UptakeGridView } from './components/UptakeGridView';
@@ -138,7 +140,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const colorSaveTimerRef = useRef<number | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(264);
   const [resizingSidebar, setResizingSidebar] = useState(false);
-  const [mainTab, setMainTab] = useState<'detail' | 'grid'>('detail');
+  const [mainTab, setMainTab] = useState<'detail' | 'grid' | 'structure'>('detail');
   useView(project?.project_dir, activePeptideId, mainTab === 'grid');
   const [gridData, setGridData] = useState<UptakeGridResponse | null>(null);
   const [gridLoading, setGridLoading] = useState(false);
@@ -273,13 +275,15 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   }, [activePeptideId, loadPeptide, project?.project_dir]);
 
   useEffect(() => {
-    if (mainTab === 'grid' && project?.loaded) {
+    if ((mainTab === 'grid' || mainTab === 'structure') && project?.loaded) {
       loadUptakeGrid(false);
-      window.requestAnimationFrame(() => {
-        if (gridScrollElRef.current) {
-          gridScrollElRef.current.scrollTop = gridScrollPosRef.current;
-        }
-      });
+      if (mainTab === 'grid') {
+        window.requestAnimationFrame(() => {
+          if (gridScrollElRef.current) {
+            gridScrollElRef.current.scrollTop = gridScrollPosRef.current;
+          }
+        });
+      }
     }
   }, [mainTab, project?.loaded, project?.pfnet_summary, project?.name, loadUptakeGrid]);
 
@@ -293,7 +297,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     setProject(summary);
     gridDirtyRef.current = true;
     if (selection.current !== null) void loadPeptide(selection.current);
-    if (mainTab === 'grid') void loadUptakeGrid(true);
+    if (mainTab === 'grid' || mainTab === 'structure') void loadUptakeGrid(true);
   }), [project?.project_dir, mainTab, loadPeptide, loadUptakeGrid]);
 
   const applyUpdatedDetail = useCallback((updated: PeptideDetailResponse) => {
@@ -439,7 +443,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       setProject(summary);
       gridDirtyRef.current = true;
       if (selection.current !== null) await loadPeptide(selection.current);
-      if (mainTab === 'grid') await loadUptakeGrid(true);
+      if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
       showToast(direction === 'undo' ? 'Edit undone' : 'Edit restored');
     } catch (e) {
       if (!(e instanceof NoHistoryError)) setError(String(e));
@@ -1342,7 +1346,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
             onFilteredIdsChange={setFilteredPeptideIds}
             onSelectPeptide={(pid) => {
               setActivePeptideId(pid);
-              setMainTab('detail');
+              setMainTab((prev) => (prev === 'structure' ? 'structure' : 'detail'));
             }}
           />
           <div
@@ -1383,9 +1387,15 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                 >
                   <Grid3X3 size={13} />
                   <span>Uptake Grid</span>
-                  <span className="tab-grid-pill">
-                    {filteredPeptideIds.length || (project.peptides?.length ?? 0)}
-                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`tab-item tab-item-structure${mainTab === 'structure' ? ' active' : ''}`}
+                  onClick={() => setMainTab('structure')}
+                  title="Interactive 3D protein structure viewer with HX-MS mapping"
+                >
+                  <Box size={13} />
+                  <span>Structure</span>
                 </button>
               </div>
               {mainTab === 'detail' && (
@@ -1479,7 +1489,32 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
               )}
             </div>
 
-            {mainTab === 'grid' ? (
+            {mainTab === 'structure' ? (
+              <div className="sv-pane">
+                <StructureViewerView
+                  projectDir={project.project_dir}
+                  projectName={project.name || 'hxscope'}
+                  proteinSequence={project.protein_sequence || ''}
+                  ntermFastExchange={project.config?.nterm_fast_exchange ?? 1}
+                  projectStates={projectStates}
+                  plotColors={plotColors}
+                  peptides={project.peptides || []}
+                  activePeptideId={activePeptideId}
+                  gridData={gridData}
+                  gridLoading={gridLoading}
+                  hasPfnet={Boolean(project.pfnet_summary)}
+                  pfnetSummary={project.pfnet_summary ?? null}
+                  theme={theme}
+                  websiteDemo={websiteDemo}
+                  onRefreshGrid={() => void loadUptakeGrid(true)}
+                  onSelectPeptide={(pid, openDetailTab) => {
+                    setActivePeptideId(pid);
+                    if (openDetailTab) setMainTab('detail');
+                  }}
+                  onToast={showToast}
+                />
+              </div>
+            ) : mainTab === 'grid' ? (
               <div className="ug-pane">
                 {error && <div className="error-banner" style={{ margin: '10px 18px 0 18px' }}>{error}</div>}
                 <UptakeGridView
