@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
+import tempfile
 import zlib
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -172,27 +174,65 @@ class SliceStore:
         return self.slices_dir / f"file_{file_id:04d}.slices"
 
     def write_file_slices(self, file_id: int, slices: dict[int, PeptideSlice]) -> Path:
-        """Write all peptide slices for one MS file into an indexed binary archive."""
+        """Atomically write all peptide slices for one MS file into an indexed binary archive."""
         self.slices_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._file_path(file_id)
         index: dict[str, list[int]] = {}
 
-        with open(out_path, "wb") as fh:
-            fh.write(_MAGIC_START)
-            for pid in sorted(slices.keys()):
-                offset = fh.tell()
-                blob = _pack_slice(slices[pid])
-                fh.write(blob)
-                index[str(pid)] = [offset, len(blob)]
+        fd, tmp_name = tempfile.mkstemp(prefix=f".file_{file_id:04d}_", suffix=".tmp", dir=self.slices_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(_MAGIC_START)
+                for pid in sorted(slices.keys()):
+                    offset = fh.tell()
+                    blob = _pack_slice(slices[pid])
+                    fh.write(blob)
+                    index[str(pid)] = [offset, len(blob)]
 
-            idx_offset = fh.tell()
-            idx_bytes = json.dumps(index, separators=(",", ":")).encode("utf-8")
-            fh.write(idx_bytes)
-            fh.write(_FOOTER_STRUCT.pack(idx_offset, len(idx_bytes)))
-            fh.write(_MAGIC_END)
+                idx_offset = fh.tell()
+                idx_bytes = json.dumps(index, separators=(",", ":")).encode("utf-8")
+                fh.write(idx_bytes)
+                fh.write(_FOOTER_STRUCT.pack(idx_offset, len(idx_bytes)))
+                fh.write(_MAGIC_END)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
         self._index_cache[file_id] = {int(k): (v[0], v[1]) for k, v in index.items()}
         return out_path
+
+    def invalidate_file(self, file_id: int) -> None:
+        """Drop cached byte offsets for *file_id* so the next read reloads from disk."""
+        self._index_cache.pop(file_id, None)
+
+    def delete_file_slices(self, file_id: int) -> None:
+        """Remove the binary slice archive for *file_id* and drop its index cache."""
+        self._index_cache.pop(file_id, None)
+        self._file_path(file_id).unlink(missing_ok=True)
+
+    def read_all_file_slices(self, file_id: int) -> dict[int, PeptideSlice]:
+        """Read every PeptideSlice stored in *file_id*'s binary archive."""
+        path = self._file_path(file_id)
+        if not path.is_file():
+            return {}
+        out: dict[int, PeptideSlice] = {}
+        with path.open("rb") as fh:
+            index = self._read_index(fh)
+            for pid, (offset, length) in index.items():
+                fh.seek(offset)
+                out[pid] = self._decode(fh, length, file_id, pid)
+        self._index_cache[file_id] = index
+        return out
+
+    def append_peptides_to_file_slices(
+        self, file_id: int, new_slices: dict[int, PeptideSlice]
+    ) -> Path:
+        """Merge *new_slices* into *file_id*'s archive and rewrite atomically."""
+        merged = self.read_all_file_slices(file_id)
+        merged.update(new_slices)
+        return self.write_file_slices(file_id, merged)
 
     @staticmethod
     def _read_index(fh: BinaryIO) -> dict[int, tuple[int, int]]:

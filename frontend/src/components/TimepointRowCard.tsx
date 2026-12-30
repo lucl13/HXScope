@@ -1,6 +1,6 @@
 import React from 'react';
 import { Lock, RotateCcw } from 'lucide-react';
-import type { ConfidenceLevel, FitMode, TimepointRowData } from '../types';
+import type { ConfidenceLevel, FitMode, PlotColorsConfig, TimepointRowData } from '../types';
 import { EnvelopeCanvas } from './EnvelopeCanvas';
 import { XicCanvas } from './XicCanvas';
 
@@ -13,6 +13,7 @@ interface TimepointRowCardProps {
   refApexRt: number | null;
   inputRtMin: number | null;
   showPfnet?: boolean;
+  plotColors?: PlotColorsConfig | null;
   theme: 'light' | 'dark';
   onFocus: () => void;
   onDragRt: (rtStart: number, rtEnd: number, commit: boolean) => void;
@@ -31,6 +32,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   refApexRt,
   inputRtMin,
   showPfnet = true,
+  plotColors,
   theme,
   onFocus,
   onDragRt,
@@ -82,6 +84,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
           mzRange={mzRange}
           refCentroidMz={refCentroidMz}
           showPfnet={showPfnet}
+          plotColors={plotColors}
           theme={theme}
           onToggleMaskChannel={onToggleMask}
           onFocusRow={onFocus}
@@ -230,5 +233,6 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   prev.refApexRt === next.refApexRt &&
   prev.inputRtMin === next.inputRtMin &&
   prev.showPfnet === next.showPfnet &&
+  prev.plotColors === next.plotColors &&
   prev.theme === next.theme
 ));

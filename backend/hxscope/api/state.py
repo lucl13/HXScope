@@ -119,3 +119,11 @@ class ProjectSession:
     def open_db(self, edit: str = "") -> ProjectDB:
         proj_dir, _ = self.require_open()
         return ProjectDB(proj_dir, edit)
+
+    def invalidate_slice_cache(self, file_id: Optional[int] = None) -> None:
+        if self._slice_store is None:
+            return
+        if file_id is None:
+            self._slice_store._index_cache.clear()
+        else:
+            self._slice_store.invalidate_file(file_id)

@@ -4,11 +4,12 @@ import {
   getCanonicalStates,
   getDefaultSeriesColor,
 } from '../stateColors';
-import type { PfnetCurvePoint, RawUptakePoint } from '../types';
+import type { PfnetCurvePoint, PlotColorsConfig, RawUptakePoint } from '../types';
 
 interface UptakeCanvasProps {
   points: RawUptakePoint[];
   projectStates?: string[];
+  plotColors?: PlotColorsConfig | null;
   pfnetCurve?: PfnetCurvePoint[];
   showPfnet?: boolean;
   projectTimeRange?: [number, number] | null;
@@ -40,6 +41,7 @@ function formatTimeShort(t: number): string {
 export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   points,
   projectStates,
+  plotColors,
   pfnetCurve,
   showPfnet = true,
   projectTimeRange = null,
@@ -86,7 +88,9 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       const orangeGlow = style.getPropertyValue('--orange-glow').trim() || 'rgba(209, 154, 102, 0.22)';
       const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
       const green = style.getPropertyValue('--green').trim() || '#a1c181';
-      const purple = style.getPropertyValue('--purple').trim() || '#c678dd';
+      const purple = plotColors?.pfnet || style.getPropertyValue('--purple').trim() || '#c678dd';
+      const fdLineStroke = plotColors?.fd_line || 'rgba(139, 148, 158, 0.7)';
+      const fdLineLabelCol = plotColors?.fd_line || muted;
 
       const pad = { l: 54, r: 24, t: 18, b: 32 };
       const pw = w - pad.l - pad.r;
@@ -177,7 +181,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       // Measured FD horizontal dashed line (omitted when no measured FD is available)
       if (fdLineVal !== null) {
         const yRef = yOf(fdLineVal);
-        ctx.strokeStyle = 'rgba(139, 148, 158, 0.7)';
+        ctx.strokeStyle = fdLineStroke;
         ctx.setLineDash([5, 4]);
         ctx.lineWidth = 1.3;
         ctx.beginPath();
@@ -186,7 +190,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        ctx.fillStyle = muted;
+        ctx.fillStyle = fdLineLabelCol;
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'right';
         const refLbl =
@@ -209,15 +213,16 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           ? [...projectStates, ...byState.keys()]
           : Array.from(byState.keys()),
       );
-      const globalColorMap = buildStateColorMap(canonicalStates, theme);
+      const globalColorMap = buildStateColorMap(canonicalStates, theme, plotColors?.states);
       const fallbackCol = getDefaultSeriesColor(theme);
       const stateColors = new Map<string, string>();
       const orderedPresentStates = canonicalStates.filter((s) => byState.has(s));
       orderedPresentStates.forEach((stateName) => {
         const tMap = byState.get(stateName)!;
+        const customSingle = plotColors?.states?.[stateName];
         const col =
           canonicalStates.length <= 1
-            ? fallbackCol
+            ? (customSingle || fallbackCol)
             : (globalColorMap.get(stateName) ?? fallbackCol);
         stateColors.set(stateName, col);
 
@@ -415,6 +420,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   }, [
     points,
     projectStates,
+    plotColors,
     pfnetCurve,
     showPfnet,
     projectTimeRange,

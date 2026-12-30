@@ -32,6 +32,15 @@ from hxscope.core.pfnet_runner import (
 from hxscope.core.reference import best_references, file_reference_sources
 from hxscope.core.uptake import build_raw_uptake_series, compute_raw_uptake
 from hxscope.io.hxms_export import HxmsExportOptions, build_hxms_text
+from hxscope.io.vendor_readers import check_ms_path_readable
+from hxscope.pipeline import (
+    InputFileEntry,
+    add_runs_to_project,
+    append_peptides_to_project,
+    delete_run_from_project,
+    recalculate_project,
+    replace_run_in_project,
+)
 from hxscope.core.xic import (
     PeptideSlice,
     slice_xic_trace,
@@ -106,7 +115,82 @@ class ProjectSettingsRequest(BaseModel):
     d2o_fraction: Optional[float] = None
     ppm_tolerance: Optional[float] = None
     nterm_fast_exchange: Optional[int] = None
+    default_fit_mode: Optional[FitMode] = None
+    ref_rt_search_half_width_min: Optional[float] = None
+    deut_rt_search_half_width_min: Optional[float] = None
     files: Optional[list[SampleMetadataUpdate]] = None
+
+
+class RecalculateProjectRequest(BaseModel):
+    preserve_manual: bool = True
+    reextract_raw: bool = False
+
+
+class AddRunPayload(BaseModel):
+    path: str
+    role: Literal["reference", "deuterated", "fully_deuterated"]
+    state: str = "Apo"
+    timepoint_sec: float = 0.0
+    replicate: int = 1
+    reference_group: str = "default"
+    name: Optional[str] = None
+
+
+class AddRunsRequest(BaseModel):
+    files: list[AddRunPayload]
+
+
+class ReplaceRunRequest(BaseModel):
+    path: str
+    role: Optional[Literal["reference", "deuterated", "fully_deuterated"]] = None
+    state: Optional[str] = None
+    timepoint_sec: Optional[float] = None
+    replicate: Optional[int] = None
+    reference_group: Optional[str] = None
+    preserve_manual: bool = False
+
+
+class AppendPeptidesRequest(BaseModel):
+    sequences_text: Optional[str] = None
+    default_charges: list[int] = Field(default_factory=lambda: [1, 2, 3])
+    peptide_list_path: Optional[str] = None
+
+
+class PlotColorsRequest(BaseModel):
+    states: dict[str, str] = Field(default_factory=dict)
+    pfnet: Optional[str] = None
+    fit: Optional[str] = None
+    fd_line: Optional[str] = None
+
+
+def _sanitize_hex_color(val: Optional[str]) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if len(s) == 7 and s.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in s[1:]):
+        return s.lower()
+    return None
+
+
+def _sanitize_plot_colors(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, object] = {}
+    states_in = raw.get("states")
+    if isinstance(states_in, dict):
+        clean_states = {}
+        for k, v in states_in.items():
+            key = str(k).strip()
+            col = _sanitize_hex_color(v)
+            if key and col:
+                clean_states[key] = col
+        if clean_states:
+            out["states"] = clean_states
+    for field in ("pfnet", "fit", "fd_line"):
+        col = _sanitize_hex_color(raw.get(field))
+        if col:
+            out[field] = col
+    return out
 
 
 def _sort_files(files: list[MSFileSpec]) -> list[MSFileSpec]:
@@ -736,6 +820,7 @@ def build_analysis_router() -> APIRouter:
                     }
                 )
 
+            manual_counts = db.manual_counts_by_file()
             return {
                 "loaded": True,
                 "name": db.get_meta("name", Path(session.project_dir).stem),
@@ -748,8 +833,14 @@ def build_analysis_router() -> APIRouter:
                 "pfnet_available": pfnet_py is not None and pfnet_py.exists(),
                 "pfnet_root": str(pfnet_root) if pfnet_root else None,
                 "pfnet_summary": summarize_pfnet_result(pfnet_result),
+                "plot_colors": _sanitize_plot_colors(db.get_meta("plot_colors")),
                 "files": [
-                    {**dataclasses.asdict(f), "label": file_labels.get(f.file_id, _format_tp_label(f))}
+                    {
+                        **dataclasses.asdict(f),
+                        "label": file_labels.get(f.file_id, _format_tp_label(f)),
+                        "manual_count": manual_counts.get(f.file_id, 0),
+                        "path_exists": Path(f.path).exists(),
+                    }
                     for f in files
                 ],
                 "peptides": peptide_items,
@@ -970,6 +1061,18 @@ def build_analysis_router() -> APIRouter:
                     uptake_params_changed = True
             if payload.ppm_tolerance is not None and 0.5 <= payload.ppm_tolerance <= 100.0:
                 cfg.ppm_tolerance = float(payload.ppm_tolerance)
+            if payload.default_fit_mode is not None:
+                cfg.default_fit_mode = payload.default_fit_mode
+            if (
+                payload.ref_rt_search_half_width_min is not None
+                and 0.1 <= payload.ref_rt_search_half_width_min <= 15.0
+            ):
+                cfg.ref_rt_search_half_width_min = float(payload.ref_rt_search_half_width_min)
+            if (
+                payload.deut_rt_search_half_width_min is not None
+                and 0.1 <= payload.deut_rt_search_half_width_min <= 15.0
+            ):
+                cfg.deut_rt_search_half_width_min = float(payload.deut_rt_search_half_width_min)
             nterm_changed = False
             if payload.nterm_fast_exchange is not None and 0 <= payload.nterm_fast_exchange <= 4:
                 if int(cfg.nterm_fast_exchange) != int(payload.nterm_fast_exchange):
@@ -1008,6 +1111,225 @@ def build_analysis_router() -> APIRouter:
                     _recompute_uptake(db, target, files, cfg, affected)
 
         return get_project(request)
+
+    @router.put("/project/colors")
+    def update_project_colors(payload: PlotColorsRequest, request: Request) -> dict:
+        session = _session(request)
+        try:
+            session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        clean = _sanitize_plot_colors(payload.model_dump())
+        with session.open_db("Plot colors") as db:
+            db.set_meta("plot_colors", clean if clean else None)
+        return {"plot_colors": clean}
+
+    @router.post("/project/recalculate")
+    def start_recalculate_project(
+        payload: RecalculateProjectRequest, request: Request
+    ) -> dict:
+        session = _session(request)
+        try:
+            proj_dir, _ = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if payload.reextract_raw:
+            with session.open_db() as db:
+                for f in db.list_files():
+                    try:
+                        check_ms_path_readable(f.path)
+                    except FileNotFoundError as exc:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Original MS acquisition not found for {f.name}: {f.path}. Use Replace in MS Runs to locate it.",
+                        ) from exc
+                    except (ValueError, RuntimeError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def worker(on_progress):
+            res = recalculate_project(
+                proj_dir,
+                preserve_manual=payload.preserve_manual,
+                reextract_raw=payload.reextract_raw,
+                progress_callback=on_progress,
+            )
+            session.invalidate_slice_cache()
+            return res
+
+        job = request.app.state.jobs.submit(worker)
+        return {"job_id": job.job_id, "status": job.status}
+
+    @router.post("/project/files/add")
+    def start_add_runs(payload: AddRunsRequest, request: Request) -> dict:
+        session = _session(request)
+        try:
+            proj_dir, _ = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not payload.files:
+            raise HTTPException(status_code=400, detail="At least one MS acquisition is required.")
+
+        entries: list[InputFileEntry] = []
+        for f in payload.files:
+            fp = Path(f.path).expanduser()
+            try:
+                check_ms_path_readable(fp)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            t_sec = (
+                0.0
+                if f.role == "reference"
+                else (-1.0 if f.role == "fully_deuterated" else float(f.timepoint_sec))
+            )
+            entries.append(
+                InputFileEntry(
+                    path=str(fp.resolve()),
+                    role=f.role,
+                    state=f.state.strip() or "Apo",
+                    timepoint_sec=t_sec,
+                    replicate=max(1, int(f.replicate)),
+                    reference_group=f.reference_group.strip() or f.state.strip() or "default",
+                    name=f.name or fp.name,
+                )
+            )
+
+        def worker(on_progress):
+            res = add_runs_to_project(proj_dir, entries, progress_callback=on_progress)
+            session.invalidate_slice_cache()
+            return res
+
+        job = request.app.state.jobs.submit(worker)
+        return {"job_id": job.job_id, "status": job.status}
+
+    @router.post("/project/files/{file_id}/replace")
+    def start_replace_run(
+        file_id: int, payload: ReplaceRunRequest, request: Request
+    ) -> dict:
+        session = _session(request)
+        try:
+            proj_dir, _ = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        fp = Path(payload.path).expanduser()
+        try:
+            check_ms_path_readable(fp)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with session.open_db() as db:
+            existing = next((f for f in db.list_files() if f.file_id == file_id), None)
+            if existing is None:
+                raise HTTPException(status_code=404, detail=f"MS file {file_id} not found.")
+
+        role = payload.role or existing.role
+        state = (payload.state.strip() if payload.state is not None else existing.state) or "Apo"
+        t_sec = (
+            0.0
+            if role == "reference"
+            else (
+                -1.0
+                if role == "fully_deuterated"
+                else float(payload.timepoint_sec if payload.timepoint_sec is not None else existing.timepoint_sec)
+            )
+        )
+        rep = max(1, int(payload.replicate if payload.replicate is not None else existing.replicate))
+        ref_grp = (
+            payload.reference_group.strip()
+            if payload.reference_group is not None
+            else existing.reference_group
+        ) or state
+
+        entry = InputFileEntry(
+            path=str(fp.resolve()),
+            role=role,
+            state=state,
+            timepoint_sec=t_sec,
+            replicate=rep,
+            reference_group=ref_grp,
+            name=fp.name,
+        )
+
+        def worker(on_progress):
+            res = replace_run_in_project(
+                proj_dir,
+                file_id,
+                entry,
+                preserve_manual=payload.preserve_manual,
+                progress_callback=on_progress,
+            )
+            session.invalidate_slice_cache(file_id)
+            return res
+
+        job = request.app.state.jobs.submit(worker)
+        return {"job_id": job.job_id, "status": job.status}
+
+    @router.delete("/project/files/{file_id}")
+    def remove_run(file_id: int, request: Request) -> dict:
+        session = _session(request)
+        try:
+            proj_dir, _ = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            delete_run_from_project(proj_dir, file_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        session.invalidate_slice_cache(file_id)
+        return project_summary(session)
+
+    @router.post("/project/peptides/append")
+    def start_append_peptides(payload: AppendPeptidesRequest, request: Request) -> dict:
+        session = _session(request)
+        try:
+            proj_dir, _ = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not (payload.sequences_text and payload.sequences_text.strip()) and not payload.peptide_list_path:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide pasted peptide sequences or select a peptide list file.",
+            )
+        if payload.peptide_list_path:
+            pp = Path(payload.peptide_list_path).expanduser()
+            if not pp.is_file():
+                raise HTTPException(status_code=404, detail=f"Peptide list not found: {pp}")
+
+        with session.open_db() as db:
+            for f in db.list_files():
+                try:
+                    check_ms_path_readable(f.path)
+                except FileNotFoundError as exc:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Original MS acquisition not found for {f.name}: {f.path}. Use Replace in MS Runs to locate it.",
+                    ) from exc
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def worker(on_progress):
+            res = append_peptides_to_project(
+                proj_dir,
+                sequences_text=payload.sequences_text,
+                default_charges=payload.default_charges,
+                peptide_list_path=payload.peptide_list_path,
+                progress_callback=on_progress,
+            )
+            session.invalidate_slice_cache()
+            return res
+
+        job = request.app.state.jobs.submit(worker)
+        return {"job_id": job.job_id, "status": job.status}
 
     @router.get("/peptides/{peptide_id}")
     def get_peptide_detail(peptide_id: int, request: Request) -> dict:

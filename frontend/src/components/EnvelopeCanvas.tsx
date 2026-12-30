@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { EnvelopeData } from '../types';
+import type { EnvelopeData, PlotColorsConfig } from '../types';
 
 interface EnvelopeCanvasProps {
   envelope: EnvelopeData;
   mzRange: [number, number];
   refCentroidMz: number;
   showPfnet?: boolean;
+  plotColors?: PlotColorsConfig | null;
   theme: 'light' | 'dark';
   onToggleMaskChannel: (channelIdx: number) => void;
   onFocusRow: () => void;
@@ -24,6 +25,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   mzRange,
   refCentroidMz,
   showPfnet = true,
+  plotColors,
   theme,
   onToggleMaskChannel,
   onFocusRow,
@@ -138,11 +140,11 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
       const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
       const border = style.getPropertyValue('--border').trim() || '#3c424e';
-      const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
+      const accent = plotColors?.fit || style.getPropertyValue('--accent').trim() || '#74ade8';
       const orange = style.getPropertyValue('--orange').trim() || '#d19a66';
       const red = style.getPropertyValue('--red').trim() || '#d07277';
       const redSoft = style.getPropertyValue('--red-soft').trim() || 'rgba(208, 114, 119, 0.16)';
-      const purple = style.getPropertyValue('--purple').trim() || '#c678dd';
+      const purple = plotColors?.pfnet || style.getPropertyValue('--purple').trim() || '#c678dd';
       const surface = style.getPropertyValue('--surface').trim() || '#2f343e';
       const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.24)';
       const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.02)';
@@ -497,7 +499,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, hoverCh, hoverYAxis, isYZoomed, theme]);
+  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, plotColors, hoverCh, hoverYAxis, isYZoomed, theme]);
 
   const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;

@@ -115,6 +115,15 @@ export interface MSFileSpec {
   ms1_count: number;
   ms2_count: number;
   is_centroided: boolean;
+  manual_count?: number;
+  path_exists?: boolean;
+}
+
+export interface PlotColorsConfig {
+  states?: Record<string, string>;
+  pfnet?: string | null;
+  fit?: string | null;
+  fd_line?: string | null;
 }
 
 export interface ProjectSummary {
@@ -128,12 +137,15 @@ export interface ProjectSummary {
     d2o_fraction: number;
     nterm_fast_exchange: number;
     default_fit_mode: FitMode;
+    ref_rt_search_half_width_min?: number;
+    deut_rt_search_half_width_min?: number;
   };
   confidence_counts?: Record<string, number>;
   reviewed_count?: number;
   pfnet_available?: boolean;
   pfnet_root?: string | null;
   pfnet_summary?: PfnetSummary | null;
+  plot_colors?: PlotColorsConfig | null;
   files?: MSFileSpec[];
   peptides?: PeptideSummaryItem[];
 }

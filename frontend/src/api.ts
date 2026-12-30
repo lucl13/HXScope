@@ -283,11 +283,90 @@ export function updateProjectSettings(body: {
   d2o_fraction?: number;
   ppm_tolerance?: number;
   nterm_fast_exchange?: number;
+  default_fit_mode?: FitMode;
+  ref_rt_search_half_width_min?: number;
+  deut_rt_search_half_width_min?: number;
   files?: SampleMetadataUpdatePayload[];
 }): Promise<ProjectSummary> {
   return jsonFetch<ProjectSummary>('/api/project/settings', {
     method: 'PUT',
     body: JSON.stringify(body),
+  });
+}
+
+export function recalculateProject(body: {
+  preserve_manual: boolean;
+  reextract_raw: boolean;
+}): Promise<{ job_id: string; status: string }> {
+  return jsonFetch<{ job_id: string; status: string }>('/api/project/recalculate', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function addProjectRuns(
+  files: Array<{
+    path: string;
+    role: 'reference' | 'deuterated' | 'fully_deuterated';
+    state: string;
+    timepoint_sec: number;
+    replicate: number;
+    reference_group: string;
+    name?: string;
+  }>,
+): Promise<{ job_id: string; status: string }> {
+  return jsonFetch<{ job_id: string; status: string }>('/api/project/files/add', {
+    method: 'POST',
+    body: JSON.stringify({ files }),
+  });
+}
+
+export function replaceProjectRun(
+  fileId: number,
+  body: {
+    path: string;
+    role?: 'reference' | 'deuterated' | 'fully_deuterated';
+    state?: string;
+    timepoint_sec?: number;
+    replicate?: number;
+    reference_group?: string;
+    preserve_manual?: boolean;
+  },
+): Promise<{ job_id: string; status: string }> {
+  return jsonFetch<{ job_id: string; status: string }>(`/api/project/files/${fileId}/replace`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteProjectRun(fileId: number): Promise<ProjectSummary> {
+  return jsonFetch<ProjectSummary>(`/api/project/files/${fileId}`, {
+    method: 'DELETE',
+  });
+}
+
+export function appendProjectPeptides(body: {
+  sequences_text?: string;
+  default_charges?: number[];
+  peptide_list_path?: string;
+}): Promise<{ job_id: string; status: string }> {
+  return jsonFetch<{ job_id: string; status: string }>('/api/project/peptides/append', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateProjectColors(
+  colors: import('./types').PlotColorsConfig,
+): Promise<{ plot_colors: import('./types').PlotColorsConfig }> {
+  return jsonFetch<{ plot_colors: import('./types').PlotColorsConfig }>('/api/project/colors', {
+    method: 'PUT',
+    body: JSON.stringify({
+      states: colors.states || {},
+      pfnet: colors.pfnet || null,
+      fit: colors.fit || null,
+      fd_line: colors.fd_line || null,
+    }),
   });
 }
 

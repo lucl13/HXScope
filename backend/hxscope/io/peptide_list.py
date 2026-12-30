@@ -438,3 +438,80 @@ def load_peptide_list(
         resolved_rt_unit=resolved_rt_unit,
         warnings=warnings,
     )
+
+
+def parse_peptides_text(
+    text: str,
+    *,
+    protein_sequence: Optional[str] = None,
+    default_charges: Optional[list[int]] = None,
+    nterm_fast_exchange: int = 1,
+    start_peptide_id: int = 1,
+) -> tuple[list[PeptideTarget], list[str]]:
+    """Parse pasted peptide lines (`SEQ`, `SEQ, charge`, or `SEQ, charge, rt_min`)."""
+    charges_default = sorted(set(int(c) for c in (default_charges or [1, 2, 3]) if 1 <= int(c) <= 20))
+    if not charges_default:
+        charges_default = [2]
+
+    prot_upper = protein_sequence.upper().strip() if protein_sequence else None
+    warnings: list[str] = []
+    seen: set[tuple[str, int]] = set()
+    targets: list[PeptideTarget] = []
+    next_id = int(start_peptide_id)
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[\t,;]+|\s+", line) if p.strip()]
+        if not parts:
+            continue
+        # Skip obvious header lines
+        if parts[0].lower() in {"sequence", "peptide", "seq"}:
+            continue
+        try:
+            seq = clean_sequence(parts[0])
+        except ValueError as exc:
+            warnings.append(f"Line {line_no}: {exc}")
+            continue
+
+        z_parsed = _parse_charge(parts[1]) if len(parts) >= 2 else None
+        rt_min = _parse_optional_float(parts[2]) if len(parts) >= 3 else None
+        if len(parts) == 2 and z_parsed is None:
+            # Handle `SEQUENCE  5.4` where second token is a float RT
+            rt_maybe = _parse_optional_float(parts[1])
+            if rt_maybe is not None and "." in parts[1]:
+                rt_min = rt_maybe
+
+        start = None
+        end = None
+        if prot_upper:
+            matches = locate_peptide_in_protein(seq, prot_upper)
+            if matches:
+                start, end = matches[0]
+
+        z_list = [z_parsed] if z_parsed is not None else charges_default
+        for z in z_list:
+            key = (seq, z)
+            if key in seen:
+                continue
+            seen.add(key)
+            p0 = natural_isotope_distribution(seq, charge=z)
+            targets.append(
+                PeptideTarget(
+                    peptide_id=next_id,
+                    sequence=seq,
+                    charge=z,
+                    start=start,
+                    end=end,
+                    input_rt_min=rt_min,
+                    protein=None,
+                    monoisotopic_mz=monoisotopic_mz(seq, z),
+                    max_exchangeable=max_exchangeable_amides(seq, nterm_fast_exchange),
+                    natural_envelope=[float(x) for x in p0],
+                    natural_centroid_mz=theoretical_natural_centroid_mz(seq, z),
+                )
+            )
+            next_id += 1
+
+    return targets, warnings

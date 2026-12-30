@@ -6,6 +6,7 @@ import {
   getDefaultSeriesColor,
 } from '../stateColors';
 import type {
+  PlotColorsConfig,
   UptakeGridPeptide,
   UptakeGridPoint,
   UptakeGridResponse,
@@ -14,6 +15,7 @@ import type {
 interface UptakeGridViewProps {
   gridData: UptakeGridResponse | null;
   projectStates?: string[];
+  plotColors?: PlotColorsConfig | null;
   loading: boolean;
   /** Ordered peptide IDs matching the active Peptide Explorer filters & sort */
   visiblePeptideIds: number[];
@@ -103,6 +105,8 @@ interface MiniPlotProps {
   colorByState: boolean;
   stateColorMap: Map<string, string>;
   defaultColor: string;
+  pfnetColor?: string | null;
+  fdLineColor?: string | null;
   isActive: boolean;
   onSelectPeptide: (peptideId: number, focusFileId?: number) => void;
 }
@@ -118,6 +122,8 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
     colorByState,
     stateColorMap,
     defaultColor,
+    pfnetColor,
+    fdLineColor,
     isActive,
     onSelectPeptide,
   }) => {
@@ -333,12 +339,14 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
                   x2={pad.l + pw}
                   y2={yOf(fdLineVal)}
                   className="ug-fd-line"
+                  style={fdLineColor ? { stroke: fdLineColor } : undefined}
                 />
                 <text
                   x={pad.l + pw - 2}
                   y={Math.max(pad.t + 8, yOf(fdLineVal) - 3)}
                   textAnchor="end"
                   className="ug-fd-txt"
+                  style={fdLineColor ? { fill: fdLineColor } : undefined}
                 >
                   FD {unit === 'pct' ? `${Math.round(fdLineVal)}%` : fdLineVal.toFixed(1)}
                 </text>
@@ -346,7 +354,13 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
             )}
 
             {/* PFNet predicted curve */}
-            {pfPath && <path d={pfPath} className="ug-pfnet-path" />}
+            {pfPath && (
+              <path
+                d={pfPath}
+                className="ug-pfnet-path"
+                style={pfnetColor ? { stroke: pfnetColor } : undefined}
+              />
+            )}
 
             {/* Connecting series lines */}
             {seriesList.map(
@@ -416,6 +430,7 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
 export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
   gridData,
   projectStates,
+  plotColors,
   loading,
   visiblePeptideIds,
   activePeptideId,
@@ -447,11 +462,14 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
   const multiState = states.length > 1;
   const effectiveByState = colorByState && multiState;
 
-  const defaultColor = getDefaultSeriesColor(theme);
+  const defaultColor =
+    states.length === 1 && plotColors?.states?.[states[0]]
+      ? plotColors.states[states[0]]
+      : getDefaultSeriesColor(theme);
 
   const stateColorMap = useMemo(
-    () => buildStateColorMap(states, theme),
-    [states, theme],
+    () => buildStateColorMap(states, theme, plotColors?.states),
+    [states, theme, plotColors?.states],
   );
 
   const orderedTiles = useMemo(() => {
@@ -499,7 +517,8 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
       const fg = isLight ? '#242529' : '#dce0e5';
       const muted = isLight ? '#646873' : '#878a98';
       const gridCol = isLight ? 'rgba(36,37,41,0.10)' : 'rgba(255,255,255,0.08)';
-      const purple = isLight ? '#a449ab' : '#c678dd';
+      const purple = plotColors?.pfnet || (isLight ? '#a449ab' : '#c678dd');
+      const fdStroke = plotColors?.fd_line || muted;
 
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, canvasW, canvasH);
@@ -642,8 +661,8 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
         });
 
         if (fdVal !== null) {
-          ctx.strokeStyle = muted;
-          ctx.globalAlpha = 0.55;
+          ctx.strokeStyle = fdStroke;
+          ctx.globalAlpha = plotColors?.fd_line ? 0.8 : 0.55;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
           ctx.moveTo(ox + pad.l, yOf(fdVal));
@@ -856,6 +875,8 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
                 colorByState={effectiveByState}
                 stateColorMap={stateColorMap}
                 defaultColor={defaultColor}
+                pfnetColor={plotColors?.pfnet}
+                fdLineColor={plotColors?.fd_line}
                 isActive={pep.peptide_id === activePeptideId}
                 onSelectPeptide={onSelectPeptide}
               />

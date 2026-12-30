@@ -13,6 +13,7 @@ import {
   Link2,
   Lock,
   Moon,
+  Palette,
   Plus,
   RotateCcw,
   SlidersHorizontal,
@@ -49,8 +50,10 @@ import {
   syncMaskAcrossPeptide,
   syncRtAcrossPeptide,
   undoPeptideOverride,
+  updateProjectColors,
   uploadHxmsFile,
 } from './api';
+import { ColorSettingsPopover } from './components/ColorSettingsPopover';
 import { ImportWizard } from './components/ImportWizard';
 import { FileMenu } from './components/FileMenu';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
@@ -73,6 +76,7 @@ import type {
   ConfidenceLevel,
   FitMode,
   PeptideDetailResponse,
+  PlotColorsConfig,
   ProjectSummary,
   RowPatchResponse,
   UptakeGridResponse,
@@ -128,6 +132,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [showPfnet, setShowPfnet] = useState(true);
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
+  const [colorPopoverVisible, setColorPopoverVisible] = useState(false);
+  const colorBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [plotColors, setPlotColors] = useState<PlotColorsConfig>({});
+  const colorSaveTimerRef = useRef<number | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(264);
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [mainTab, setMainTab] = useState<'detail' | 'grid'>('detail');
@@ -1167,6 +1175,27 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   );
 
   const counts = project?.confidence_counts || {};
+
+  useEffect(() => {
+    setPlotColors(project?.plot_colors || {});
+  }, [project?.project_dir, project?.plot_colors]);
+
+  const handleChangePlotColors = useCallback(
+    (next: PlotColorsConfig) => {
+      setPlotColors(next);
+      if (websiteDemo || !project?.loaded) return;
+      if (colorSaveTimerRef.current !== null) {
+        window.clearTimeout(colorSaveTimerRef.current);
+      }
+      colorSaveTimerRef.current = window.setTimeout(() => {
+        colorSaveTimerRef.current = null;
+        void updateProjectColors(next).catch(() => {
+          // Keep optimistic local colors if transient network error occurs
+        });
+      }, 220);
+    },
+    [websiteDemo, project?.loaded],
+  );
   const pepRange =
     detail && detail.peptide.start != null && detail.peptide.end != null
       ? `${detail.peptide.start}–${detail.peptide.end} · `
@@ -1206,6 +1235,18 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         </div>
 
         <div className="tb-right">
+          {project?.loaded && (
+            <button
+              ref={colorBtnRef}
+              className={colorPopoverVisible ? 'btn-ghost active' : 'btn-ghost compact-action'}
+              aria-label="Plot Colors"
+              onClick={() => setColorPopoverVisible((v) => !v)}
+              title="Customize state and overlay colors with live preview"
+            >
+              <Palette size={12} />
+              <span>Colors</span>
+            </button>
+          )}
           {project?.loaded && (
             <button
               className="btn-ghost compact-action"
@@ -1444,6 +1485,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                 <UptakeGridView
                   gridData={gridData}
                   projectStates={projectStates}
+                  plotColors={plotColors}
                   loading={gridLoading}
                   visiblePeptideIds={
                     filteredPeptideIds.length > 0 || search.trim() !== '' || filter !== 'all'
@@ -1528,6 +1570,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                       <UptakeCanvas
                         points={visibleUptakePoints}
                         projectStates={projectStates}
+                        plotColors={plotColors}
                         pfnetCurve={detail.raw_uptake.pfnet_curve}
                         showPfnet={showPfnet}
                         projectTimeRange={detail.project_time_range ?? null}
@@ -1664,6 +1707,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         refApexRt={row.ref_apex_rt !== undefined ? row.ref_apex_rt : detail.ref_apex_rt}
                         inputRtMin={row.input_rt_min !== undefined ? row.input_rt_min : detail.input_rt_min}
                         showPfnet={showPfnet}
+                        plotColors={plotColors}
                         theme={theme}
                         onFocus={() => setActiveFileId(row.file.file_id)}
                         onDragRt={(s, e, commit) =>
@@ -1868,6 +1912,19 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           projectDir={project?.project_dir}
           onClose={() => setWizardVisible(false)}
           onProjectBuilt={(dir) => handleOpenProjectPath(dir)}
+        />
+      )}
+
+      {/* Floating Live Plot Colors Popover */}
+      {colorPopoverVisible && project?.loaded && (
+        <ColorSettingsPopover
+          states={projectStates}
+          theme={theme}
+          colors={plotColors}
+          anchorRef={colorBtnRef}
+          persisted={!websiteDemo}
+          onChange={handleChangePlotColors}
+          onClose={() => setColorPopoverVisible(false)}
         />
       )}
 

@@ -325,6 +325,78 @@ class ProjectDB:
         self._commit()
         return cur.rowcount > 0
 
+    def next_peptide_id(self) -> int:
+        row = self.conn.execute("SELECT COALESCE(MAX(peptide_id), 0) FROM peptides").fetchone()
+        return int(row[0]) + 1
+
+    def append_peptides(self, targets: list[PeptideTarget]) -> None:
+        """Insert additional peptides without touching existing peptides or manual locks."""
+        if not targets:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO peptides(
+                peptide_id, sequence, charge, start_pos, end_pos, input_rt_min,
+                protein, monoisotopic_mz, max_exchangeable,
+                natural_envelope_json, natural_centroid_mz, qc_status, reviewed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    t.peptide_id,
+                    t.sequence,
+                    t.charge,
+                    t.start,
+                    t.end,
+                    t.input_rt_min,
+                    t.protein,
+                    t.monoisotopic_mz,
+                    t.max_exchangeable,
+                    json.dumps(t.natural_envelope),
+                    t.natural_centroid_mz,
+                    t.qc_status,
+                    int(bool(t.reviewed)),
+                )
+                for t in targets
+            ],
+        )
+        self._commit()
+
+    def reset_all_peptide_qc(self) -> None:
+        """Clear manual peptide-level QC overrides back to Auto."""
+        self.conn.execute("UPDATE peptides SET qc_status = NULL")
+        self._commit()
+
+    def next_file_id(self) -> int:
+        row = self.conn.execute("SELECT COALESCE(MAX(file_id), 0) FROM ms_files").fetchone()
+        return int(row[0]) + 1
+
+    def delete_file(self, file_id: int) -> bool:
+        """Delete an MS file record along with its measurements and override history."""
+        self.conn.execute("DELETE FROM override_history WHERE file_id = ?", (int(file_id),))
+        cur = self.conn.execute("DELETE FROM ms_files WHERE file_id = ?", (int(file_id),))
+        self._commit()
+        return cur.rowcount > 0
+
+    def manual_counts_by_file(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT file_id, COUNT(*) AS n FROM measurements WHERE is_manual = 1 GROUP BY file_id"
+        ).fetchall()
+        return {int(r["file_id"]): int(r["n"]) for r in rows}
+
+    def file_drifts(self) -> dict[int, float]:
+        rows = self.conn.execute("SELECT file_id, run_drift_min FROM ms_files").fetchall()
+        return {int(r["file_id"]): float(r["run_drift_min"] or 0.0) for r in rows}
+
+    def clear_review_edits(self) -> None:
+        """Clear project-wide undo stack after disk-level structural changes (.slices mutated)."""
+        from hxscope.storage.history import backup, ensure_history
+
+        backup(self.project_dir)
+        ensure_history(self.conn)
+        self.conn.execute("DELETE FROM review_edits")
+        self._commit()
+
     def update_file_metadata(
         self,
         file_id: int,
@@ -423,10 +495,27 @@ class ProjectDB:
 
     # -- Measurements & Manual Overrides --
 
-    def save_auto_measurements(self, results: list[MeasurementResult]) -> None:
+    def save_auto_measurements(
+        self,
+        results: list[MeasurementResult],
+        *,
+        overwrite_manual: bool = False,
+    ) -> None:
         now = _utc_now()
-        self.conn.executemany(
+        if overwrite_manual:
+            sql = """
+            INSERT INTO measurements(
+                peptide_id, file_id, auto_json, active_json, is_manual, confidence, updated_at
+            ) VALUES (?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(peptide_id, file_id) DO UPDATE SET
+                auto_json = excluded.auto_json,
+                active_json = excluded.active_json,
+                is_manual = 0,
+                confidence = excluded.confidence,
+                updated_at = excluded.updated_at
             """
+        else:
+            sql = """
             INSERT INTO measurements(
                 peptide_id, file_id, auto_json, active_json, is_manual, confidence, updated_at
             ) VALUES (?, ?, ?, ?, 0, ?, ?)
@@ -435,7 +524,9 @@ class ProjectDB:
                 active_json = CASE WHEN measurements.is_manual = 1 THEN measurements.active_json ELSE excluded.active_json END,
                 confidence = CASE WHEN measurements.is_manual = 1 THEN measurements.confidence ELSE excluded.confidence END,
                 updated_at = excluded.updated_at
-            """,
+            """
+        self.conn.executemany(
+            sql,
             [
                 (
                     r.peptide_id,
