@@ -40,6 +40,15 @@ def test_frontend_dist_env_and_bundled_resolution(tmp_path: Path, monkeypatch):
         assert "HXScope" in client.get("/").text
 
 
+def test_cli_build_requires_protein(tmp_path: Path, capsys):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"peptide_list":"pool.csv","column_mapping":{"sequence":"Seq"},"files":[]}')
+    out = tmp_path / "missing.hdxproj"
+    assert cli_main(["build", str(manifest), "-o", str(out)]) == 1
+    assert "full protein sequence" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_cli_inspect_build_export_and_live_refit_latency(tmp_path: Path, capsys):
     pep_tsv = tmp_path / "list.tsv"
     pep_tsv.write_text(
@@ -71,11 +80,14 @@ def test_cli_inspect_build_export_and_live_refit_latency(tmp_path: Path, capsys)
         is_reference=False,
     )
 
+    fasta = tmp_path / "protein.fasta"
+    fasta.write_text(">Protein\nGSHMTQVHVDGVTYTFSNPEEAKK\n")
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
             {
                 "project_name": "CliTest",
+                "fasta": str(fasta),
                 "peptide_list": str(pep_tsv),
                 "column_mapping": {"sequence": "PeptideSeq", "charge": "Z", "rt": "RT_min"},
                 "files": [

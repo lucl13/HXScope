@@ -5,10 +5,39 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hxscope.api.app import create_app
 from tests.synthetic_ms import SyntheticPeptideSignal, write_synthetic_mzml, write_synthetic_mzxml
+
+
+@pytest.mark.parametrize("source", ["missing", "blank", "header", "invalid", "multiple", "empty_file", "header_file"])
+def test_project_requires_full_protein_before_build(tmp_path: Path, source: str):
+    out = tmp_path / "new.hdxproj"
+    payload = {
+        "project_name": "Test",
+        "output_dir": str(out),
+        "peptide_list_path": str(tmp_path / "peptides.tsv"),
+        "column_mapping": {"sequence": "Seq", "start": "Start", "end": "End"},
+        "files": [{"path": str(tmp_path / "run.mzML"), "role": "reference"}],
+    }
+    if source.endswith("_file"):
+        fasta = tmp_path / "protein.fasta"
+        fasta.write_text(">protein\n" if source == "header_file" else "")
+        payload["fasta_path"] = str(fasta)
+    elif source != "missing":
+        payload["protein_sequence"] = {
+            "blank": " \t\n",
+            "header": ">protein",
+            "invalid": "123",
+            "multiple": ">one\nABC\n>two\nDEF",
+        }[source]
+    with TestClient(create_app()) as client:
+        response = client.post("/api/import/build", json=payload)
+    assert response.status_code == 400
+    assert "full protein sequence" in response.json()["detail"]
+    assert not out.exists()
 
 
 def test_import_wizard_upload_browse_suggest_and_async_build(tmp_path: Path):
@@ -76,6 +105,7 @@ def test_import_wizard_upload_browse_suggest_and_async_build(tmp_path: Path):
         "/api/import/build",
         json={
             "project_name": "WizardTest",
+            "protein_sequence": ">Protein\ngshmtqvhvdgv\nTYTFSNPEEAKK",
             "output_dir": str(out_proj),
             "peptide_list_path": uploaded_path,
             "column_mapping": {
@@ -114,4 +144,5 @@ def test_import_wizard_upload_browse_suggest_and_async_build(tmp_path: Path):
     proj = proj_resp.json()
     assert proj["loaded"] is True
     assert proj["name"] == "WizardTest"
+    assert proj["protein_sequence"] == "GSHMTQVHVDGVTYTFSNPEEAKK"
     assert len(proj["peptides"]) == 2

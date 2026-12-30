@@ -13,6 +13,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, StrictBool
 
+from hxscope.io.fasta import project_protein
 from hxscope.io.hxms_import import load_hxms_to_project
 from hxscope.io.peptide_list import (
     DuplicatePolicy,
@@ -128,6 +129,7 @@ class BuildProjectRequest(BaseModel):
     output_dir: str
     peptide_list_path: str
     fasta_path: Optional[str] = None
+    protein_sequence: Optional[str] = None
     column_mapping: BuildColumnMappingPayload
     files: list[BuildFilePayload]
     config: BuildConfigPayload = Field(default_factory=BuildConfigPayload)
@@ -347,6 +349,13 @@ def build_import_router() -> APIRouter:
 
     @router.post("/import/build")
     def start_project_build(payload: BuildProjectRequest, request: Request) -> dict:
+        try:
+            protein = project_protein(payload.fasta_path, payload.protein_sequence)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         if not payload.files:
             raise HTTPException(
                 status_code=400,
@@ -363,10 +372,6 @@ def build_import_router() -> APIRouter:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        fasta_p = Path(payload.fasta_path).expanduser() if payload.fasta_path else None
-        if fasta_p is not None and not fasta_p.is_file():
-            raise HTTPException(status_code=404, detail=f"FASTA file not found: {fasta_p}")
 
         out_dir = Path(payload.output_dir).expanduser().resolve()
         if out_dir.suffix != ".hdxproj":
@@ -423,7 +428,7 @@ def build_import_router() -> APIRouter:
                     peptide_list_path=pep_path,
                     column_mapping=col_map,
                     input_files=entries,
-                    fasta_path=fasta_p,
+                    protein=protein,
                     config=cfg,
                     progress_callback=progress_cb,
                 )

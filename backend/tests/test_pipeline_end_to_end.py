@@ -22,6 +22,13 @@ from tests.synthetic_ms import (
 )
 
 
+def test_build_without_protein_leaves_no_project(tmp_path: Path):
+    out = tmp_path / "empty.hdxproj"
+    with pytest.raises(ValueError, match="full protein sequence"):
+        build_project(out, "Empty", tmp_path / "pool.csv", PeptideColumnMapping(sequence="Seq"), [])
+    assert not out.exists()
+
+
 def test_full_pipeline_mzxml_and_mzml_with_drift_and_manual_override(tmp_path: Path):
     # 1. Arbitrary peptide list WITHOUT RT (force MS2 anchor discovery for first peptide)
     pep_csv = tmp_path / "pool.csv"
@@ -66,10 +73,13 @@ def test_full_pipeline_mzxml_and_mzml_with_drift_and_manual_override(tmp_path: P
     )
 
     proj_dir = tmp_path / "demo.hdxproj"
+    fasta = tmp_path / "protein.fasta"
+    fasta.write_text(">Protein\nGSHMTQVHVDGVTYTFSNPEEAKKFADEMAK\n")
     summary = build_project(
         project_dir=proj_dir,
         project_name="SyntheticDemo",
         peptide_list_path=pep_csv,
+        fasta_path=fasta,
         column_mapping=PeptideColumnMapping(sequence="Seq", charge="Z", rt="ExpectedMin"),
         input_files=[
             InputFileEntry(str(ref_path), role="reference", state="Apo", timepoint_sec=0.0, replicate=1),

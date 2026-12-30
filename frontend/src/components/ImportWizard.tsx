@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   type Baf2SqlStatus,
+  type ProjectProtein,
   fetchBaf2SqlStatus,
   fetchJobStatus,
   hostLabel,
@@ -74,6 +75,15 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
     return hostLabel ? `~/${defaultProjectName}.hdxproj` : `/tmp/${defaultProjectName}.hdxproj`;
   });
   const [fastaPath, setFastaPath] = useState('');
+  const [pasteSequence, setPasteSequence] = useState(false);
+  const [sequenceText, setSequenceText] = useState('');
+  const validSequence = useMemo(() => {
+    const residues = sequenceText.trim().replace(/^>[^\r\n]*/, '').replace(/\s/g, '');
+    return /^[a-z]+\*?$/i.test(residues);
+  }, [sequenceText]);
+  const protein: ProjectProtein | null = pasteSequence
+    ? (validSequence ? { protein_sequence: sequenceText.trim() } : null)
+    : (fastaPath.trim() ? { fasta_path: fastaPath.trim() } : null);
   const [ppmTolerance, setPpmTolerance] = useState(prefs.ppmTolerance);
   const [d2oFraction, setD2oFraction] = useState(prefs.d2oFraction);
   const [ntermFastExchange, setNtermFastExchange] = useState(prefs.ntermFastExchange);
@@ -220,6 +230,11 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
   };
 
   const handleStartBuild = async () => {
+    if (!protein) {
+      setStep(1);
+      setError('Provide the full protein sequence to build a project.');
+      return;
+    }
     if (!pepPreview || !colSeq) {
       setError('Please load a peptide list and map the Sequence column first.');
       return;
@@ -242,7 +257,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
         project_name: projectName.trim() || 'HXMS_Project',
         output_dir: outputDir.trim(),
         peptide_list_path: pepPreview.path,
-        fasta_path: fastaPath.trim() || null,
+        ...protein,
         column_mapping: {
           sequence: colSeq,
           start: colStart || null,
@@ -393,7 +408,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
               key={idx}
               type="button"
               className={`wiz-step-pill${step === idx ? ' active' : step > idx ? ' done' : ''}`}
-              disabled={building || bafInstalling || idx === 4}
+              disabled={building || bafInstalling || idx === 4 || (idx > 1 && !protein)}
               onClick={() => idx < 4 && setStep(idx)}
             >
               {label}
@@ -462,31 +477,65 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
               </div>
 
               <div className="wiz-field wiz-span-2">
-                <label>Protein Sequence FASTA (Optional — used to auto-fill Start/End)</label>
                 <div className="path-row">
-                  <input
-                    className="modal-input"
-                    value={fastaPath}
-                    onChange={(e) => setFastaPath(e.target.value)}
-                    placeholder="Optional path to .fasta / .fa"
-                  />
+                  <label htmlFor="wizard-protein">Full Protein Sequence (Required)</label>
                   <button
                     type="button"
                     className="btn-ghost"
-                    onClick={() =>
-                      pickWithNativeOrServer({
-                        title: 'Select FASTA File',
-                        mode: 'file',
-                        extensions: ['.fasta', '.fa', '.faa', '.txt'],
-                        defaultDirCandidates: [parentDir(fastaPath)],
-                        onSelect: ([p]) => setFastaPath(p),
-                      })
-                    }
+                    onClick={() => {
+                      setPasteSequence(!pasteSequence);
+                      setError(null);
+                    }}
                   >
-                    <FolderOpen size={13} />
-                    <span>Browse</span>
+                    {pasteSequence ? 'Use FASTA file' : 'Paste sequence'}
                   </button>
                 </div>
+                {pasteSequence ? (
+                  <>
+                    <textarea
+                      id="wizard-protein"
+                      className="modal-input settings-seq-area"
+                      required
+                      rows={3}
+                      spellCheck={false}
+                      value={sequenceText}
+                      onChange={(e) => setSequenceText(e.target.value)}
+                      placeholder="Paste the full amino acid sequence or one FASTA record"
+                    />
+                    {sequenceText.trim() && !validSequence && (
+                      <div role="alert" className="error-banner">
+                        Enter one full protein sequence using single-letter amino acid codes.
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="path-row">
+                    <input
+                      id="wizard-protein"
+                      required
+                      className="modal-input"
+                      value={fastaPath}
+                      onChange={(e) => setFastaPath(e.target.value)}
+                      placeholder="Path to the full protein FASTA file"
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() =>
+                        pickWithNativeOrServer({
+                          title: 'Select FASTA File',
+                          mode: 'file',
+                          extensions: ['.fasta', '.fa', '.faa', '.txt'],
+                          defaultDirCandidates: [parentDir(fastaPath)],
+                          onSelect: ([p]) => setFastaPath(p),
+                        })
+                      }
+                    >
+                      <FolderOpen size={13} />
+                      <span>Browse</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="wiz-field">
@@ -665,7 +714,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
                         value={colStart}
                         onChange={(e) => setColStart(e.target.value)}
                       >
-                        <option value="">(None / Auto via FASTA)</option>
+                        <option value="">(Auto from protein sequence)</option>
                         {pepPreview.columns.map((c) => (
                           <option key={c} value={c}>
                             {c}
@@ -681,7 +730,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
                         value={colEnd}
                         onChange={(e) => setColEnd(e.target.value)}
                       >
-                        <option value="">(None / Auto via FASTA)</option>
+                        <option value="">(Auto from protein sequence)</option>
                         {pepPreview.columns.map((c) => (
                           <option key={c} value={c}>
                             {c}
@@ -1108,7 +1157,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
               </button>
             )}
             {step === 1 && (
-              <button type="button" className="btn-primary" onClick={() => setStep(2)}>
+              <button type="button" className="btn-primary" disabled={!protein} onClick={() => setStep(2)}>
                 <span>Next: Peptide List</span>
                 <ChevronRight size={13} />
               </button>
@@ -1128,7 +1177,7 @@ export const ImportWizard: React.FC<ImportWizardProps> = ({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={msFiles.length === 0 || bafInstalling}
+                disabled={!protein || msFiles.length === 0 || bafInstalling}
                 onClick={handleStartBuild}
               >
                 <Play size={13} />

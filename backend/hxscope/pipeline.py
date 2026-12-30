@@ -12,7 +12,7 @@ from hxscope import __version__
 from hxscope.core.deuterated import analyze_deuterated_peptide, estimate_run_rt_drift, fd_control_centroid
 from hxscope.core.reference import analyze_reference_peptide, reference_rank, reference_sources
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
-from hxscope.io.fasta import parse_fasta
+from hxscope.io.fasta import FastaEntry, project_protein
 from hxscope.io.peptide_list import (
     PeptideColumnMapping,
     PeptideImportReport,
@@ -121,8 +121,14 @@ def build_project(
     config: Optional[AnalysisConfig] = None,
     progress_callback: Optional[ProgressCallback] = None,
     max_workers: int = 4,
+    *,
+    protein: FastaEntry | None = None,
 ) -> BuildSummary:
     """Build a complete .hdxproj cache and run reference-guided automated analysis."""
+    if protein is None:
+        protein = project_protein(fasta_path)
+    elif fasta_path is not None or not protein.sequence.strip():
+        raise ValueError("Provide one full protein sequence.")
     cfg = config or AnalysisConfig()
     proj_path = Path(project_dir)
     proj_path.mkdir(parents=True, exist_ok=True)
@@ -131,19 +137,11 @@ def build_project(
         if progress_callback is not None:
             progress_callback(stage, cur, tot, msg)
 
-    protein_seq: Optional[str] = None
-    protein_name: Optional[str] = None
-    if fasta_path is not None:
-        entries = parse_fasta(fasta_path)
-        if entries:
-            protein_seq = entries[0].sequence
-            protein_name = entries[0].name
-
     emit("peptides", 0, 1, "Loading and validating peptide list")
     import_report = load_peptide_list(
         peptide_list_path,
         mapping=column_mapping,
-        protein_sequence=protein_seq,
+        protein_sequence=protein.sequence,
         nterm_fast_exchange=cfg.nterm_fast_exchange,
     )
     targets = import_report.targets
@@ -162,8 +160,8 @@ def build_project(
 
     with ProjectDB(proj_path) as db:
         db.set_meta("name", project_name)
-        db.set_meta("protein_name", protein_name)
-        db.set_meta("protein_sequence", protein_seq)
+        db.set_meta("protein_name", protein.name)
+        db.set_meta("protein_sequence", protein.sequence)
         db.set_meta("version", __version__)
         db.save_config(cfg)
         db.save_peptides(targets)

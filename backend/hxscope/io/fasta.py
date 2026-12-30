@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 
 @dataclass
@@ -16,47 +17,56 @@ class FastaEntry:
 
 def parse_fasta(path: str | Path) -> list[FastaEntry]:
     """Parse one or more protein records from a FASTA file."""
+    with open(path, encoding="utf-8-sig") as fh:
+        return _parse_records(fh)
+
+
+def _parse_records(lines: Iterable[str]) -> list[FastaEntry]:
     entries: list[FastaEntry] = []
-    header: Optional[str] = None
+    header = None
     chunks: list[str] = []
 
-    with open(path, "r", encoding="utf-8-sig") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if header is not None:
-                    entries.append(
-                        FastaEntry(
-                            header=header,
-                            name=header.split()[0],
-                            sequence="".join(chunks).upper(),
-                        )
-                    )
-                header = line[1:].strip()
-                chunks = []
-            else:
-                chunks.append(line.replace(" ", ""))
+    def finish_record() -> None:
+        title = header or "protein"
+        entries.append(FastaEntry(title, title.split()[0], "".join(chunks).upper()))
 
-    if header is not None:
-        entries.append(
-            FastaEntry(
-                header=header,
-                name=header.split()[0],
-                sequence="".join(chunks).upper(),
-            )
-        )
-    elif chunks:
-        # Raw sequence without FASTA header
-        entries.append(
-            FastaEntry(
-                header="protein",
-                name="protein",
-                sequence="".join(chunks).upper(),
-            )
-        )
+    for line in lines:
+        line = line.strip()
+        if line.startswith(">"):
+            if header is not None:
+                finish_record()
+            header = line[1:].strip()
+            chunks = []
+        elif line:
+            chunks.extend(line.split())
+    if chunks or header is not None:
+        finish_record()
     return entries
+
+
+def project_protein(
+    fasta_path: str | Path | None = None, protein_sequence: str | None = None
+) -> FastaEntry:
+    path = str(fasta_path).strip() if fasta_path else ""
+    text = (protein_sequence or "").strip()
+    if path and text:
+        raise ValueError("Provide either a FASTA file or a full protein sequence, not both.")
+    if path:
+        source = Path(path).expanduser()
+        if not source.is_file():
+            raise FileNotFoundError(f"FASTA file not found: {source}")
+        entries = parse_fasta(source)
+    else:
+        entries = _parse_records(text.splitlines())
+        if len(entries) > 1:
+            raise ValueError("Paste one full protein sequence.")
+    if not entries or not entries[0].sequence:
+        raise ValueError("A full protein sequence is required. Provide a FASTA file or sequence.")
+    protein = entries[0]
+    if not re.fullmatch(r"[A-Z]+\*?", protein.sequence):
+        raise ValueError("Use single-letter amino acid codes for the full protein sequence.")
+    protein.sequence = protein.sequence.removesuffix("*")
+    return protein
 
 
 def locate_peptide_in_protein(

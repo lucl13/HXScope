@@ -465,11 +465,14 @@ export const installBaf2Sql = (acceptedTerms: boolean) => jsonFetch<Baf2SqlStatu
   body: JSON.stringify({ accepted_terms: acceptedTerms }),
 });
 
-export function startProjectBuild(body: {
+export type ProjectProtein =
+  | { fasta_path: string; protein_sequence?: never }
+  | { protein_sequence: string; fasta_path?: never };
+
+export function startProjectBuild(body: ProjectProtein & {
   project_name: string;
   output_dir: string;
   peptide_list_path: string;
-  fasta_path?: string | null;
   column_mapping: {
     sequence: string;
     start?: string | null;

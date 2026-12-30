@@ -68,12 +68,19 @@ def _cmd_inspect_peptides(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
+    from hxscope.io.fasta import project_protein
     from hxscope.io.peptide_list import PeptideColumnMapping
     from hxscope.models import AnalysisConfig
     from hxscope.pipeline import InputFileEntry, build_project
 
     with open(args.manifest, "r", encoding="utf-8") as fh:
         spec = json.load(fh)
+
+    try:
+        protein = project_protein(spec.get("fasta"), spec.get("protein_sequence"))
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     col_map = PeptideColumnMapping(**spec["column_mapping"])
     cfg = AnalysisConfig(**spec.get("config", {}))
@@ -88,7 +95,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         peptide_list_path=spec["peptide_list"],
         column_mapping=col_map,
         input_files=files,
-        fasta_path=spec.get("fasta"),
+        protein=protein,
         config=cfg,
         progress_callback=on_progress,
     )
@@ -257,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     p_insp.set_defaults(func=_cmd_inspect_peptides)
 
     p_build = sub.add_parser("build", help="Build a .hdxproj archive from a JSON manifest")
-    p_build.add_argument("manifest", help="Path to build manifest JSON")
+    p_build.add_argument("manifest", help="JSON manifest with a required fasta path or protein_sequence")
     p_build.add_argument("-o", "--output", required=True, help="Output .hdxproj directory")
     p_build.set_defaults(func=_cmd_build)
 

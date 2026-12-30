@@ -160,6 +160,7 @@ test('failed builds release the destination for a retry', { skip: !bundle }, asy
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         project_name: 'Analysis', output_dir: output, peptide_list_path: table,
+        protein_sequence: 'GSHMTQVHVDGV',
         column_mapping: { sequence: 'Sequence', charge: 'Charge' }, files: [{ path: run, role: 'reference' }],
       }),
     }));

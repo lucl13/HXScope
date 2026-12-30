@@ -27,6 +27,8 @@ def create_comparison_demo(output_dir):
     ]
     with tempfile.TemporaryDirectory(prefix='hxscope_comparison_') as directory:
         root = Path(directory)
+        fasta = root / 'protein.fasta'
+        fasta.write_text('>Demo_Protein\nGSHMTQVHVDGVTYTFSNPEEAKKFADEMAKGTWGTWEIKLNVTKQA\n')
         table = root / 'peptides.csv'
         table.write_text('Sequence,Start,End,Charge,RT_min\n' + '\n'.join(
             f'{seq},{start},{end},{charge},{rt}' for seq,start,end,charge,rt,_ in peptides
@@ -64,6 +66,7 @@ def create_comparison_demo(output_dir):
         return build_project(
             project_dir=output_dir, project_name='Apo_Bound_Demo',
             peptide_list_path=table,
+            fasta_path=fasta,
             column_mapping=PeptideColumnMapping(sequence='Sequence', start='Start', end='End', charge='Charge', rt='RT_min'),
             input_files=files, config=AnalysisConfig(d2o_fraction=.90),
         )
