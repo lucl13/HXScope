@@ -15,6 +15,7 @@ export default defineConfig({
         main: fileURLToPath(new URL("index.html", import.meta.url)),
         demo: fileURLToPath(new URL("demo.html", import.meta.url)),
         overview: fileURLToPath(new URL("overview.html", import.meta.url)),
+        tour: fileURLToPath(new URL("tour.html", import.meta.url)),
       },
     },
   },

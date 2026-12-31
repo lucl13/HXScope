@@ -325,17 +325,7 @@ h1 span {
 }
 .preview-section {
   margin-top: 48px;
-  max-width: 960px;
-}
-.preview-caption {
-  text-align: center;
-  padding: 23px 0;
-  font-size: 12px;
-}
-.preview-caption p {
-  font-size: 11px;
-  margin-top: 6px;
-  color: var(--fg-secondary);
+  max-width: 1060px;
 }
 .formats {
   text-align: center;
@@ -845,9 +835,6 @@ footer .copyright {
   }
   .preview-section {
     margin-top: 40px;
-  }
-  .preview-caption p {
-    font-size: 10px;
   }
   .formats {
     padding: 30px 0 35px;

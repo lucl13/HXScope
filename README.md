@@ -4,6 +4,10 @@ Interactive HX-MS spectral analysis, peak curation, 3D structure mapping, and AI
 
 [Website](https://hxscope.cl4354.workers.dev/) · [Live Demo](https://hxscope.cl4354.workers.dev/demo.html) · [Releases](https://github.com/lucl13/HXScope/releases)
 
+[![HXScope showing peptide spectra, the Uptake Grid, and a rotating EEHEE_rd4_087 structure colored by PFNet ΔG](site/public/hxscope-tour.webp)](https://hxscope.cl4354.workers.dev/#preview)
+
+[Watch the full tour →](https://hxscope.cl4354.workers.dev/#preview)
+
 ## What it does
 
 - **Automated uptake & Uptake Grid** — Pick peaks, fit isotope envelopes, and compare deuterium uptake across states on a shared time axis. Click any point to inspect its chromatogram and spectrum.

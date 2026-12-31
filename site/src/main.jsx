@@ -6,7 +6,7 @@ import {
   Check,
   Copy,
   ChevronDown,
-  Activity,
+  Play,
   Layers,
   ScanLine,
   ChartNoAxesCombined,
@@ -19,7 +19,7 @@ import {
   CircleHelp,
 } from "lucide-react";
 import "./style.css";
-import { ProductOverview } from "./overview";
+import { ProductFilm } from "./ProductFilm";
 
 const quickStartCommands = [
   "pip install hxscope",
@@ -142,8 +142,8 @@ const faqs = [
     "HXScope is an open-source, interactive studio for hydrogen–deuterium exchange mass spectrometry (HX-MS). It brings peak curation, isotope envelope fitting, and uptake review into one local workspace.",
   ],
   [
-    "What is the difference between the preview and the full demo?",
-    "The homepage preview shows a synthetic Apo and Bound comparison. The browser demo opens a curated 16-peptide GR1 dataset with interactive masking, envelope fitting, and precomputed PFNet overlays. Install the desktop app or Python package to analyze your own data and recalculate spectra as you adjust RT windows.",
+    "How does the tour differ from the Live Demo?",
+    "The 91-second tour shows spectral curation, PFNet structure mapping, and agent-assisted QC. The Codex conversation is illustrated, and the QC edits replay recorded MCP actions on a synthetic project. In the Live Demo, you can explore 16 peptides, mask peaks, and inspect precomputed PFNet predictions yourself.",
   ],
   [
     "Which mass spectrometry formats are supported?",
@@ -229,7 +229,7 @@ function App() {
               Get started with HXScope <ArrowRight size={16} />
             </a>
             <a className="button secondary" href="#preview">
-              <Activity size={16} /> Explore the workspace
+              <Play size={14} fill="currentColor" /> Watch the tour
             </a>
           </div>
           <div className="hero-note">
@@ -244,16 +244,9 @@ function App() {
         <section
           id="preview"
           className="preview-section container"
-          aria-label="Interactive product preview"
+          aria-label="HXScope product tour"
         >
-          <ProductOverview />
-          <div className="preview-caption">
-            <span>Uptake, chromatograms, and envelopes in one view.</span>
-            <p>
-              Pick a peptide, switch between Apo and Bound, explore the Uptake
-              Grid, or open the full live demo with real GR1 spectra.
-            </p>
-          </div>
+          <ProductFilm />
         </section>
 
         <section className="formats container">

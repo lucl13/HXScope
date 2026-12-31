@@ -14,8 +14,11 @@ class CustomMetadataHook(MetadataHookInterface):
         root_dir = Path(self.root)
         for candidate in (root_dir / "README.md", root_dir.parent / "README.md"):
             if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8")
+                # PyPI cannot resolve paths relative to the checkout.
+                homepage = metadata["urls"]["Homepage"].rstrip("/")
                 metadata["readme"] = {
                     "content-type": "text/markdown",
-                    "text": candidate.read_text(encoding="utf-8"),
+                    "text": text.replace("](site/public/", f"]({homepage}/"),
                 }
                 return
