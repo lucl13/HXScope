@@ -15,6 +15,9 @@ const time = (s) =>
 export function ProductFilm() {
   const video = useRef(null);
   const player = useRef(null);
+  const pending = useRef(null);
+  const localUrl = useRef(null);
+  const [loading, setLoading] = useState(false);
   const [t, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [full, setFull] = useState(false);
@@ -22,14 +25,67 @@ export function ProductFilm() {
   const current =
     t >= closing ? -1 : chapters.findLastIndex((c) => c.start <= t);
   const play = () => {
+    if (pending.current) {
+      pending.current.resume = true;
+      setPlaying(true);
+      return;
+    }
     video.current.play().catch((event) => {
       if (event.name === "NotSupportedError") setError(true);
     });
   };
-  const toggle = () => (video.current.paused ? play() : video.current.pause());
-  function seek(seconds) {
-    video.current.currentTime = seconds;
+  function toggle() {
+    if (pending.current) {
+      pending.current.resume = !pending.current.resume;
+      setPlaying(pending.current.resume);
+    } else if (video.current.paused) play();
+    else video.current.pause();
+  }
+  async function seek(seconds, start = false) {
+    const el = video.current;
     setTime(seconds);
+    if (pending.current) {
+      pending.current.seconds = seconds;
+      if (start) pending.current.resume = true;
+      setPlaying(pending.current.resume);
+      return;
+    }
+    if (
+      localUrl.current ||
+      (el.seekable.length && el.seekable.end(el.seekable.length - 1) >= seconds)
+    ) {
+      el.currentTime = seconds;
+      if (start) play();
+      return;
+    }
+    // Some static hosts return the whole MP4 for byte ranges. Buffer once on demand.
+    const controller = new AbortController();
+    const request = { seconds, resume: start || !el.paused, controller };
+    pending.current = request;
+    setPlaying(request.resume);
+    setLoading(true);
+    setError(false);
+    el.pause();
+    try {
+      const response = await fetch(el.src, { signal: controller.signal });
+      if (!response.ok) throw new Error("Tour download failed");
+      const blob = await response.blob();
+      if (controller.signal.aborted) return;
+      localUrl.current = URL.createObjectURL(blob);
+      el.src = localUrl.current;
+      el.currentTime = request.seconds;
+    } catch {
+      if (!controller.signal.aborted) {
+        setError(true);
+        setPlaying(false);
+      }
+    } finally {
+      if (pending.current === request) {
+        pending.current = null;
+        setLoading(false);
+        if (localUrl.current && request.resume) play();
+      }
+    }
   }
   useEffect(() => {
     const el = video.current;
@@ -56,7 +112,12 @@ export function ProductFilm() {
         }
         if (!entry.isIntersecting && !document.fullscreenElement) {
           timer = setTimeout(() => {
-            if (!el.paused && !el.ended && !document.fullscreenElement) {
+            if (document.fullscreenElement) return;
+            if (pending.current?.resume) {
+              pending.current.resume = false;
+              setPlaying(false);
+              resume = true;
+            } else if (!el.paused && !el.ended) {
               resume = true;
               el.pause();
             }
@@ -75,6 +136,9 @@ export function ProductFilm() {
     document.addEventListener("fullscreenchange", onFull);
     return () => {
       clearTimeout(timer);
+      pending.current?.controller.abort();
+      pending.current = null;
+      if (localUrl.current) URL.revokeObjectURL(localUrl.current);
       observer.disconnect();
       el.removeEventListener("play", manual);
       document.removeEventListener("fullscreenchange", onFull);
@@ -93,10 +157,7 @@ export function ProductFilm() {
             type="button"
             key={name}
             aria-current={current === i ? "step" : undefined}
-            onClick={() => {
-              seek(start);
-              play();
-            }}
+            onClick={() => seek(start, true)}
           >
             {name}
             <i
@@ -128,12 +189,17 @@ export function ProductFilm() {
           preload="metadata"
           ref={video}
           src="./hxscope-tour.mp4"
-          onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
+          onTimeUpdate={(e) => {
+            if (!pending.current) setTime(e.currentTarget.currentTime);
+          }}
           onEnded={() => setTime(duration)}
           onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
+          onPause={() => {
+            if (!pending.current) setPlaying(false);
+          }}
           onError={() => setError(true)}
         />
+        {loading && <span role="status">Loading video…</span>}
         {error && <span>Video unavailable</span>}
       </button>
       <div className="film-bar">
