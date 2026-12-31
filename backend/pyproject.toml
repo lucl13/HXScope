@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "HXScope"
-version = "0.1.2"
+version = "0.1.3"
 description = "Interactive HX-MS spectral analysis, peak curation, and isotopic envelope review studio"
 dynamic = ["readme"]
 requires-python = ">=3.11"

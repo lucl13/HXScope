@@ -354,17 +354,17 @@ function App() {
             </p>
             <div className="app-downloads" aria-label="Download HXScope desktop">
               <a
-                href="https://github.com/lucl13/HXScope/releases/download/v0.1.2/HXScope-0.1.2-arm64.dmg"
+                href="https://github.com/lucl13/HXScope/releases/download/v0.1.3/HXScope-0.1.3-arm64.dmg"
               >
                 macOS <span>Apple Silicon</span>
               </a>
               <a
-                href="https://github.com/lucl13/HXScope/releases/download/v0.1.2/HXScope-0.1.2-x64-Setup.exe"
+                href="https://github.com/lucl13/HXScope/releases/download/v0.1.3/HXScope-0.1.3-x64-Setup.exe"
               >
                 Windows <span>x64</span>
               </a>
               <a
-                href="https://github.com/lucl13/HXScope/releases/download/v0.1.2/HXScope-0.1.2-x86_64.AppImage"
+                href="https://github.com/lucl13/HXScope/releases/download/v0.1.3/HXScope-0.1.3-x86_64.AppImage"
               >
                 Linux <span>x64</span>
               </a>
