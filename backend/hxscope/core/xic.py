@@ -119,6 +119,9 @@ def extract_slices_single_pass(
     rt_windows: Optional[dict[int, tuple[float, float]]] = None,
     is_reference: bool = False,
     capture_raw_window: bool = True,
+    ms_levels: tuple[int, ...] = (1, 2),
+    *,
+    cached_isotope_mzs: Optional[dict[int, np.ndarray]] = None,
 ) -> tuple[dict[int, PeptideSlice], list[MS2Trigger], dict]:
     """Stream an .mzXML/.mzML file once and extract slices for all peptide targets.
 
@@ -147,7 +150,10 @@ def extract_slices_single_pass(
     for t in targets:
         pid = t.peptide_id
         target_by_id[pid] = t
-        ch_mzs = target_channel_mzs(t, is_reference=is_reference)
+        # Project settings can change the channel count after the first extraction.
+        ch_mzs = cached_isotope_mzs.get(pid) if cached_isotope_mzs is not None else None
+        if ch_mzs is None:
+            ch_mzs = target_channel_mzs(t, is_reference=is_reference)
         channel_map[pid] = ch_mzs
         # Half-integer positions between isotope peaks for 2z aliasing detection
         step = (ch_mzs[1] - ch_mzs[0]) if len(ch_mzs) > 1 else (1.0 / t.charge)
@@ -177,11 +183,20 @@ def extract_slices_single_pass(
         hi_all = max(w[1] for w in rt_windows.values())
         global_rt_bounds = (max(0.0, lo_all - 0.1), hi_all + 0.1)
 
+    # Compute global m/z bounding box when extracting a narrow target set (e.g. single-peptide RT extension)
+    global_mz_bounds: Optional[tuple[float, float]] = None
+    if len(targets) > 0 and len(mz_bounds) == len(targets):
+        mz_lo_all = min(b[0] for b in mz_bounds.values())
+        mz_hi_all = max(b[1] for b in mz_bounds.values())
+        if len(targets) == 1 or (mz_hi_all - mz_lo_all) <= 150.0:
+            global_mz_bounds = (max(0.0, mz_lo_all - 1.0), mz_hi_all + 1.0)
+
     for scan in iter_scans(
         ms_path,
-        ms_levels=(1, 2),
+        ms_levels=ms_levels,
         load_arrays_for_ms2=False,
         rt_bounds=global_rt_bounds,
+        mz_bounds=global_mz_bounds,
     ):
         if scan.rt_min < rt_start_file:
             rt_start_file = scan.rt_min
@@ -399,6 +414,210 @@ def trim_slice_to_rt_window(
         profile_grids=trimmed_prof,
         is_centroided=slc.is_centroided,
     )
+
+
+def merge_peptide_slices(
+    base: PeptideSlice,
+    extra: PeptideSlice,
+    *,
+    rt_dedup_tol_min: float = 1e-5,
+) -> PeptideSlice:
+    """Merge two PeptideSlices for the same (peptide, file), deduplicating by RT and sorting."""
+    if (base.peptide_id, base.file_id, base.charge) != (
+        extra.peptide_id,
+        extra.file_id,
+        extra.charge,
+    ):
+        raise ValueError("Cannot merge slices belonging to different peptide/file/charge.")
+    if len(extra.scan_rts) == 0:
+        return base
+    if len(base.scan_rts) == 0:
+        return extra
+    if (
+        base.channel_intensities.shape[1] != extra.channel_intensities.shape[1]
+        or base.aliasing_intensities.shape[1] != extra.aliasing_intensities.shape[1]
+    ):
+        raise ValueError("Cannot merge slices with mismatched isotope channel dimensions.")
+    if not np.array_equal(base.isotope_mzs, extra.isotope_mzs):
+        raise ValueError("Cannot merge slices with different isotope channel centers.")
+
+    base_rts = np.asarray(base.scan_rts, dtype=np.float32)
+    extra_rts = np.asarray(extra.scan_rts, dtype=np.float32)
+
+    # Filter out any extra scans whose RT is already present in base within tolerance
+    keep_extra = np.ones(len(extra_rts), dtype=bool)
+    if len(base_rts) > 0:
+        idx = np.searchsorted(base_rts, extra_rts)
+        left_i = np.clip(idx - 1, 0, len(base_rts) - 1)
+        right_i = np.clip(idx, 0, len(base_rts) - 1)
+        min_dist = np.minimum(
+            np.abs(extra_rts - base_rts[left_i]),
+            np.abs(extra_rts - base_rts[right_i]),
+        )
+        keep_extra = min_dist > rt_dedup_tol_min
+
+    kept_idx = np.where(keep_extra)[0]
+    if len(kept_idx) == 0:
+        return base
+
+    # Build combined scan list sorted by RT
+    n_base = len(base_rts)
+    n_extra = len(kept_idx)
+    combined_rts = np.concatenate([base_rts, extra_rts[kept_idx]])
+    order = np.argsort(combined_rts, kind="mergesort")
+
+    combined_ch = np.vstack([base.channel_intensities, extra.channel_intensities[kept_idx]])[
+        order
+    ].astype(np.float32, copy=False)
+    combined_al = np.vstack([base.aliasing_intensities, extra.aliasing_intensities[kept_idx]])[
+        order
+    ].astype(np.float32, copy=False)
+
+    # Rebuild CSR raw spectrum arrays in merged scan order
+    raw_mz_parts: list[np.ndarray] = []
+    raw_int_parts: list[np.ndarray] = []
+    counts = np.empty(len(order), dtype=np.int32)
+    for out_i, src_i in enumerate(order):
+        src_idx = int(src_i)
+        if src_idx < n_base:
+            r0 = int(base.raw_offsets[src_idx])
+            r1 = int(base.raw_offsets[src_idx + 1])
+            seg_mz = base.raw_mz[r0:r1]
+            seg_int = base.raw_intensity[r0:r1]
+        else:
+            ex_i = int(kept_idx[src_idx - n_base])
+            r0 = int(extra.raw_offsets[ex_i])
+            r1 = int(extra.raw_offsets[ex_i + 1])
+            seg_mz = extra.raw_mz[r0:r1]
+            seg_int = extra.raw_intensity[r0:r1]
+        cnt = r1 - r0
+        counts[out_i] = cnt
+        if cnt > 0:
+            raw_mz_parts.append(seg_mz)
+            raw_int_parts.append(seg_int)
+
+    offsets = np.zeros(len(order) + 1, dtype=np.int32)
+    np.cumsum(counts, out=offsets[1:])
+    if raw_mz_parts:
+        raw_mz = np.concatenate(raw_mz_parts).astype(np.float32, copy=False)
+        raw_int = np.concatenate(raw_int_parts).astype(np.float32, copy=False)
+    else:
+        raw_mz = np.empty(0, dtype=np.float32)
+        raw_int = np.empty(0, dtype=np.float32)
+
+    prof_grids: Optional[np.ndarray] = None
+    if (
+        base.profile_grids is not None
+        and extra.profile_grids is not None
+        and base.profile_grids.shape[1:] == extra.profile_grids.shape[1:]
+        and len(base.profile_grids) == n_base
+        and len(extra.profile_grids) == len(extra_rts)
+    ):
+        prof_grids = np.concatenate(
+            [base.profile_grids, extra.profile_grids[kept_idx]], axis=0
+        )[order].astype(np.float32, copy=False)
+
+    return PeptideSlice(
+        peptide_id=base.peptide_id,
+        file_id=base.file_id,
+        charge=base.charge,
+        isotope_mzs=base.isotope_mzs,
+        scan_rts=combined_rts[order].astype(np.float32, copy=False),
+        channel_intensities=combined_ch,
+        aliasing_intensities=combined_al,
+        raw_offsets=offsets,
+        raw_mz=raw_mz,
+        raw_intensity=raw_int,
+        profile_grids=prof_grids,
+        is_centroided=base.is_centroided and extra.is_centroided,
+    )
+
+
+def extend_peptide_slice_rt(
+    ms_path: str | Path,
+    *,
+    target: PeptideTarget,
+    existing_slice: PeptideSlice,
+    direction: str,
+    extend_min: float = 3.0,
+    ppm_tolerance: float = 10.0,
+    is_reference: bool = False,
+    anchor_rt_range: Optional[tuple[float, float]] = None,
+) -> tuple[PeptideSlice, dict]:
+    """Extract an additional RT segment from the raw MS file and merge into *existing_slice*."""
+    if direction not in {"left", "right"}:
+        raise ValueError(f"Unsupported extension direction: {direction!r}")
+    step = max(0.1, float(extend_min))
+    n_before = len(existing_slice.scan_rts)
+
+    if n_before > 0:
+        cur_lo = float(existing_slice.scan_rts[0])
+        cur_hi = float(existing_slice.scan_rts[-1])
+    elif anchor_rt_range is not None:
+        cur_lo, cur_hi = float(anchor_rt_range[0]), float(anchor_rt_range[1])
+    else:
+        center = float(target.input_rt_min or 0.0)
+        cur_lo, cur_hi = max(0.0, center), max(0.0, center)
+
+    if direction == "left":
+        extract_lo = max(0.0, cur_lo - step)
+        extract_hi = cur_lo
+        if extract_hi <= extract_lo + 1e-4:
+            cached = [cur_lo, cur_hi] if n_before > 0 else None
+            return existing_slice, {
+                "added_scans": 0,
+                "cached_rt_range": cached,
+                "reached_boundary": True,
+                "extract_window": [extract_lo, extract_hi],
+            }
+    else:
+        extract_lo = cur_hi
+        extract_hi = cur_hi + step
+
+    extracted, _, _ = extract_slices_single_pass(
+        ms_path,
+        file_id=existing_slice.file_id,
+        targets=[target],
+        ppm_tolerance=ppm_tolerance,
+        rt_windows={target.peptide_id: (extract_lo, extract_hi)},
+        is_reference=is_reference,
+        capture_raw_window=True,
+        ms_levels=(1,),
+        cached_isotope_mzs={target.peptide_id: existing_slice.isotope_mzs} if n_before else None,
+    )
+    extra = extracted.get(target.peptide_id)
+    merged = (
+        merge_peptide_slices(existing_slice, extra)
+        if extra is not None
+        else existing_slice
+    )
+    added_scans = len(merged.scan_rts) - n_before
+    if len(merged.scan_rts) > 0:
+        new_lo = float(merged.scan_rts[0])
+        new_hi = float(merged.scan_rts[-1])
+        cached_range: Optional[list[float]] = [new_lo, new_hi]
+    else:
+        new_lo, new_hi = cur_lo, cur_hi
+        cached_range = None
+
+    if direction == "left":
+        reached_boundary = (
+            added_scans == 0
+            or extract_lo <= 1e-6
+            or (new_lo > extract_lo + min(0.5, step * 0.25))
+        )
+    else:
+        reached_boundary = (
+            added_scans == 0
+            or (new_hi < extract_hi - min(0.5, step * 0.25))
+        )
+
+    return merged, {
+        "added_scans": int(added_scans),
+        "cached_rt_range": cached_range,
+        "reached_boundary": bool(reached_boundary),
+        "extract_window": [float(extract_lo), float(extract_hi)],
+    }
 
 
 def sum_slice_in_rt_window(

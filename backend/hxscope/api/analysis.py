@@ -43,6 +43,7 @@ from hxscope.pipeline import (
 )
 from hxscope.core.xic import (
     PeptideSlice,
+    extend_peptide_slice_rt,
     slice_xic_trace,
     sum_raw_spectrum_in_rt_window,
     sum_slice_in_rt_window,
@@ -71,6 +72,13 @@ class EvaluateWindowRequest(BaseModel):
     masked_channels: list[int] = Field(default_factory=list)
     confidence_override: Optional[ConfidenceLevel] = None
     commit: bool = True
+    fast_patch: bool = False
+
+
+class ExtendRTRequest(BaseModel):
+    direction: Literal["left", "right"]
+    extend_min: float = Field(default=3.0, gt=0.0, le=30.0)
+    current_rt_range: Optional[list[float]] = None
     fast_patch: bool = False
 
 
@@ -497,51 +505,70 @@ def _build_peptide_detail(
                 target, slices.get(f.file_id), meas_by_fid.get(f.file_id)
             )
 
-    def _compute_group_rt_range(group_files: list[MSFileSpec]) -> list[float]:
+    def _compute_group_rt_range(group_files: list[MSFileSpec]) -> tuple[list[float], float]:
         anchor_rts: list[float] = []
         window_bounds: list[float] = []
+        max_win_width = 0.0
         s_min = float("inf")
         s_max = float("-inf")
+        max_slice_span = 0.0
         for gf in group_files:
             slc = slices.get(gf.file_id)
             if slc is not None and len(slc.scan_rts) > 0:
-                s_min = min(s_min, float(slc.scan_rts[0]))
-                s_max = max(s_max, float(slc.scan_rts[-1]))
+                lo_s = float(slc.scan_rts[0])
+                hi_s = float(slc.scan_rts[-1])
+                s_min = min(s_min, lo_s)
+                s_max = max(s_max, hi_s)
+                max_slice_span = max(max_slice_span, hi_s - lo_s)
             gm = meas_by_fid.get(gf.file_id)
             if gm is not None and gm.apex_rt_min > 0:
                 if gf.role == "reference":
                     anchor_rts.append(gm.apex_rt_min)
                 window_bounds.extend([gm.rt_start_min, gm.rt_end_min])
+                if gm.rt_end_min > gm.rt_start_min:
+                    max_win_width = max(max_win_width, gm.rt_end_min - gm.rt_start_min)
+        span = max(4.0, max_win_width + 0.5)
+        if max_slice_span > 0.05:
+            span = min(span, max_slice_span)
         if anchor_rts:
             c = float(np.median(anchor_rts))
-            r_min = min([max(0.0, c - 2.0)] + [b - 0.25 for b in window_bounds])
-            r_max = max([c + 2.0] + [b + 0.25 for b in window_bounds])
+            r_min = max(0.0, c - 0.5 * span)
+            r_max = r_min + span
         elif window_bounds:
             c = 0.5 * (min(window_bounds) + max(window_bounds))
-            r_min = max(0.0, c - 2.0)
-            r_max = c + 2.0
+            r_min = max(0.0, c - 0.5 * span)
+            r_max = r_min + span
         elif target.input_rt_min is not None and target.input_rt_min > 0:
             c = float(target.input_rt_min)
-            r_min = max(0.0, c - 2.0)
-            r_max = c + 2.0
+            r_min = max(0.0, c - 0.5 * span)
+            r_max = r_min + span
         elif s_min < s_max:
             r_min, r_max = s_min, s_max
+            span = max(0.5, r_max - r_min)
         else:
             r_min, r_max = 0.0, 10.0
+            span = 10.0
         if s_min < s_max:
-            r_min = max(s_min, r_min)
-            r_max = min(s_max, r_max)
+            if r_min < s_min:
+                r_min = s_min
+                r_max = min(s_max, r_min + span)
+            if r_max > s_max:
+                r_max = s_max
+                r_min = max(s_min, r_max - span)
         if r_max <= r_min + 0.05:
             r_max = r_min + 1.0
-        return [float(r_min), float(r_max)]
+        return [float(r_min), float(r_max)], float(r_max - r_min)
 
     files_by_group: dict[str, list[MSFileSpec]] = {}
     for f in present_files:
         files_by_group.setdefault(f.reference_group, []).append(f)
-    rt_range_by_group = {
-        grp: _compute_group_rt_range(gfiles) for grp, gfiles in files_by_group.items()
-    }
-    shared_rt_min, shared_rt_max = _compute_group_rt_range(present_files)
+    rt_range_by_group: dict[str, list[float]] = {}
+    rt_span_by_group: dict[str, float] = {}
+    for grp, gfiles in files_by_group.items():
+        rng, gspan = _compute_group_rt_range(gfiles)
+        rt_range_by_group[grp] = rng
+        rt_span_by_group[grp] = gspan
+    (shared_rt_min, shared_rt_max), shared_rt_span = _compute_group_rt_range(present_files)
 
     # Shared m/z axis across all timepoints
     all_iso_mzs = [
@@ -601,11 +628,41 @@ def _build_peptide_detail(
             file_spec=f,
             t0_env=row_t0_env,
         )
+        base_lo, base_hi = rt_range_by_group.get(
+            f.reference_group, [float(shared_rt_min), float(shared_rt_max)]
+        )
+        group_span = rt_span_by_group.get(f.reference_group, float(shared_rt_span))
+        row_lo, row_hi = float(base_lo), float(base_hi)
+        cached_rt_range: Optional[list[float]] = None
+        if slc is not None and len(slc.scan_rts) > 0:
+            slc_lo = float(slc.scan_rts[0])
+            slc_hi = float(slc.scan_rts[-1])
+            cached_rt_range = [slc_lo, slc_hi]
+            # If this row's active RT window lies outside the group's default viewport,
+            # pan this row's viewport while keeping the exact same time span across TPs.
+            if m.rt_end_min > m.rt_start_min and (
+                m.rt_start_min < row_lo + 0.15 or m.rt_end_min > row_hi - 0.15
+            ):
+                win_c = 0.5 * (m.rt_start_min + m.rt_end_min)
+                row_lo = win_c - 0.5 * group_span
+                row_hi = win_c + 0.5 * group_span
+            if slc_hi - slc_lo >= group_span:
+                if row_lo < slc_lo:
+                    row_lo = slc_lo
+                    row_hi = row_lo + group_span
+                if row_hi > slc_hi:
+                    row_hi = slc_hi
+                    row_lo = row_hi - group_span
+            else:
+                row_lo, row_hi = slc_lo, max(slc_hi, slc_lo + 0.5)
+        can_extend_rt = bool(f.ms1_count > 0 and f.path and Path(f.path).exists())
         rows.append(
             {
                 "file": dataclasses.asdict(f),
                 "label": file_labels.get(f.file_id, _format_tp_label(f)),
-                "rt_range": rt_range_by_group.get(f.reference_group, [float(shared_rt_min), float(shared_rt_max)]),
+                "rt_range": [float(row_lo), float(row_hi)],
+                "cached_rt_range": cached_rt_range,
+                "can_extend_rt": can_extend_rt,
                 "ref_centroid_mz": float(row_ref_centroid),
                 "ref_apex_rt": row_ref_apex,
                 "input_rt_min": row_input_rt if row_input_rt is not None else target.input_rt_min,
@@ -1378,6 +1435,188 @@ def build_analysis_router() -> APIRouter:
         with session.open_db() as db:
             return _build_peptide_detail(db, slice_store, peptide_id)
 
+    @router.post("/peptides/{peptide_id}/files/{file_id}/extend-rt")
+    def extend_file_rt_cache(
+        peptide_id: int,
+        file_id: int,
+        payload: ExtendRTRequest,
+        request: Request,
+    ) -> dict:
+        session = _session(request)
+        try:
+            _, slice_store = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with session.open_db("") as db:
+            target = db.get_peptide(peptide_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"Peptide {peptide_id} not found")
+            files = _sort_files(db.list_files())
+            file_spec = next((f for f in files if f.file_id == file_id), None)
+            if file_spec is None:
+                raise HTTPException(status_code=404, detail=f"File {file_id} not found")
+
+            slc = slice_store.read_slice(file_id, peptide_id)
+            if slc is None:
+                raise HTTPException(status_code=404, detail="Pre-extracted slice not found")
+
+            cfg = db.load_config()
+            cached_before = (
+                [float(slc.scan_rts[0]), float(slc.scan_rts[-1])]
+                if len(slc.scan_rts) > 0
+                else None
+            )
+
+            # Determine current displayed viewport so panning preserves identical time span across TPs
+            cur_view: Optional[tuple[float, float]] = None
+            if (
+                payload.current_rt_range is not None
+                and len(payload.current_rt_range) == 2
+                and payload.current_rt_range[1] > payload.current_rt_range[0] + 0.05
+            ):
+                cur_view = (float(payload.current_rt_range[0]), float(payload.current_rt_range[1]))
+            else:
+                pre_detail = _build_peptide_detail(db, slice_store, peptide_id)
+                pre_row = next(
+                    (r for r in pre_detail.get("rows", []) if r["file"]["file_id"] == file_id),
+                    None,
+                )
+                if pre_row and pre_row.get("rt_range"):
+                    cur_view = (float(pre_row["rt_range"][0]), float(pre_row["rt_range"][1]))
+                elif cached_before is not None:
+                    cur_view = (cached_before[0], cached_before[1])
+
+            step = float(payload.extend_min)
+            view_span = max(0.5, (cur_view[1] - cur_view[0]) if cur_view else 4.0)
+            pan_step = min(step, max(0.5, view_span * 0.75))
+            desired_lo = max(0.0, cur_view[0] - pan_step) if cur_view else 0.0
+            desired_hi = (cur_view[1] + pan_step) if cur_view else step
+
+            already_covered = False
+            if cached_before is not None:
+                if payload.direction == "left":
+                    already_covered = cached_before[0] <= desired_lo + 0.05
+                else:
+                    already_covered = cached_before[1] >= desired_hi - 0.05
+
+            final_slice = slc
+            if already_covered:
+                ext_payload = {
+                    "file_id": file_id,
+                    "direction": payload.direction,
+                    "added_scans": 0,
+                    "cached_rt_range": cached_before,
+                    "reached_boundary": False,
+                    "source_available": True,
+                }
+            else:
+                source_ok = False
+                source_msg = ""
+                if file_spec.ms1_count > 0 and file_spec.path:
+                    try:
+                        check_ms_path_readable(file_spec.path)
+                        source_ok = True
+                    except (OSError, ValueError) as exc:
+                        source_msg = str(exc)
+                else:
+                    source_msg = "Original MS file is unavailable for this project."
+
+                if source_ok:
+                    anchor_range = (
+                        (cached_before[0], cached_before[1])
+                        if cached_before is not None
+                        else cur_view
+                    )
+                    merged, ext_info = extend_peptide_slice_rt(
+                        file_spec.path,
+                        target=target,
+                        existing_slice=slc,
+                        direction=payload.direction,
+                        extend_min=step,
+                        ppm_tolerance=cfg.ppm_tolerance,
+                        is_reference=(file_spec.role == "reference"),
+                        anchor_rt_range=anchor_range,
+                    )
+                    final_slice = merged
+                    if ext_info["added_scans"] > 0:
+                        slice_store.append_peptides_to_file_slices(file_id, {peptide_id: merged})
+                    ext_payload = {
+                        "file_id": file_id,
+                        "direction": payload.direction,
+                        "added_scans": ext_info["added_scans"],
+                        "cached_rt_range": ext_info["cached_rt_range"],
+                        "reached_boundary": ext_info["reached_boundary"],
+                        "source_available": True,
+                    }
+                else:
+                    ext_payload = {
+                        "file_id": file_id,
+                        "direction": payload.direction,
+                        "added_scans": 0,
+                        "cached_rt_range": cached_before,
+                        "reached_boundary": False,
+                        "source_available": False,
+                        "message": source_msg,
+                    }
+
+            # Compute the panned fixed-span viewport for the target row
+            cached_after = ext_payload["cached_rt_range"]
+            panned_range: Optional[list[float]] = None
+            if cached_after is not None and cur_view is not None:
+                c_lo, c_hi = float(cached_after[0]), float(cached_after[1])
+                if c_hi - c_lo >= view_span:
+                    if payload.direction == "left":
+                        new_lo = max(c_lo, desired_lo)
+                        new_hi = new_lo + view_span
+                        if new_hi > c_hi:
+                            new_hi = c_hi
+                            new_lo = max(c_lo, new_hi - view_span)
+                    else:
+                        new_hi = min(c_hi, desired_hi)
+                        new_lo = new_hi - view_span
+                        if new_lo < c_lo:
+                            new_lo = c_lo
+                            new_hi = min(c_hi, new_lo + view_span)
+                else:
+                    new_lo, new_hi = c_lo, max(c_hi, c_lo + 0.5)
+                panned_range = [float(new_lo), float(new_hi)]
+                if ext_payload["reached_boundary"]:
+                    if payload.direction == "left" and new_lo > c_lo + 0.05:
+                        ext_payload["reached_boundary"] = False
+                    elif payload.direction == "right" and new_hi < c_hi - 0.05:
+                        ext_payload["reached_boundary"] = False
+
+            # Fast single-row patch avoids reloading all other files' slices, envelopes, and PFNet
+            if payload.fast_patch and file_spec.role != "reference":
+                xic_rts, xic_int = _xic_for_slice(target, final_slice, is_reference=False)
+                return {
+                    "fast_patch": True,
+                    "peptide_id": peptide_id,
+                    "file_id": file_id,
+                    "rt_range": panned_range or (
+                        [float(cur_view[0]), float(cur_view[1])] if cur_view else None
+                    ),
+                    "cached_rt_range": cached_after,
+                    "can_extend_rt": bool(
+                        file_spec.ms1_count > 0 and file_spec.path and Path(file_spec.path).exists()
+                    ),
+                    "xic": {
+                        "rts": xic_rts,
+                        "intensities": xic_int,
+                    },
+                    "rt_extension": ext_payload,
+                }
+
+            detail = _build_peptide_detail(db, slice_store, peptide_id)
+            if panned_range is not None:
+                for row in detail.get("rows", []):
+                    if row["file"]["file_id"] == file_id:
+                        row["rt_range"] = panned_range
+                        break
+            detail["rt_extension"] = ext_payload
+            return detail
+
     @router.post("/peptides/{peptide_id}/files/{file_id}/evaluate")
     def evaluate_window(
         peptide_id: int,
@@ -1670,6 +1909,50 @@ def build_analysis_router() -> APIRouter:
                     cur_m = meas_by_fid.get(f.file_id)
                     if slc is None or cur_m is None:
                         continue
+                    if sync_rt and len(slc.scan_rts) > 0 and f.ms1_count > 0 and f.path:
+                        slc_lo = float(slc.scan_rts[0])
+                        slc_hi = float(slc.scan_rts[-1])
+                        updated_slc = slc
+                        changed = False
+                        if payload.rt_start_min < slc_lo and slc_lo > 0.05:
+                            try:
+                                check_ms_path_readable(f.path)
+                                need = max(3.0, slc_lo - payload.rt_start_min + 0.5)
+                                updated_slc, ext = extend_peptide_slice_rt(
+                                    f.path,
+                                    target=target,
+                                    existing_slice=updated_slc,
+                                    direction="left",
+                                    extend_min=need,
+                                    ppm_tolerance=cfg.ppm_tolerance,
+                                    is_reference=(f.role == "reference"),
+                                )
+                                if ext["added_scans"] > 0:
+                                    changed = True
+                            except (OSError, ValueError):
+                                pass
+                        if payload.rt_end_min > slc_hi:
+                            try:
+                                check_ms_path_readable(f.path)
+                                need = max(3.0, payload.rt_end_min - slc_hi + 0.5)
+                                updated_slc, ext = extend_peptide_slice_rt(
+                                    f.path,
+                                    target=target,
+                                    existing_slice=updated_slc,
+                                    direction="right",
+                                    extend_min=need,
+                                    ppm_tolerance=cfg.ppm_tolerance,
+                                    is_reference=(f.role == "reference"),
+                                )
+                                if ext["added_scans"] > 0:
+                                    changed = True
+                            except (OSError, ValueError):
+                                pass
+                        if changed:
+                            slice_store.append_peptides_to_file_slices(
+                                f.file_id, {peptide_id: updated_slc}
+                            )
+                            slc = updated_slc
                     ref_m = refs.get(f.reference_group)
                     fd_cent = (
                         None

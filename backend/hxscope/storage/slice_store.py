@@ -7,6 +7,7 @@ import os
 import struct
 import tempfile
 import zlib
+from contextlib import ExitStack
 from pathlib import Path
 from typing import BinaryIO, Optional
 
@@ -175,6 +176,17 @@ class SliceStore:
 
     def write_file_slices(self, file_id: int, slices: dict[int, PeptideSlice]) -> Path:
         """Atomically write all peptide slices for one MS file into an indexed binary archive."""
+        return self._write_archive(file_id, slices, preserve_existing=False)
+
+    def append_peptides_to_file_slices(
+        self, file_id: int, new_slices: dict[int, PeptideSlice]
+    ) -> Path:
+        """Copy untouched compressed blocks and pack only new or replaced slices."""
+        return self._write_archive(file_id, new_slices, preserve_existing=True)
+
+    def _write_archive(
+        self, file_id: int, slices: dict[int, PeptideSlice], *, preserve_existing: bool
+    ) -> Path:
         self.slices_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._file_path(file_id)
         index: dict[str, list[int]] = {}
@@ -182,13 +194,26 @@ class SliceStore:
         fd, tmp_name = tempfile.mkstemp(prefix=f".file_{file_id:04d}_", suffix=".tmp", dir=self.slices_dir)
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "wb") as fh:
+            with os.fdopen(fd, "wb") as fh, ExitStack() as sources:
+                previous = {}
+                if preserve_existing and out_path.is_file():
+                    source = sources.enter_context(out_path.open("rb"))
+                    previous = self._read_index(source)
                 fh.write(_MAGIC_START)
-                for pid in sorted(slices.keys()):
+                for pid in sorted(previous.keys() | slices.keys()):
                     offset = fh.tell()
-                    blob = _pack_slice(slices[pid])
-                    fh.write(blob)
-                    index[str(pid)] = [offset, len(blob)]
+                    if pid in slices:
+                        fh.write(_pack_slice(slices[pid]))
+                    else:
+                        start, remaining = previous[pid]
+                        source.seek(start)
+                        while remaining:
+                            chunk = source.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                raise SliceArchiveError(f"Truncated slice for peptide {pid}.")
+                            fh.write(chunk)
+                            remaining -= len(chunk)
+                    index[str(pid)] = [offset, fh.tell() - offset]
 
                 idx_offset = fh.tell()
                 idx_bytes = json.dumps(index, separators=(",", ":")).encode("utf-8")
@@ -225,14 +250,6 @@ class SliceStore:
                 out[pid] = self._decode(fh, length, file_id, pid)
         self._index_cache[file_id] = index
         return out
-
-    def append_peptides_to_file_slices(
-        self, file_id: int, new_slices: dict[int, PeptideSlice]
-    ) -> Path:
-        """Merge *new_slices* into *file_id*'s archive and rewrite atomically."""
-        merged = self.read_all_file_slices(file_id)
-        merged.update(new_slices)
-        return self.write_file_slices(file_id, merged)
 
     @staticmethod
     def _read_index(fh: BinaryIO) -> dict[int, tuple[int, int]]:

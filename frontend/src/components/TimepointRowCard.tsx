@@ -14,9 +14,17 @@ interface TimepointRowCardProps {
   inputRtMin: number | null;
   showPfnet?: boolean;
   plotColors?: PlotColorsConfig | null;
+  canExtendLeft?: boolean;
+  canExtendRight?: boolean;
+  extendingDir?: 'left' | 'right' | null;
   theme: 'light' | 'dark';
   onFocus: () => void;
-  onDragRt: (rtStart: number, rtEnd: number, commit: boolean) => void;
+  onDragRt: (
+    rtStart: number,
+    rtEnd: number,
+    commit: boolean,
+    extendDir?: 'left' | 'right' | null,
+  ) => void;
   onToggleMask: (channelIdx: number) => void;
   onChangeFitMode: (mode: FitMode) => void;
   onSetConfidence: (conf: ConfidenceLevel) => void;
@@ -33,6 +41,9 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   inputRtMin,
   showPfnet = true,
   plotColors,
+  canExtendLeft = false,
+  canExtendRight = false,
+  extendingDir = null,
   theme,
   onFocus,
   onDragRt,
@@ -71,6 +82,9 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
           refApexRt={refApexRt}
           inputRtMin={inputRtMin}
           isReference={isRef}
+          canExtendLeft={canExtendLeft}
+          canExtendRight={canExtendRight}
+          extendingDir={extendingDir}
           theme={theme}
           onDragChange={onDragRt}
           onFocusRow={onFocus}
@@ -234,5 +248,8 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   prev.inputRtMin === next.inputRtMin &&
   prev.showPfnet === next.showPfnet &&
   prev.plotColors === next.plotColors &&
+  prev.canExtendLeft === next.canExtendLeft &&
+  prev.canExtendRight === next.canExtendRight &&
+  prev.extendingDir === next.extendingDir &&
   prev.theme === next.theme
 ));

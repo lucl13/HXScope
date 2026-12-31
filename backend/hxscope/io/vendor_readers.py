@@ -11,9 +11,11 @@ Supports:
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 from http.client import HTTPException as HTTPDownloadError
 import importlib.util
@@ -126,8 +128,9 @@ def ms_path_size_bytes(path: str | Path) -> int:
 def _clean_spectrum_arrays(
     mz: np.ndarray,
     intensity: np.ndarray,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Filter finite positive points and ensure ascending m/z order."""
+    """Filter finite positive points (optionally within *mz_bounds*) and ensure ascending m/z."""
     mz_arr = np.asarray(mz, dtype=np.float64)
     int_arr = np.asarray(intensity, dtype=np.float32)
     if len(mz_arr) == 0 or len(int_arr) == 0:
@@ -138,7 +141,28 @@ def _clean_spectrum_arrays(
     if len(int_arr) != n:
         int_arr = int_arr[:n]
 
-    valid = np.isfinite(mz_arr) & np.isfinite(int_arr) & (int_arr > 0.0)
+    if mz_bounds is not None:
+        lo_mz, hi_mz = mz_bounds
+        # Fast binary-search slice when already sorted and finite (common for Thermo/BAF/Agilent)
+        if len(mz_arr) > 32 and bool(np.all(mz_arr[:-1] <= mz_arr[1:])):
+            i0 = int(np.searchsorted(mz_arr, lo_mz, side="left"))
+            i1 = int(np.searchsorted(mz_arr, hi_mz, side="right"))
+            mz_arr = mz_arr[i0:i1]
+            int_arr = int_arr[i0:i1]
+            if len(mz_arr) == 0:
+                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+            valid = np.isfinite(mz_arr) & np.isfinite(int_arr) & (int_arr > 0.0)
+        else:
+            valid = (
+                np.isfinite(mz_arr)
+                & np.isfinite(int_arr)
+                & (int_arr > 0.0)
+                & (mz_arr >= lo_mz)
+                & (mz_arr <= hi_mz)
+            )
+    else:
+        valid = np.isfinite(mz_arr) & np.isfinite(int_arr) & (int_arr > 0.0)
+
     if not np.all(valid):
         mz_arr = mz_arr[valid]
         int_arr = int_arr[valid]
@@ -152,9 +176,10 @@ def _clean_spectrum_arrays(
 def _merge_duplicate_mz(
     mz: np.ndarray,
     intensity: np.ndarray,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sum intensities sharing identical m/z values (e.g. collapsed timsTOF mobility scans)."""
-    mz_arr, int_arr = _clean_spectrum_arrays(mz, intensity)
+    mz_arr, int_arr = _clean_spectrum_arrays(mz, intensity, mz_bounds=mz_bounds)
     if len(mz_arr) <= 1 or np.all(mz_arr[:-1] < mz_arr[1:]):
         return mz_arr, int_arr
     uniq_mz, inv = np.unique(mz_arr, return_inverse=True)
@@ -180,11 +205,34 @@ def _infer_centroided_local(mz: np.ndarray, meta_flag: Optional[bool]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=8)
+def _cached_thermo_scan_table(
+    path_str: str, size: int, mtime_ns: int, inode: int, cls_id: int
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[float, ...], tuple[str, ...], tuple[Optional[float], ...], tuple[Optional[int], ...]]:
+    import opentfraw
+
+    raw = opentfraw.RawFile(path_str)
+    table = raw.scan_table()
+    scan_nums = tuple(int(x) for x in (table.get("scan_number") or ()))
+    levels = tuple(int(x) for x in (table.get("ms_level") or ()))
+    rts = tuple(float(x) for x in (table.get("retention_time") or ()))
+    scan_modes = tuple(str(x or "").lower() for x in (table.get("scan_mode") or ()))
+    prec_mzs = tuple(
+        float(x) if x is not None else None for x in (table.get("precursor_mz") or ())
+    )
+    charges = tuple(
+        int(x) if (x is not None and int(x) > 0) else None
+        for x in (table.get("charge") or ())
+    )
+    return scan_nums, levels, rts, scan_modes, prec_mzs, charges
+
+
 def iter_thermo_raw_scans(
     path: Path,
     ms_levels: tuple[int, ...] = (1, 2),
     load_arrays_for_ms2: bool = False,
     rt_bounds: Optional[tuple[float, float]] = None,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Stream scans directly from a Thermo Fisher .raw file via opentfraw."""
     from hxscope.io.ms_reader import ScanRecord
@@ -196,36 +244,55 @@ def iter_thermo_raw_scans(
             "Thermo .raw support requires 'opentfraw'. Install it with: pip install opentfraw"
         ) from exc
 
-    raw = opentfraw.RawFile(str(path))
-    table = raw.scan_table()
-    scan_nums = table.get("scan_number") or []
-    levels = table.get("ms_level") or []
-    rts = table.get("retention_time") or []
-    scan_modes = table.get("scan_mode") or []
-    prec_mzs = table.get("precursor_mz") or []
-    charges = table.get("charge") or []
+    resolved = path.resolve()
+    try:
+        st = resolved.stat()
+        scan_nums, levels, rts, scan_modes, prec_mzs, charges = _cached_thermo_scan_table(
+            str(resolved), st.st_size, st.st_mtime_ns, st.st_ino, id(opentfraw.RawFile)
+        )
+    except OSError:
+        raw_tmp = opentfraw.RawFile(str(path))
+        table = raw_tmp.scan_table()
+        scan_nums = tuple(int(x) for x in (table.get("scan_number") or ()))
+        levels = tuple(int(x) for x in (table.get("ms_level") or ()))
+        rts = tuple(float(x) for x in (table.get("retention_time") or ()))
+        scan_modes = tuple(str(x or "").lower() for x in (table.get("scan_mode") or ()))
+        prec_mzs = tuple(float(x) if x is not None else None for x in (table.get("precursor_mz") or ()))
+        charges = tuple(int(x) if (x is not None and int(x) > 0) else None for x in (table.get("charge") or ()))
 
     level_set = set(ms_levels)
     n_scans = len(scan_nums)
+    if n_scans == 0:
+        return
 
-    for i in range(n_scans):
-        ms_level = int(levels[i])
-        if ms_level not in level_set:
-            continue
-        rt_min = float(rts[i])
+    # Binary search directly to rt_bounds[0] when scan RTs are monotonically ordered
+    start_idx = 0
+    if rt_bounds is not None and rt_bounds[0] > 0 and len(rts) == n_scans:
+        if n_scans == 1 or rts[0] <= rts[-1]:
+            start_idx = bisect_left(rts, rt_bounds[0])
+            if start_idx >= n_scans:
+                return
+
+    raw = None
+
+    for i in range(start_idx, n_scans):
+        rt_min = rts[i]
         if rt_bounds is not None:
             if rt_min < rt_bounds[0]:
                 continue
             if rt_min > rt_bounds[1]:
                 break
+        ms_level = levels[i]
+        if ms_level not in level_set:
+            continue
 
-        scan_num = int(scan_nums[i])
-        mode_str = str(scan_modes[i] or "").lower()
+        scan_num = scan_nums[i]
+        mode_str = scan_modes[i] if i < len(scan_modes) else ""
         meta_centroid: Optional[bool] = (
             False if mode_str == "profile" else (True if mode_str == "centroid" else None)
         )
-        prec_mz = float(prec_mzs[i]) if (ms_level >= 2 and i < len(prec_mzs) and prec_mzs[i] is not None) else None
-        prec_z = int(charges[i]) if (ms_level >= 2 and i < len(charges) and charges[i] is not None and int(charges[i]) > 0) else None
+        prec_mz = prec_mzs[i] if (ms_level >= 2 and i < len(prec_mzs)) else None
+        prec_z = charges[i] if (ms_level >= 2 and i < len(charges)) else None
 
         if ms_level >= 2 and not load_arrays_for_ms2:
             yield ScanRecord(
@@ -240,6 +307,9 @@ def iter_thermo_raw_scans(
             )
             continue
 
+        if raw is None:
+            raw = opentfraw.RawFile(str(path))
+
         # Prefer raw profile data for MS1 profile scans, safely falling back to peaks()
         # if the scan event carries no profile or an unrecognized calibration layout (NaN m/z).
         mz_arr = np.empty(0, dtype=np.float64)
@@ -249,14 +319,14 @@ def iter_thermo_raw_scans(
             try:
                 p_mz, p_int = raw.profile(scan_num)
                 if len(p_mz) > 0 and bool(np.all(np.isfinite(p_mz))):
-                    mz_arr, int_arr = _clean_spectrum_arrays(p_mz, p_int)
-                    used_profile = len(mz_arr) > 0
+                    mz_arr, int_arr = _clean_spectrum_arrays(p_mz, p_int, mz_bounds=mz_bounds)
+                    used_profile = len(mz_arr) > 0 or mz_bounds is not None
             except Exception:
                 used_profile = False
 
         if not used_profile:
             c_mz, c_int = raw.peaks(scan_num)
-            mz_arr, int_arr = _clean_spectrum_arrays(c_mz, c_int)
+            mz_arr, int_arr = _clean_spectrum_arrays(c_mz, c_int, mz_bounds=mz_bounds)
             centroided = True if len(mz_arr) > 0 else _infer_centroided_local(mz_arr, meta_centroid)
         else:
             centroided = False
@@ -283,6 +353,7 @@ def iter_bruker_tdf_scans(
     ms_levels: tuple[int, ...] = (1, 2),
     load_arrays_for_ms2: bool = False,
     rt_bounds: Optional[tuple[float, float]] = None,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Stream frames from a Bruker timsTOF .d bundle (analysis.tdf) via opentimstdf."""
     from hxscope.io.ms_reader import ScanRecord
@@ -295,11 +366,17 @@ def iter_bruker_tdf_scans(
         ) from exc
 
     reader = opentimstdf.Reader(str(path))
-    frames = reader.frames()
+    frames = list(reader.frames())
     level_set = set(ms_levels)
     precursor_cache: dict[int, object] = {}
 
-    for frame in frames:
+    start_idx = 0
+    if rt_bounds is not None and rt_bounds[0] > 0 and frames:
+        lo_sec = rt_bounds[0] * 60.0
+        if float(frames[0].time) <= float(frames[-1].time):
+            start_idx = bisect_left(frames, lo_sec, key=lambda f: float(f.time))
+
+    for frame in frames[start_idx:]:
         rt_min = float(frame.time) / 60.0
         if rt_bounds is not None:
             if rt_min < rt_bounds[0]:
@@ -315,7 +392,9 @@ def iter_bruker_tdf_scans(
         frame_id = int(frame.id)
         if ms_level == 1:
             decoded = reader.decode_spectrum(frame_id)
-            mz_arr, int_arr = _merge_duplicate_mz(decoded.mz, decoded.intensity)
+            mz_arr, int_arr = _merge_duplicate_mz(
+                decoded.mz, decoded.intensity, mz_bounds=mz_bounds
+            )
             yield ScanRecord(
                 scan_num=frame_id,
                 ms_level=1,
@@ -375,7 +454,9 @@ def iter_bruker_tdf_scans(
         else:
             if load_arrays_for_ms2:
                 decoded = reader.decode_spectrum(frame_id)
-                mz_arr, int_arr = _merge_duplicate_mz(decoded.mz, decoded.intensity)
+                mz_arr, int_arr = _merge_duplicate_mz(
+                    decoded.mz, decoded.intensity, mz_bounds=mz_bounds
+                )
             else:
                 mz_arr = np.empty(0, dtype=np.float64)
                 int_arr = np.empty(0, dtype=np.float32)
@@ -416,11 +497,42 @@ def _extract_openaraw_precursor(spec: object) -> tuple[Optional[float], Optional
     )
 
 
+@lru_cache(maxsize=8)
+def _cached_agilent_scan_rts(
+    path_str: str, size: int, mtime_ns: int, cls_id: int
+) -> tuple[float, ...]:
+    """Cache Agilent MSScan.bin RT index (minutes) by acquisition revision."""
+    import openaraw
+
+    reader = openaraw.RawReader(path_str)
+    idx_obj = reader.scan_index()
+    records = idx_obj.get("records") if isinstance(idx_obj, dict) else getattr(idx_obj, "records", None)
+    if not records:
+        return ()
+    rts: list[float] = []
+    for rec in records:
+        if isinstance(rec, dict):
+            rt_m = rec.get("retention_time_min")
+            if rt_m is None and rec.get("retention_time_sec") is not None:
+                rt_m = float(rec["retention_time_sec"]) / 60.0
+        else:
+            rt_m = getattr(rec, "retention_time_min", None)
+            if rt_m is None and getattr(rec, "retention_time_sec", None) is not None:
+                rt_m = float(getattr(rec, "retention_time_sec")) / 60.0
+        if rt_m is None:
+            return ()
+        rts.append(float(rt_m))
+    if len(rts) > 1 and any(a > b for a, b in zip(rts, rts[1:])):
+        return ()
+    return tuple(rts)
+
+
 def iter_agilent_d_scans(
     path: Path,
     ms_levels: tuple[int, ...] = (1, 2),
     load_arrays_for_ms2: bool = False,
     rt_bounds: Optional[tuple[float, float]] = None,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Stream scans from an Agilent MassHunter .d bundle (AcqData/) via openaraw."""
     from hxscope.io.ms_reader import ScanRecord
@@ -433,6 +545,64 @@ def iter_agilent_d_scans(
         ) from exc
 
     level_set = set(ms_levels)
+
+    # Indexed binary-search fast path via openaraw.RawReader when rt_bounds is provided
+    raw_reader_cls = getattr(openaraw, "RawReader", None)
+    if rt_bounds is not None and raw_reader_cls is not None:
+        msscan_bin = path / "AcqData" / "MSScan.bin"
+        if not msscan_bin.is_file():
+            msscan_bin = path / "acqdata" / "MSScan.bin"
+        try:
+            st = msscan_bin.stat() if msscan_bin.is_file() else path.stat()
+            rts = _cached_agilent_scan_rts(str(path.resolve()), st.st_size, st.st_mtime_ns, id(raw_reader_cls))
+        except Exception:
+            rts = ()
+        if rts:
+            lo_rt, hi_rt = rt_bounds
+            first = bisect_left(rts, lo_rt)
+            if first >= len(rts):
+                return
+            reader = raw_reader_cls(str(path))
+            for i in range(first, len(rts)):
+                if rts[i] > hi_rt + 1e-4:
+                    break
+                spec = reader.read_spectrum(i)
+                ms_level = int(getattr(spec, "ms_level", 1) or 1)
+                if ms_level not in level_set:
+                    continue
+                rt_sec = float(getattr(spec, "retention_time_sec", rts[i] * 60.0) or (rts[i] * 60.0))
+                rt_min = rt_sec / 60.0
+                if rt_min < lo_rt:
+                    continue
+                if rt_min > hi_rt:
+                    break
+                scan_num = int(getattr(spec, "scan_number", i + 1) or (i + 1))
+                mode_str = str(getattr(spec, "scan_mode", "") or "").lower()
+                meta_centroid: Optional[bool] = (
+                    False if mode_str == "profile" else (True if mode_str == "centroid" else None)
+                )
+                prec_mz, prec_z = _extract_openaraw_precursor(spec) if ms_level >= 2 else (None, None)
+                if ms_level == 1 or load_arrays_for_ms2:
+                    mz_arr, int_arr = _clean_spectrum_arrays(
+                        getattr(spec, "mz", ()), getattr(spec, "intensity", ()), mz_bounds=mz_bounds
+                    )
+                    centroided = _infer_centroided_local(mz_arr, meta_centroid)
+                else:
+                    mz_arr = np.empty(0, dtype=np.float64)
+                    int_arr = np.empty(0, dtype=np.float32)
+                    centroided = True if meta_centroid is None else meta_centroid
+                yield ScanRecord(
+                    scan_num=scan_num,
+                    ms_level=ms_level,
+                    rt_min=rt_min,
+                    mz=mz_arr,
+                    intensity=int_arr,
+                    is_centroided=centroided,
+                    precursor_mz=prec_mz,
+                    precursor_charge=prec_z,
+                )
+            return
+
     scan_counter = 0
 
     for spec in openaraw.iter_spectra(str(path)):
@@ -457,7 +627,7 @@ def iter_agilent_d_scans(
 
         if ms_level == 1 or load_arrays_for_ms2:
             mz_arr, int_arr = _clean_spectrum_arrays(
-                getattr(spec, "mz", ()), getattr(spec, "intensity", ())
+                getattr(spec, "mz", ()), getattr(spec, "intensity", ()), mz_bounds=mz_bounds
             )
             centroided = _infer_centroided_local(mz_arr, meta_centroid)
         else:
@@ -796,6 +966,7 @@ def _iter_bruker_baf_via_library(
     ms_levels: tuple[int, ...],
     load_arrays_for_ms2: bool,
     rt_bounds: Optional[tuple[float, float]],
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     from hxscope.io.ms_reader import ScanRecord
 
@@ -860,6 +1031,8 @@ def _iter_bruker_baf_via_library(
             if rt_bounds is not None:
                 where_clauses.append("s.Rt >= ? AND s.Rt <= ?")
                 params.extend([float(rt_bounds[0]) * 60.0, float(rt_bounds[1]) * 60.0])
+            if level_set == {1}:
+                where_clauses.append("COALESCE(a.MsLevel, 0) = 0")
 
             sql = (
                 "SELECT s.Id, s.Rt, COALESCE(a.MsLevel, 0), "
@@ -903,12 +1076,12 @@ def _iter_bruker_baf_via_library(
             if prof_mz_id is not None and prof_int_id is not None:
                 raw_mz = _baf2sql_read_double_array(dll, handle, int(prof_mz_id))
                 raw_int = _baf2sql_read_float_array(dll, handle, int(prof_int_id))
-                mz_arr, int_arr = _clean_spectrum_arrays(raw_mz, raw_int)
+                mz_arr, int_arr = _clean_spectrum_arrays(raw_mz, raw_int, mz_bounds=mz_bounds)
                 is_cent = False
             elif line_mz_id is not None and line_int_id is not None:
                 raw_mz = _baf2sql_read_double_array(dll, handle, int(line_mz_id))
                 raw_int = _baf2sql_read_float_array(dll, handle, int(line_int_id))
-                mz_arr, int_arr = _clean_spectrum_arrays(raw_mz, raw_int)
+                mz_arr, int_arr = _clean_spectrum_arrays(raw_mz, raw_int, mz_bounds=mz_bounds)
                 is_cent = True
             else:
                 mz_arr = np.empty(0, dtype=np.float64)
@@ -935,6 +1108,7 @@ def _iter_via_msconvert(
     ms_levels: tuple[int, ...],
     load_arrays_for_ms2: bool,
     rt_bounds: Optional[tuple[float, float]],
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Fallback: invoke an already-installed msconvert preserving MS1 profile spectra."""
     from hxscope.io.ms_reader import iter_scans
@@ -948,9 +1122,14 @@ def _iter_via_msconvert(
             "--64",
             "--zlib",
             "--simAsSpectra",
-            "-o",
-            str(out_dir),
         ]
+        if set(ms_levels) == {1}:
+            cmd.extend(["--filter", "msLevel 1-1"])
+        if rt_bounds is not None:
+            lo_s = max(0.0, float(rt_bounds[0]) * 60.0)
+            hi_s = max(lo_s + 0.1, float(rt_bounds[1]) * 60.0)
+            cmd.extend(["--filter", f"scanTime [{lo_s:.3f},{hi_s:.3f}]"])
+        cmd.extend(["-o", str(out_dir)])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "")[-800:]
@@ -963,6 +1142,7 @@ def _iter_via_msconvert(
             ms_levels=ms_levels,
             load_arrays_for_ms2=load_arrays_for_ms2,
             rt_bounds=rt_bounds,
+            mz_bounds=mz_bounds,
         )
 
 
@@ -971,6 +1151,7 @@ def iter_bruker_baf_scans(
     ms_levels: tuple[int, ...] = (1, 2),
     load_arrays_for_ms2: bool = False,
     rt_bounds: Optional[tuple[float, float]] = None,
+    mz_bounds: Optional[tuple[float, float]] = None,
 ) -> Iterator[ScanRecord]:
     """Stream scans from a Bruker Q-TOF .d bundle (analysis.baf)."""
     lib_path = resolve_baf2sql_library()
@@ -981,6 +1162,7 @@ def iter_bruker_baf_scans(
             ms_levels=ms_levels,
             load_arrays_for_ms2=load_arrays_for_ms2,
             rt_bounds=rt_bounds,
+            mz_bounds=mz_bounds,
         )
         return
 
@@ -992,6 +1174,7 @@ def iter_bruker_baf_scans(
             ms_levels=ms_levels,
             load_arrays_for_ms2=load_arrays_for_ms2,
             rt_bounds=rt_bounds,
+            mz_bounds=mz_bounds,
         )
         return
 

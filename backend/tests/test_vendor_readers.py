@@ -396,3 +396,145 @@ def test_baf_cli_consent_and_headless_install(baf_host, monkeypatch, capsys):
     assert main(["install-baf2sql", "--accept-terms"]) == 0
     assert len(calls) == 1
     assert '"available": true' in capsys.readouterr().out
+
+
+def test_agilent_d_indexed_raw_reader_skips_out_of_window_scans(tmp_path: Path, monkeypatch):
+    ag_dir = tmp_path / "ag_fast.d"
+    (ag_dir / "AcqData").mkdir(parents=True)
+    (ag_dir / "AcqData" / "MSScan.bin").write_bytes(b"hdr")
+
+    decoded_indices: list[int] = []
+
+    class FakeRawReader:
+        def __init__(self, path: str):
+            self.path = path
+
+        def scan_index(self):
+            return {
+                "records": [
+                    {"scan_id": i + 1, "retention_time_min": float(i + 1)}
+                    for i in range(20)
+                ]
+            }
+
+        def read_spectrum(self, idx: int):
+            decoded_indices.append(idx)
+            return types.SimpleNamespace(
+                scan_number=idx + 1,
+                ms_level=1,
+                retention_time_sec=(idx + 1) * 60.0,
+                scan_mode="profile",
+                mz=np.array([400.0, 580.0, 585.0, 900.0]),
+                intensity=np.array([10.0, 120.0, 200.0, 50.0]),
+                precursor=None,
+            )
+
+    fake_mod = types.SimpleNamespace(
+        RawReader=FakeRawReader,
+        iter_spectra=lambda _: pytest.fail("Should use RawReader indexed fast path"),
+    )
+    monkeypatch.setitem(sys.modules, "openaraw", fake_mod)
+
+    scans = list(iter_scans(ag_dir, ms_levels=(1,), rt_bounds=(14.0, 16.0), mz_bounds=(575.0, 595.0)))
+    assert [s.scan_num for s in scans] == [14, 15, 16]
+    # Only scans in [14, 16] were decoded (index 13, 14, 15)
+    assert decoded_indices == [13, 14, 15]
+    for s in scans:
+        np.testing.assert_allclose(s.mz, [580.0, 585.0])
+        np.testing.assert_allclose(s.intensity, [120.0, 200.0])
+
+
+def test_thermo_raw_caches_scan_table_and_applies_mz_bounds(tmp_path: Path, monkeypatch):
+    fake_raw = tmp_path / "cached_orbitrap.raw"
+    fake_raw.write_bytes(b"mock-raw")
+    table_calls = 0
+
+    class FakeRawFile:
+        def __init__(self, path: str):
+            self.path = path
+
+        def scan_table(self):
+            nonlocal table_calls
+            table_calls += 1
+            return {
+                "scan_number": [1, 2, 3, 4, 5],
+                "ms_level": [1, 1, 1, 1, 1],
+                "retention_time": [1.0, 5.0, 10.0, 15.0, 20.0],
+                "scan_mode": ["profile"] * 5,
+                "precursor_mz": [None] * 5,
+                "charge": [None] * 5,
+            }
+
+        def profile(self, scan_num: int):
+            return np.array([300.0, 580.0, 585.0, 1000.0]), np.array([5.0, 50.0, 80.0, 10.0])
+
+        def peaks(self, scan_num: int):
+            return np.empty(0), np.empty(0)
+
+    monkeypatch.setitem(sys.modules, "opentfraw", types.SimpleNamespace(RawFile=FakeRawFile))
+
+    s1 = list(iter_scans(fake_raw, ms_levels=(1,), rt_bounds=(9.0, 16.0), mz_bounds=(575.0, 590.0)))
+    s2 = list(iter_scans(fake_raw, ms_levels=(1,), rt_bounds=(14.0, 21.0), mz_bounds=(575.0, 590.0)))
+    assert table_calls == 1
+    assert [s.scan_num for s in s1] == [3, 4]
+    assert [s.scan_num for s in s2] == [4, 5]
+    np.testing.assert_allclose(s1[0].mz, [580.0, 585.0])
+
+
+def test_bruker_tdf_bisects_rt_and_filters_mz_bounds(tmp_path: Path, monkeypatch):
+    tdf_dir = tmp_path / "fast_tims.d"
+    tdf_dir.mkdir()
+    (tdf_dir / "analysis.tdf").write_bytes(b"mock")
+    decoded_frames: list[int] = []
+
+    class FakeFrame:
+        def __init__(self, fid: int, time_sec: float, msms_type: int):
+            self.id = fid
+            self.time = time_sec
+            self.msms_type = msms_type
+
+    class FakeReader:
+        def __init__(self, path: str):
+            self.path = path
+
+        def frames(self):
+            return [FakeFrame(i + 1, (i + 1) * 60.0, 0) for i in range(15)]
+
+        def decode_spectrum(self, fid: int):
+            decoded_frames.append(fid)
+            return types.SimpleNamespace(
+                mz=np.array([200.0, 580.1, 580.1, 1200.0]),
+                intensity=np.array([10.0, 40.0, 60.0, 99.0]),
+            )
+
+    monkeypatch.setitem(sys.modules, "opentimstdf", types.SimpleNamespace(Reader=FakeReader))
+    scans = list(iter_scans(tdf_dir, ms_levels=(1,), rt_bounds=(11.0, 13.0), mz_bounds=(575.0, 590.0)))
+    assert decoded_frames == [11, 12, 13]
+    assert [s.scan_num for s in scans] == [11, 12, 13]
+    np.testing.assert_allclose(scans[0].mz, [580.1])
+    np.testing.assert_allclose(scans[0].intensity, [100.0])
+
+
+def test_bruker_baf_msconvert_fallback_passes_scan_time_and_ms_level_filters(tmp_path: Path, monkeypatch):
+    from hxscope.io import vendor_readers as vendor
+    from tests.synthetic_ms import write_synthetic_mzml
+
+    baf_dir = tmp_path / "qtof_fb.d"
+    baf_dir.mkdir()
+    (baf_dir / "analysis.baf").write_bytes(b"mock")
+    captured_cmd: list[str] = []
+
+    monkeypatch.setattr(vendor, "resolve_baf2sql_library", lambda: None)
+    monkeypatch.setattr(vendor, "resolve_msconvert_binary", lambda: Path("/usr/bin/msconvert"))
+
+    def fake_run(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        write_synthetic_mzml(out_dir / "qtof_fb.mzML", [], n_scans=5, rt_start_min=10.0, rt_end_min=13.0)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(vendor.subprocess, "run", fake_run)
+    scans = list(iter_scans(baf_dir, ms_levels=(1,), rt_bounds=(10.0, 13.0)))
+    assert len(scans) == 5
+    assert "msLevel 1-1" in captured_cmd
+    assert "scanTime [600.000,780.000]" in captured_cmd

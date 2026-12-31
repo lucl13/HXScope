@@ -31,6 +31,7 @@ import {
   commitWindowOverride,
   desktopSession,
   evaluateWindowPreview,
+  extendPeptideFileRt,
   NoHistoryError,
   moveHistory,
   revertHistoryEdit,
@@ -185,6 +186,13 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const pendingFocusFileIdRef = useRef<number | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [extendingRtByRow, setExtendingRtByRow] = useState<Record<string, 'left' | 'right'>>({});
+  const extendingRtRef = useRef<Record<string, 'left' | 'right'>>({});
+  const [rtBoundaryReached, setRtBoundaryReached] = useState<
+    Record<string, { left?: boolean; right?: boolean }>
+  >({});
+  const [localRowRtRange, setLocalRowRtRange] = useState<Record<string, [number, number]>>({});
+  const localRowRtRangeRef = useRef<Record<string, [number, number]>>({});
   const [pfnetModelType, setPfnetModelType] = useState<'envelope' | 'centroid'>('envelope');
   const [pfnetRootInput, setPfnetRootInput] = useState<string>(() => {
     try {
@@ -206,6 +214,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       trackProject(project.project_dir);
       rememberProject(project.project_dir);
     }
+    setExtendingRtByRow({});
+    extendingRtRef.current = {};
+    setRtBoundaryReached({});
+    localRowRtRangeRef.current = {};
+    setLocalRowRtRange({});
   }, [project?.loaded, project?.project_dir]);
 
   const previewTimerRef = useRef<number | null>(null);
@@ -779,8 +792,113 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     handleMarkReviewedAndNext,
   ]);
 
+  const handleExtendRt = useCallback(
+    (fileId: number, direction: 'left' | 'right') => {
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const pid = curDetail.peptide.peptide_id;
+      const key = `${pid}:${fileId}`;
+      if (extendingRtRef.current[key]) return;
+      extendingRtRef.current = { ...extendingRtRef.current, [key]: direction };
+      setExtendingRtByRow(extendingRtRef.current);
+
+      const curRow = curDetail.rows.find((r) => r.file.file_id === fileId);
+      const curRange =
+        localRowRtRangeRef.current[key] ??
+        curRow?.rt_range ??
+        curDetail.shared_rt_range;
+
+      extendPeptideFileRt(pid, fileId, direction, 3.0, curRange)
+        .then((res) => {
+          const ext = res.rt_extension;
+          let viewRange: [number, number] | null = null;
+          if ('fast_patch' in res) {
+            viewRange = res.rt_range;
+            if (viewRange) {
+              const nextRanges = { ...localRowRtRangeRef.current, [key]: viewRange };
+              localRowRtRangeRef.current = nextRanges;
+              setLocalRowRtRange(nextRanges);
+            }
+            setDetail((prev) => {
+              if (!prev || prev.peptide.peptide_id !== res.peptide_id) return prev;
+              return {
+                ...prev,
+                rows: prev.rows.map((r) =>
+                  r.file.file_id !== res.file_id
+                    ? r
+                    : {
+                        ...r,
+                        rt_range: res.rt_range ?? r.rt_range,
+                        cached_rt_range: res.cached_rt_range,
+                        can_extend_rt: res.can_extend_rt,
+                        xic: {
+                          ...r.xic,
+                          rts: res.xic.rts,
+                          intensities: res.xic.intensities,
+                        },
+                      },
+                ),
+              };
+            });
+          } else {
+            const updatedRow = res.rows.find((r) => r.file.file_id === fileId);
+            viewRange = updatedRow?.rt_range ?? null;
+            if (viewRange) {
+              const nextRanges = { ...localRowRtRangeRef.current, [key]: viewRange };
+              localRowRtRangeRef.current = nextRanges;
+              setLocalRowRtRange(nextRanges);
+            }
+            applyDetailOrPatch(res);
+          }
+
+          if (ext?.reached_boundary) {
+            setRtBoundaryReached((prev) => ({
+              ...prev,
+              [key]: { ...prev[key], [direction]: true },
+            }));
+          }
+          if (ext) {
+            const viewText = viewRange
+              ? `${viewRange[0].toFixed(2)}–${viewRange[1].toFixed(2)}m`
+              : '';
+            if (!ext.source_available) {
+              showToast(ext.message || 'Original MS file unavailable; showing cached range');
+            } else if (ext.added_scans > 0) {
+              showToast(
+                ext.reached_boundary
+                  ? `Cached to file boundary (${viewText})`
+                  : `Cached +3m ${direction === 'left' ? 'earlier' : 'later'} (${viewText})`,
+              );
+            } else if (ext.reached_boundary && viewRange) {
+              showToast(
+                direction === 'left'
+                  ? `Reached start of MS gradient (${viewRange[0].toFixed(2)}m)`
+                  : `Reached end of MS gradient (${viewRange[1].toFixed(2)}m)`,
+              );
+            } else if (viewText) {
+              showToast(`RT view ${viewText}`);
+            }
+          }
+        })
+        .catch((err) => setError(String(err)))
+        .finally(() => {
+          const next = { ...extendingRtRef.current };
+          delete next[key];
+          extendingRtRef.current = next;
+          setExtendingRtByRow(next);
+        });
+    },
+    [applyDetailOrPatch, showToast],
+  );
+
   const handleDragRt = useCallback(
-    (fileId: number, rtStart: number, rtEnd: number, commit: boolean) => {
+    (
+      fileId: number,
+      rtStart: number,
+      rtEnd: number,
+      commit: boolean,
+      extendDir?: 'left' | 'right' | null,
+    ) => {
       const curDetail = detailRef.current;
       if (!curDetail) return;
       const row = curDetail.rows.find((r) => r.file.file_id === fileId);
@@ -822,7 +940,12 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
         rowEditSeqRef.current.set(key, seq);
         commitWindowOverride(pid, fileId, payload)
-          .then((res) => applyDetailOrPatch(res, { key, seq }))
+          .then((res) => {
+            applyDetailOrPatch(res, { key, seq });
+            if (extendDir) {
+              handleExtendRt(fileId, extendDir);
+            }
+          })
           .catch((err) => setError(String(err)));
         return;
       }
@@ -869,7 +992,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         }
       }, 35);
     },
-    [applyDetailOrPatch],
+    [applyDetailOrPatch, handleExtendRt],
   );
 
   const handleToggleMask = useCallback(
@@ -984,8 +1107,17 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     (fileId: number) => {
       const curDetail = detailRef.current;
       if (!curDetail) return;
+      const key = `${curDetail.peptide.peptide_id}:${fileId}`;
       resetRowToAuto(curDetail.peptide.peptide_id, fileId)
-        .then(applyUpdatedDetail)
+        .then((res) => {
+          if (localRowRtRangeRef.current[key]) {
+            const next = { ...localRowRtRangeRef.current };
+            delete next[key];
+            localRowRtRangeRef.current = next;
+            setLocalRowRtRange(next);
+          }
+          applyUpdatedDetail(res);
+        })
         .catch((err) => setError(String(err)));
     },
     [applyUpdatedDetail],
@@ -1939,7 +2071,25 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   </div>
 
                   <section className="tp-list">
-                    {visibleRows.map((row) => (
+                    {visibleRows.map((row) => {
+                      const rowKey = `${detail.peptide.peptide_id}:${row.file.file_id}`;
+                      const baseRange = row.rt_range ?? detail.shared_rt_range;
+                      const effRtRange: [number, number] = localRowRtRange[rowKey] ?? baseRange;
+                      const reached = rtBoundaryReached[rowKey];
+                      const cached = row.cached_rt_range;
+                      const hasXic = row.xic.rts.length > 0;
+                      const hasHiddenLeft = Boolean(cached && cached[0] < effRtRange[0] - 0.05);
+                      const hasHiddenRight = Boolean(cached && cached[1] > effRtRange[1] + 0.05);
+                      const canExtendLeft =
+                        hasXic &&
+                        (hasHiddenLeft ||
+                          (!reached?.left &&
+                            Boolean(row.can_extend_rt) &&
+                            (cached ? cached[0] > 0.05 : effRtRange[0] > 0.05)));
+                      const canExtendRight =
+                        hasXic &&
+                        (hasHiddenRight || (!reached?.right && Boolean(row.can_extend_rt)));
+                      return (
                       <div key={row.file.file_id} data-file-id={row.file.file_id}>
                       {rtPreview && rtPreview.peptide_id === detail.peptide.peptide_id &&
                         rtPreview.file_id === row.file.file_id && rtPreview.project_dir === project.project_dir ? (
@@ -1953,17 +2103,20 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                       <TimepointRowCard
                         row={row}
                         isActive={row.file.file_id === activeFileId}
-                        rtRange={row.rt_range ?? detail.shared_rt_range}
+                        rtRange={effRtRange}
                         mzRange={detail.shared_mz_range}
                         refCentroidMz={row.ref_centroid_mz ?? detail.ref_centroid_mz}
                         refApexRt={row.ref_apex_rt !== undefined ? row.ref_apex_rt : detail.ref_apex_rt}
                         inputRtMin={row.input_rt_min !== undefined ? row.input_rt_min : detail.input_rt_min}
                         showPfnet={showPfnet}
                         plotColors={plotColors}
+                        canExtendLeft={canExtendLeft}
+                        canExtendRight={canExtendRight}
+                        extendingDir={extendingRtByRow[rowKey] ?? null}
                         theme={theme}
                         onFocus={() => setActiveFileId(row.file.file_id)}
-                        onDragRt={(s, e, commit) =>
-                          handleDragRt(row.file.file_id, s, e, commit)
+                        onDragRt={(s, e, commit, extendDir) =>
+                          handleDragRt(row.file.file_id, s, e, commit, extendDir)
                         }
                         onToggleMask={(ch) => handleToggleMask(row.file.file_id, ch)}
                         onChangeFitMode={(mode) => handleChangeFitMode(row.file.file_id, mode)}
@@ -1971,7 +2124,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         onResetRow={() => handleResetRow(row.file.file_id)}
                       />)}
                       </div>
-                    ))}
+                    );})}
                   </section>
                 </>
               )}

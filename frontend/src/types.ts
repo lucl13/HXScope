@@ -205,12 +205,38 @@ export interface TimepointRowData {
   file: MSFileSpec;
   label: string;
   rt_range?: [number, number];
+  cached_rt_range?: [number, number] | null;
+  can_extend_rt?: boolean;
   ref_centroid_mz?: number;
   ref_apex_rt?: number | null;
   input_rt_min?: number | null;
   measurement: MeasurementResult;
   xic: XicTrace;
   envelope: EnvelopeData;
+}
+
+export interface RtExtensionResult {
+  file_id: number;
+  direction: 'left' | 'right';
+  added_scans: number;
+  cached_rt_range: [number, number] | null;
+  reached_boundary: boolean;
+  source_available: boolean;
+  message?: string;
+}
+
+export interface ExtendRtFastPatchResponse {
+  fast_patch: true;
+  peptide_id: number;
+  file_id: number;
+  rt_range: [number, number] | null;
+  cached_rt_range: [number, number] | null;
+  can_extend_rt: boolean;
+  xic: {
+    rts: number[];
+    intensities: number[];
+  };
+  rt_extension: RtExtensionResult;
 }
 
 export interface RawUptakePoint {
@@ -261,6 +287,7 @@ export interface PeptideDetailResponse {
   };
   shared_rt_range: [number, number];
   shared_mz_range: [number, number];
+  rt_extension?: RtExtensionResult;
   project_time_range?: [number, number] | null;
   ref_centroid_mz: number;
   ref_apex_rt: number | null;

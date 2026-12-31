@@ -10,8 +10,16 @@ interface XicCanvasProps {
   refApexRt: number | null;
   inputRtMin?: number | null;
   isReference?: boolean;
+  canExtendLeft?: boolean;
+  canExtendRight?: boolean;
+  extendingDir?: 'left' | 'right' | null;
   theme: 'light' | 'dark';
-  onDragChange: (rtStart: number, rtEnd: number, commit: boolean) => void;
+  onDragChange: (
+    rtStart: number,
+    rtEnd: number,
+    commit: boolean,
+    extendDir?: 'left' | 'right' | null,
+  ) => void;
   onFocusRow: () => void;
 }
 
@@ -30,6 +38,9 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   refApexRt,
   inputRtMin = null,
   isReference = false,
+  canExtendLeft = false,
+  canExtendRight = false,
+  extendingDir = null,
   theme,
   onDragChange,
   onFocusRow,
@@ -42,6 +53,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
   const [hoverTarget, setHoverTarget] = useState<'left' | 'right' | 'window' | null>(null);
   const [activeDrag, setActiveDrag] = useState<'left' | 'right' | 'window' | 'brush' | null>(null);
+  const [edgeHint, setEdgeHint] = useState<'left' | 'right' | null>(null);
 
   // Sync local zoom range whenever peptide/shared rtRange changes
   useEffect(() => {
@@ -65,6 +77,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     pw: number;
     xOf: (rt: number) => number;
     rtOf: (x: number) => number;
+    rawRtOf: (x: number) => number;
   } | null>(null);
 
   const dragRef = useRef<{
@@ -75,10 +88,27 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     latestStart: number;
     latestEnd: number;
     moved: boolean;
+    hitEdge: 'left' | 'right' | null;
   } | null>(null);
 
-  const latestPropsRef = useRef({ rtStart, rtEnd, onDragChange, rtRange, viewRange });
-  latestPropsRef.current = { rtStart, rtEnd, onDragChange, rtRange, viewRange };
+  const latestPropsRef = useRef({
+    rtStart,
+    rtEnd,
+    onDragChange,
+    rtRange,
+    viewRange,
+    canExtendLeft,
+    canExtendRight,
+  });
+  latestPropsRef.current = {
+    rtStart,
+    rtEnd,
+    onDragChange,
+    rtRange,
+    viewRange,
+    canExtendLeft,
+    canExtendRight,
+  };
 
   // Asymmetric outer-biased hit test: outer side of each edge has a generous 14px target
   // matching the outward-facing top tab, while inner side shrinks dynamically on narrow peaks
@@ -191,7 +221,8 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const span = Math.max(0.05, rtMax - rtMin);
       const xOf = (rt: number) => pad.l + ((rt - rtMin) / span) * pw;
       const rtOf = (x: number) => rtMin + Math.max(0, Math.min(1, (x - pad.l) / pw)) * span;
-      geomRef.current = { rtMin, rtMax, padL: pad.l, pw, xOf, rtOf };
+      const rawRtOf = (x: number) => rtMin + ((x - pad.l) / pw) * span;
+      geomRef.current = { rtMin, rtMax, padL: pad.l, pw, xOf, rtOf, rawRtOf };
 
       const visInt: number[] = [];
       for (let i = 0; i < xic.rts.length; i++) {
@@ -405,6 +436,19 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         ctx.restore();
       }
 
+      if (edgeHint) {
+        ctx.save();
+        ctx.fillStyle = accent;
+        ctx.globalAlpha = 0.22;
+        const barW = 6;
+        if (edgeHint === 'left') {
+          ctx.fillRect(pad.l, pad.t, barW, ph);
+        } else {
+          ctx.fillRect(pad.l + pw - barW, pad.t, barW, ph);
+        }
+        ctx.restore();
+      }
+
       // Adaptive edge-aligned X ticks (soft muted contrast so peaks stay primary)
       ctx.fillStyle = muted;
       ctx.globalAlpha = 0.82;
@@ -427,7 +471,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, isYZoomed, theme]);
+  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {
@@ -451,26 +495,41 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         setActiveDrag(d.handle);
       }
       const rt = g.rtOf(x);
+      const rawRt = g.rawRtOf(x);
       const [fullLo, fullHi] = latestPropsRef.current.rtRange;
+      const { canExtendLeft: canLeft, canExtendRight: canRight } = latestPropsRef.current;
       let ns = d.latestStart;
       let ne = d.latestEnd;
+      let nextHitEdge: 'left' | 'right' | null = null;
+      const edgeTol = 0.02;
       if (d.handle === 'left') {
         ns = Math.max(fullLo, Math.min(ne - 0.04, rt));
+        if (canLeft && rawRt <= fullLo + edgeTol) nextHitEdge = 'left';
       } else if (d.handle === 'right') {
         ne = Math.min(fullHi, Math.max(ns + 0.04, rt));
+        if (canRight && rawRt >= fullHi - edgeTol) nextHitEdge = 'right';
       } else if (d.handle === 'brush') {
         const lo = Math.max(fullLo, Math.min(d.anchorRt, rt));
         const hi = Math.min(fullHi, Math.max(d.anchorRt, rt));
         if (hi - lo < 0.04) return;
         ns = lo;
         ne = hi;
+        if (canLeft && rawRt <= fullLo + edgeTol) nextHitEdge = 'left';
+        else if (canRight && rawRt >= fullHi - edgeTol) nextHitEdge = 'right';
       } else {
         const width = ne - ns;
+        const desiredStart = rawRt - d.offsetRt;
         ns = Math.max(fullLo, Math.min(fullHi - width, rt - d.offsetRt));
         ne = ns + width;
+        if (canLeft && desiredStart <= fullLo + edgeTol) nextHitEdge = 'left';
+        else if (canRight && desiredStart + width >= fullHi - edgeTol) nextHitEdge = 'right';
       }
       d.latestStart = ns;
       d.latestEnd = ne;
+      if (d.hitEdge !== nextHitEdge) {
+        d.hitEdge = nextHitEdge;
+        setEdgeHint(nextHitEdge);
+      }
       latestPropsRef.current.onDragChange(ns, ne, false);
     };
 
@@ -483,8 +542,9 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       if (!d) return;
       dragRef.current = null;
       setActiveDrag(null);
+      setEdgeHint(null);
       if (d.moved) {
-        latestPropsRef.current.onDragChange(d.latestStart, d.latestEnd, true);
+        latestPropsRef.current.onDragChange(d.latestStart, d.latestEnd, true, d.hitEdge);
       }
     };
 
@@ -525,6 +585,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       latestStart: rtStart,
       latestEnd: rtEnd,
       moved: false,
+      hitEdge: null,
     };
   };
 
@@ -599,12 +660,19 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
           Y-axis {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Scroll or drag vertically to scale · Double-click to reset
         </div>
       )}
-      {!hoverYAxis && activeDrag && (
+      {!hoverYAxis && extendingDir && (
         <div className="canvas-tooltip">
-          RT {rtStart.toFixed(2)}–{rtEnd.toFixed(2)}m ({(rtEnd - rtStart).toFixed(2)}m)
+          {extendingDir === 'left' ? '← Caching +3m…' : 'Caching +3m… →'}
         </div>
       )}
-      {!hoverYAxis && !activeDrag && hoverInfo && (
+      {!hoverYAxis && !extendingDir && activeDrag && (
+        <div className="canvas-tooltip">
+          {edgeHint === 'left' ? '← Release to pan & cache +3m · ' : ''}
+          RT {rtStart.toFixed(2)}–{rtEnd.toFixed(2)}m ({(rtEnd - rtStart).toFixed(2)}m)
+          {edgeHint === 'right' ? ' · Release to pan & cache +3m →' : ''}
+        </div>
+      )}
+      {!hoverYAxis && !extendingDir && !activeDrag && hoverInfo && (
         <div className="canvas-tooltip">
           RT {hoverInfo.rt.toFixed(2)}m · {formatSci(hoverInfo.inten)}
         </div>

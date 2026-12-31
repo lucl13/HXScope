@@ -4,6 +4,7 @@ import type {
   BrowseDirectoryResponse,
   BuildJobStatus,
   ConfidenceLevel,
+  ExtendRtFastPatchResponse,
   FitMode,
   McpClientId,
   McpLive,
@@ -403,6 +404,27 @@ export function resetAllPeptideRows(peptideId: number): Promise<PeptideDetailRes
   return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}/reset`, {
     method: 'POST',
   });
+}
+
+export function extendPeptideFileRt(
+  peptideId: number,
+  fileId: number,
+  direction: 'left' | 'right',
+  extendMin = 3.0,
+  currentRtRange?: [number, number],
+): Promise<PeptideDetailResponse | ExtendRtFastPatchResponse> {
+  return jsonFetch<PeptideDetailResponse | ExtendRtFastPatchResponse>(
+    `/api/peptides/${peptideId}/files/${fileId}/extend-rt`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        direction,
+        extend_min: extendMin,
+        fast_patch: true,
+        ...(currentRtRange ? { current_rt_range: currentRtRange } : {}),
+      }),
+    },
+  );
 }
 
 export function undoPeptideOverride(peptideId: number): Promise<PeptideDetailResponse> {
