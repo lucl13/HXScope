@@ -67,7 +67,7 @@ hxscope = "hxscope.cli:main"
 [tool.hatch.metadata.hooks.custom]
 
 [tool.hatch.build]
-artifacts = ["hxscope/_frontend_dist/**"]
+artifacts = ["hxscope/_frontend_dist/**", "hxscope/_skills/**"]
 exclude = ["**/libbaf2sql_c.so*", "**/baf2sql_c.dll"]
 
 [tool.hatch.build.targets.wheel]

@@ -157,6 +157,7 @@ for (const name of ['bin', 'Scripts', '.lock']) rmSync(join(packages, name), { r
 cpSync('../backend/hxscope', join(packages, 'hxscope'), {
   recursive: true, filter: path => !/__pycache__|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
 });
+cpSync('../.agents/skills/hxscope-auto-qc', packages + '/hxscope/_skills/hxscope-auto-qc', { recursive: true });
 const demo = join(resources, 'Demo.hdxproj');
 const generate = 'import sys;sys.path.insert(0,sys.argv[1]);from hxscope.demo import create_demo_project;create_demo_project(sys.argv[2])';
 if (process.platform === platform && process.arch === 'x64') {

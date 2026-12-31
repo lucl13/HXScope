@@ -11,11 +11,14 @@ import {
   FilterX,
   FolderOpen,
   Grid3X3,
+  History,
   Link2,
   Lock,
   Moon,
   Palette,
+  Plug,
   Plus,
+  Redo2,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
@@ -30,8 +33,13 @@ import {
   evaluateWindowPreview,
   NoHistoryError,
   moveHistory,
+  revertHistoryEdit,
+  type ReviewHistoryEntry,
   trackProject,
   fetchJobStatus,
+  fetchMcpLive,
+  controlQc,
+  fetchMcpStatus,
   fetchPeptideDetail,
   fetchProject,
   fetchUptakeGrid,
@@ -57,6 +65,9 @@ import {
 import { ColorSettingsPopover } from './components/ColorSettingsPopover';
 import { ImportWizard } from './components/ImportWizard';
 import { FileMenu } from './components/FileMenu';
+import { mcpLabels } from './mcpLabels';
+import { HistoryModal } from './components/HistoryModal';
+import { McpModal } from './components/McpModal';
 import { FilterMode, PeptideExplorer } from './components/PeptideExplorer';
 import { ProjectSettingsModal } from './components/ProjectSettingsModal';
 import { lastView, useHistoryState, useView, WorkspaceBar } from './components/Workspace';
@@ -65,6 +76,7 @@ import { RecentButton, rememberProject } from './components/Recent';
 import { SettingsButton, useDesktopActivity } from './components/Desktop';
 import { ServerFileBrowser } from './components/ServerFileBrowser';
 import { StructureViewerView } from './components/StructureViewerView';
+import { McpRtPreview } from './components/McpRtPreview';
 import { TimepointRowCard } from './components/TimepointRowCard';
 import { UptakeCanvas } from './components/UptakeCanvas';
 import { UptakeGridView } from './components/UptakeGridView';
@@ -77,12 +89,23 @@ import { getCanonicalStates } from './stateColors';
 import type {
   ConfidenceLevel,
   FitMode,
+  McpStatusResponse,
+  McpLive,
   PeptideDetailResponse,
   PlotColorsConfig,
   ProjectSummary,
   RowPatchResponse,
   UptakeGridResponse,
 } from './types';
+
+// Keep older servers with group-specific percentages aligned with the plotted FD mean.
+function withMeanFd<T extends { uptake_da: number | null; uptake_pct: number | null }>(
+  sample: T, fd: number | null | undefined,
+): T {
+  if (!fd || fd <= 0 || sample.uptake_da === null) return sample;
+  const pct = 100 * sample.uptake_da / fd;
+  return pct === sample.uptake_pct ? sample : { ...sample, uptake_pct: pct };
+}
 
 const HXMS_EXTENSIONS = ['.hxms'];
 
@@ -133,6 +156,17 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [hxmsMatchMode, setHxmsMatchMode] = useState<'fine' | 'centroid' | 'none'>('fine');
   const [showPfnet, setShowPfnet] = useState(true);
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
+  const runLabels = useMemo(() => mcpLabels(project?.files), [project?.files]);
+  const [mcpModalVisible, setMcpModalVisible] = useState(false);
+  const [historyModalVisible, setHistoryModalVisible] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusResponse | null>(null);
+  const lastMcpLive = useRef<McpLive>();
+  const [mcpLive, setMcpLive] = useState<McpLive>();
+  const [followMcp, setFollowMcp] = useState(true);
+  const [mcpFocus, setMcpFocus] = useState<McpLive['focus']>(null);
+  const [rtPreview, setRtPreview] = useState<McpLive['focus']>(null);
+  const [gridFocus, setGridFocus] = useState<string>();
+  const [explorerKey, setExplorerKey] = useState(0);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
   const [colorPopoverVisible, setColorPopoverVisible] = useState(false);
   const colorBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -193,7 +227,12 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     setGridLoading(true);
     try {
       const data = await fetchUptakeGrid();
-      setGridData(data);
+      setGridData({
+        ...data,
+        peptides: data.peptides.map((pep) => ({
+          ...pep, points: pep.points.map((p) => withMeanFd(p, pep.fd_uptake_da)),
+        })),
+      });
       gridDirtyRef.current = false;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -227,14 +266,17 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     else void loadProjectSummary(true);
   }, [loadProjectSummary, initialProject]);
 
-  const scrollToFileRow = useCallback((fid: number) => {
-    window.requestAnimationFrame(() => {
-      const el = document.querySelector(`[data-file-id="${fid}"]`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    });
-  }, []);
+  const [rowScroll, requestRowScroll] = useState<{ fid: number } | null>(null);
+  const scrollToFileRow = useCallback((fid: number) => requestRowScroll({ fid }), []);
+  React.useLayoutEffect(() => {
+    if (!rowScroll || mainTab !== 'detail' || detail?.peptide.peptide_id !== activePeptideId) return;
+    const el = document.querySelector(`[data-file-id="${rowScroll.fid}"]`);
+    if (el) {
+      const live = lastMcpLive.current?.qc?.state === 'running';
+      el.scrollIntoView({ behavior: 'auto', block: live ? 'nearest' : 'center' });
+    }
+    requestRowScroll(null);
+  }, [rowScroll, detail, activePeptideId, mainTab]);
 
   const selection = useRef(activePeptideId);
   selection.current = activePeptideId;
@@ -360,6 +402,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           peptide_qc: resp.peptide_qc,
           peptide_qc_manual: resp.peptide_qc_manual,
           can_undo: resp.can_undo,
+          fd_by_group: resp.fd_by_group ?? prev.fd_by_group,
           fd_uptake_da:
             resp.fd_uptake_da !== undefined ? resp.fd_uptake_da : prev.fd_uptake_da,
           fd_uptake_pct:
@@ -435,7 +478,18 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [applyUpdatedDetail],
   );
 
-  const review = useHistoryState(project?.project_dir);
+  const review = useHistoryState(project?.project_dir, mcpLive?.revision, websiteDemo);
+  const openHistoryModal = useCallback(() => {
+    setHistoryModalVisible(true);
+    void review.refresh();
+  }, [review.refresh]);
+
+  useEffect(() => {
+    const onOpenHistory = () => openHistoryModal();
+    window.addEventListener('hxscope-history', onOpenHistory);
+    return () => window.removeEventListener('hxscope-history', onOpenHistory);
+  }, [openHistoryModal]);
+
   const historyMove = useCallback(async (direction: 'undo' | 'redo') => {
     try {
       if (!review[direction]) return;
@@ -444,19 +498,34 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       gridDirtyRef.current = true;
       if (selection.current !== null) await loadPeptide(selection.current);
       if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
+      void review.refresh();
       showToast(direction === 'undo' ? 'Edit undone' : 'Edit restored');
     } catch (e) {
       if (!(e instanceof NoHistoryError)) setError(String(e));
     }
-  }, [loadPeptide, loadUptakeGrid, mainTab, review.undo, review.redo]);
+  }, [loadPeptide, loadUptakeGrid, mainTab, review.undo, review.redo, review.refresh]);
+
+  const handleRevertHistoryEntry = useCallback(
+    async (entry: ReviewHistoryEntry, projectDir: string) => {
+      if (entry.pid === null) return;
+      const summary = await revertHistoryEdit(entry.pid, entry.created, projectDir);
+      setProject(summary);
+      gridDirtyRef.current = true;
+      if (selection.current !== null) await loadPeptide(selection.current);
+      if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
+      void review.refresh();
+      showToast(entry.actor === 'agent' ? 'Agent edit reverted' : 'Edit reverted');
+    },
+    [loadPeptide, loadUptakeGrid, mainTab, review.refresh],
+  );
 
   const handleUndo = useCallback(() => {
-    if (desktopSession.id) return void historyMove('undo');
+    if (!websiteDemo) return void historyMove('undo');
     if (!detail || !detail.can_undo) return;
     undoPeptideOverride(detail.peptide.peptide_id)
       .then(applyUpdatedDetail)
       .catch((err) => setError(String(err)));
-  }, [detail, applyUpdatedDetail, historyMove]);
+  }, [websiteDemo, detail, applyUpdatedDetail, historyMove]);
 
   const handlePeptideQc = useCallback(
     (level: ConfidenceLevel) => {
@@ -480,6 +549,98 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       toastTimerRef.current = null;
     }, 1800);
   }, []);
+
+  useEffect(() => {
+    if (websiteDemo) return;
+    let alive = true;
+    let busy = false;
+    let nextStatus = 0;
+    let nextPoll = 0;
+    const pollMcp = async () => {
+      if (busy || document.visibilityState !== 'visible' || performance.now() < nextPoll) return;
+      const qcRunning = lastMcpLive.current?.qc?.state === 'running';
+      const hasSession = (lastMcpLive.current?.active_sessions ?? 0) > 0;
+      nextPoll = performance.now() + (qcRunning ? 100 : (mcpModalVisible || hasSession) ? 475 : 1500);
+      busy = true;
+      try {
+        const full = mcpModalVisible && Date.now() >= nextStatus;
+        const status = full ? await fetchMcpStatus() : null;
+        const st = status ?? await fetchMcpLive();
+        if (!alive) return;
+        if (status) {
+          setMcpStatus(status);
+          nextStatus = Date.now() + 2500;
+        }
+        const prev = lastMcpLive.current;
+        lastMcpLive.current = st;
+        if (prev?.enabled !== st.enabled || prev?.active_sessions !== st.active_sessions ||
+            JSON.stringify(prev?.qc) !== JSON.stringify(st.qc)) setMcpLive(st);
+        if (!followMcp || !st.focus || st.focus.id !== prev?.focus?.id) {
+          setRtPreview(null);
+          setMcpFocus(followMcp && (prev || st.focus?.preview_id) ? st.focus : null);
+        }
+        if (!prev) return;
+        if (prev.instance !== st.instance || st.revision !== prev.revision) {
+          const proj = await fetchProject();
+          if (!alive) return;
+          setProject(proj);
+          gridDirtyRef.current = true;
+          if (proj.project_dir !== project?.project_dir) {
+            setDetail(null);
+            setGridData(null);
+            setActivePeptideId(proj.peptides?.[0]?.peptide_id ?? null);
+          } else {
+            if (selection.current !== null) void loadPeptide(selection.current);
+            if (mainTab !== 'detail') void loadUptakeGrid(true);
+          }
+          if (st.qc?.state !== 'running') showToast('MCP · Project updated');
+        }
+      } catch {
+        // Retry after a transient disconnect.
+      } finally {
+        busy = false;
+      }
+    };
+    void pollMcp();
+    const timer = window.setInterval(pollMcp, 125);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [websiteDemo, mcpModalVisible, followMcp, mainTab, project?.project_dir, loadPeptide, loadUptakeGrid, showToast]);
+
+  useEffect(() => {
+    if (!mcpFocus || !followMcp || mcpFocus.project_dir !== project?.project_dir) return;
+    const { peptide_id: pid, file_id: fid, tab } = mcpFocus;
+    if (!filteredPeptideIds.includes(pid)) {
+      setSearch('');
+      setFilter('all');
+      setExplorerKey(key => key + 1);
+    }
+    setRtPreview(mcpFocus.preview_id ? mcpFocus : null);
+    setGridFocus(tab === 'grid' ? mcpFocus.id : undefined);
+    setMainTab(tab);
+    setActivePeptideId(pid);
+    pendingFocusFileIdRef.current = null;
+    if (fid !== null) {
+      setStateFilter('all');
+      setRepFilter('all');
+      if (selection.current !== pid || detailRef.current?.peptide.peptide_id !== pid) pendingFocusFileIdRef.current = fid;
+      else {
+        setActiveFileId(fid);
+        if (tab === 'detail') scrollToFileRow(fid);
+      }
+    }
+    setMcpFocus(null);
+  }, [mcpFocus, followMcp, project?.project_dir, filteredPeptideIds, scrollToFileRow]);
+
+  useEffect(() => {
+    if (!rtPreview) return;
+    if (!followMcp || mainTab !== 'detail' || rtPreview.project_dir !== project?.project_dir ||
+        rtPreview.peptide_id !== activePeptideId || (detail && rtPreview.file_id !== activeFileId)) {
+      setRtPreview(null);
+    }
+  }, [rtPreview, followMcp, mainTab, project?.project_dir, activePeptideId, activeFileId, detail]);
 
   const handleStartSidebarResize = useCallback(
     (e: React.MouseEvent) => {
@@ -553,15 +714,19 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         return;
       }
       if (document.querySelector('.modal-backdrop')) return;
+      if (rtPreview) {
+        if (e.key === 'Escape') setRtPreview(null);
+        return;
+      }
       if (!project?.peptides || !detail) return;
 
       if ((e.target as HTMLElement)?.isContentEditable) return;
       const action = !window.hxscope && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z'
-        ? 'undo' : matchKey(e, keys);
+        ? (e.shiftKey ? 'redo' : 'undo') : matchKey(e, keys);
       if (!action) return;
       if (action === 'undo' || action === 'redo') {
         e.preventDefault();
-        if (action === 'redo' && desktopSession.id) void historyMove('redo');
+        if (action === 'redo' && !websiteDemo) void historyMove('redo');
         else handleUndo();
       } else if (action === 'grid') {
         e.preventDefault();
@@ -601,6 +766,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     keys,
+    rtPreview,
     project,
     detail,
     activePeptideId,
@@ -1013,7 +1179,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         (r) =>
           (effectiveStateFilter === 'all' || r.file.state === effectiveStateFilter) &&
           (effectiveRepFilter === 'all' || r.file.replicate === effectiveRepFilter),
-      ),
+      ).map((r) => {
+        if (r.file.role !== 'deuterated') return r;
+        const measurement = withMeanFd(r.measurement, detail?.fd_uptake_da);
+        return measurement === r.measurement ? r : { ...r, measurement };
+      }),
     [detail, effectiveStateFilter, effectiveRepFilter],
   );
 
@@ -1023,7 +1193,9 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         (p) =>
           (effectiveStateFilter === 'all' || p.state === effectiveStateFilter) &&
           (effectiveRepFilter === 'all' || p.replicate === effectiveRepFilter),
-      ),
+      ).map((p) => {
+        return p.role === 'deuterated' ? withMeanFd(p, detail?.fd_uptake_da) : p;
+      }),
     [detail, effectiveStateFilter, effectiveRepFilter],
   );
 
@@ -1239,6 +1411,27 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         </div>
 
         <div className="tb-right">
+          {!websiteDemo && (
+            <button
+              className={mcpModalVisible ? 'btn-ghost active' : 'btn-ghost compact-action'}
+              aria-label="MCP AI Connection"
+              onClick={() => setMcpModalVisible(true)}
+              title={
+                mcpLive?.enabled
+                  ? 'Connect Claude, Codex, or Cursor to HXScope via MCP (Running)'
+                  : 'Connect Claude, Codex, or Cursor to HXScope via MCP (Paused)'
+              }
+            >
+              <span className={`mcp-tb-dot${mcpLive?.enabled ? ' on' : ''}`} />
+              <Plug size={12} />
+              <span>
+                MCP
+                {mcpLive && mcpLive.active_sessions > 0
+                  ? ` · ${mcpLive.active_sessions}`
+                  : ''}
+              </span>
+            </button>
+          )}
           {project?.loaded && (
             <button
               ref={colorBtnRef}
@@ -1298,6 +1491,20 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         </div>
       </header>
 
+      {mcpLive?.qc && mcpLive.qc.project_dir === project?.project_dir &&
+        ['running', 'paused'].includes(mcpLive.qc.state) && (
+        <section className="qc-progress" aria-label="AI QC progress">
+          <strong>AI QC · {mcpLive.qc.state === 'running' ? 'Running' : 'Paused'}</strong>
+          <progress value={mcpLive.qc.current} max={mcpLive.qc.total} />
+          <span>{mcpLive.qc.current} / {mcpLive.qc.total}</span>
+          <span className="qc-target">{runLabels.summary(mcpLive.qc.label)}</span>
+          <span>{mcpLive.qc.stage} · {mcpLive.qc.evaluated} fits</span>
+          <button className="btn-ghost" onClick={() => void controlQc(mcpLive.qc?.state === 'running' ? 'pause' : 'resume')
+            .catch(e => showToast(String(e)))}>{mcpLive.qc.state === 'running' ? 'Pause' : 'Resume'}</button>
+          <button className="btn-ghost" onClick={() => void controlQc('stop').catch(e => showToast(String(e)))}>Stop</button>
+        </section>
+      )}
+
       {hostLabel && !project && !error ? null : !project?.loaded ? (
         <div className="empty-state">
           {!hostLabel && <>
@@ -1333,6 +1540,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         <div className="main-split">
           {/* Left Sidebar: VS Code Peptide Explorer */}
           <PeptideExplorer
+            key={explorerKey}
             peptides={project.peptides || []}
             files={project.files || []}
             hasPfnet={Boolean(project.pfnet_summary)}
@@ -1518,6 +1726,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
               <div className="ug-pane">
                 {error && <div className="error-banner" style={{ margin: '10px 18px 0 18px' }}>{error}</div>}
                 <UptakeGridView
+                  focusId={gridFocus}
                   gridData={gridData}
                   projectStates={projectStates}
                   plotColors={plotColors}
@@ -1612,7 +1821,6 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         maxExchangeable={detail.peptide.max_exchangeable}
                         d2oFraction={detail.config.d2o_fraction}
                         fdUptakeDa={detail.fd_uptake_da}
-                        fdUptakePct={detail.fd_uptake_pct}
                         activeFileId={activeFileId}
                         unit={uptakeUnit}
                         scale={timeScale}
@@ -1733,6 +1941,15 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   <section className="tp-list">
                     {visibleRows.map((row) => (
                       <div key={row.file.file_id} data-file-id={row.file.file_id}>
+                      {rtPreview && rtPreview.peptide_id === detail.peptide.peptide_id &&
+                        rtPreview.file_id === row.file.file_id && rtPreview.project_dir === project.project_dir ? (
+                        <McpRtPreview key={rtPreview.id} eventId={rtPreview.id} row={row}
+                          runLabel={runLabels.fileLabel(row.file.file_id)}
+                          mzRange={detail.shared_mz_range}
+                          refCentroidMz={row.ref_centroid_mz ?? detail.ref_centroid_mz}
+                          showPfnet={showPfnet} theme={theme} plotColors={plotColors}
+                          onDismiss={() => setRtPreview(null)} />
+                      ) : (
                       <TimepointRowCard
                         row={row}
                         isActive={row.file.file_id === activeFileId}
@@ -1752,7 +1969,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         onChangeFitMode={(mode) => handleChangeFitMode(row.file.file_id, mode)}
                         onSetConfidence={(conf) => handleSetConfidence(row.file.file_id, conf)}
                         onResetRow={() => handleResetRow(row.file.file_id)}
-                      />
+                      />)}
                       </div>
                     ))}
                   </section>
@@ -1926,9 +2143,15 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
 
       {/* 4-Step Visual Import Wizard */}
       {desktopSession.id ? (
-        <WorkspaceBar review={review} project={project} move={historyMove} open={handleOpenProjectPath}/>
+        <WorkspaceBar
+          review={review}
+          project={project}
+          move={historyMove}
+          open={handleOpenProjectPath}
+          onOpenHistory={openHistoryModal}
+        />
       ) : project?.loaded ? (
-        <footer className="workspace-bar">
+        <footer className="workspace-bar" data-undo={review.undo} data-redo={review.redo}>
           <span className="status-qc" title="Measurement confidence counts (High / Medium / Low)">
             <span className="status-qc-item high"><span className="sdot" />{counts.high || 0}</span>
             <span className="status-qc-item med"><span className="sdot" />{counts.medium || 0}</span>
@@ -1936,6 +2159,25 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           </span>
           <span className="status-sep" />
           <span>{project.reviewed_count || 0}/{project.peptides?.length ?? 0} reviewed</span>
+          {!websiteDemo && (
+            <>
+              <span className="status-sep" />
+              <span className={review.status === 'Save failed' ? 'save-error' : ''} role="status">
+                {review.status}
+              </span>
+              <button type="button" onClick={openHistoryModal}>
+                <History size={12} /> History
+              </button>
+              <button
+                type="button"
+                disabled={!review.redo}
+                onClick={() => void historyMove('redo')}
+                title={`Redo (${shortcut(keys.redo)})`}
+              >
+                <Redo2 size={12} /> Redo
+              </button>
+            </>
+          )}
           <span style={{ flex: 1 }} />
           <span className="status-meta">{project.name}.hdxproj</span>
         </footer>
@@ -2405,6 +2647,56 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
             </div>
           </div>
         </div>
+      )}
+      {!websiteDemo && (
+        <HistoryModal
+          visible={historyModalVisible}
+          log={review.log}
+          error={review.error}
+          undo={review.undo}
+          redo={review.redo}
+          qcActive={['running', 'paused'].includes(mcpLive?.qc?.state ?? '')}
+          projectDir={project?.project_dir}
+          runLabels={runLabels}
+          onMove={historyMove}
+          onRevertEntry={handleRevertHistoryEntry}
+          onJump={(pid, fid, projectDir) => {
+            if (projectDir !== project?.project_dir) return;
+            setHistoryModalVisible(false);
+            setRtPreview(null);
+            setMainTab('detail');
+            if (!filteredPeptideIds.includes(pid)) {
+              setSearch('');
+              setFilter('all');
+              setExplorerKey(k => k + 1);
+            }
+            setStateFilter('all');
+            setRepFilter('all');
+            setActivePeptideId(pid);
+            if (fid === null) return;
+            if (selection.current === pid && detailRef.current?.peptide.peptide_id === pid) {
+              setActiveFileId(fid);
+              scrollToFileRow(fid);
+            } else pendingFocusFileIdRef.current = fid;
+          }}
+          onClose={() => setHistoryModalVisible(false)}
+        />
+      )}
+      {!websiteDemo && (
+        <McpModal
+          visible={mcpModalVisible}
+          runLabels={runLabels}
+          status={mcpStatus}
+          follow={followMcp}
+          onFollowChange={setFollowMcp}
+          onOpenHistory={() => {
+            setMcpModalVisible(false);
+            openHistoryModal();
+          }}
+          onStatusChange={setMcpStatus}
+          onClose={() => setMcpModalVisible(false)}
+          onToast={showToast}
+        />
       )}
       {toastMsg && (
         <div className="toast-pill" role="status" aria-live="polite">

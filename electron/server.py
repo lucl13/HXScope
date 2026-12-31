@@ -138,21 +138,24 @@ def main():
         access_log=False,
         log_level="warning",
     ))
-    if local and not config.get("socket"):
-        with server.config.bind_socket() as listener:
-            print("HXSCOPE_LOCAL", listener.getsockname()[1], flush=True)
-            server.run(sockets=[listener])
-    elif local:
-        server.run()
-    else:
-        with server.config.bind_socket() as listener:
-            listener.listen()
-            print("HXSCOPE_LISTENING", flush=True)
-            with open(os.devnull, "wb") as null:
-                os.dup2(null.fileno(), 1)
-                os.dup2(null.fileno(), 2)
-            threading.Thread(target=expire_session, daemon=True).start()
-            server.run(sockets=[listener])
+    from hxscope.mcp.local import desktop_mcp
+
+    with desktop_mcp(app):
+        if local and not config.get("socket"):
+            with server.config.bind_socket() as listener:
+                print("HXSCOPE_LOCAL", listener.getsockname()[1], flush=True)
+                server.run(sockets=[listener])
+        elif local:
+            server.run()
+        else:
+            with server.config.bind_socket() as listener:
+                listener.listen()
+                print("HXSCOPE_LISTENING", flush=True)
+                with open(os.devnull, "wb") as null:
+                    os.dup2(null.fileno(), 1)
+                    os.dup2(null.fileno(), 2)
+                threading.Thread(target=expire_session, daemon=True).start()
+                server.run(sockets=[listener])
 
 
 if __name__ == "__main__":

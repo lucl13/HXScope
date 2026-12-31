@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import os
+import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from hxscope import __version__
 from hxscope.api.analysis import build_analysis_router
 from hxscope.api.imports import build_import_router
+from hxscope.api.mcp import build_mcp_router, initialize_mcp
 from hxscope.api.pfnet import build_pfnet_router
-from hxscope.api.structure import build_structure_router
 from hxscope.api.state import BACKEND_ID, ProjectBusyError, ProjectSession
+from hxscope.api.structure import build_structure_router
 from hxscope.jobs.runner import JobManager
+from hxscope.mcp.local import LocalAccess, advertised_server
 from hxscope.storage.slice_store import SliceArchiveError
 
 
@@ -43,18 +46,23 @@ def create_app(
     project_dir: Optional[str | Path] = None,
     frontend_dist: Optional[str | Path] = None,
 ) -> FastAPI:
-    app = FastAPI(title="HXScope API", version=__version__)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    @asynccontextmanager
+    async def lifespan(app):
+        url = os.getenv("HXSCOPE_SERVE_URL")
+        if url:
+            with advertised_server(app, url):
+                yield
+        else:
+            yield
+
+    app = FastAPI(title="HXScope API", version=__version__, lifespan=lifespan)
+    app.add_middleware(LocalAccess)
+    app.state.mcp_instance = secrets.token_hex(16)
 
     initial_proj = project_dir or os.environ.get("HXSCOPE_PROJECT")
     app.state.session = ProjectSession(initial_proj)
     app.state.jobs = JobManager()
+    initialize_mcp(app)
 
     dist_path = Path(frontend_dist) if frontend_dist else _resolve_default_frontend_dist()
     ui_available = dist_path is not None and (dist_path / "index.html").exists()
@@ -81,6 +89,7 @@ def create_app(
     app.include_router(build_import_router())
     app.include_router(build_pfnet_router())
     app.include_router(build_structure_router())
+    app.include_router(build_mcp_router())
 
     if ui_available and dist_path is not None:
         assets_dir = dist_path / "assets"

@@ -350,7 +350,7 @@ def load_hxms_to_project(
 
     # First compute per-(pid, ref_group) reference centroid and FD uptake for %D
     ref_centroid_by_pid_grp: dict[tuple[int, str], float] = {}
-    fd_uptake_by_pid_grp: dict[tuple[int, str], float] = {}
+    fd_values = defaultdict(list)
     for pid, fid, r in file_rows:
         t = target_by_pid[pid]
         if r["role"] == "reference":
@@ -363,7 +363,8 @@ def load_hxms_to_project(
                 cent = float(np.sum(env * mzs))
                 ref_centroid_by_pid_grp.setdefault((pid, r["ref_group"]), cent)
         elif r["role"] == "fully_deuterated" and r["uptake_da"] is not None and r["uptake_da"] > 0:
-            fd_uptake_by_pid_grp.setdefault((pid, r["ref_group"]), float(r["uptake_da"]))
+            fd_values[pid, r["ref_group"]].append(float(r["uptake_da"]))
+    fd_uptake_by_pid_grp = {key: float(np.mean(values)) for key, values in fd_values.items()}
 
     slices_by_file: dict[int, dict[int, PeptideSlice]] = defaultdict(dict)
     measurements: list[MeasurementResult] = []

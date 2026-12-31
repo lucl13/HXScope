@@ -54,7 +54,7 @@ function remoteFiles(paths: Paths) {
   const source = join(base, 'hxscope');
   const files: Record<string, string> = { 'server.py': readFileSync(join(paths.resources, 'server.py'), 'utf8').replace(/\r\n/g, '\n') };
   for (const name of readdirSync(source, { recursive: true, encoding: 'utf8' }).sort()) {
-    if (name.endsWith('.py')) files['hxscope/' + name.replaceAll('\\', '/')] = readFileSync(join(source, name), 'utf8').replace(/\r\n/g, '\n');
+    if (name.endsWith('.py') || (name.startsWith('_skills') && name.endsWith('.md'))) files['hxscope/' + name.replaceAll('\\', '/')] = readFileSync(join(source, name), 'utf8').replace(/\r\n/g, '\n');
   }
   const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 24);
   return { files, version };

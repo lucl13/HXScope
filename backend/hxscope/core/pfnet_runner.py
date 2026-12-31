@@ -507,6 +507,8 @@ def compute_peptide_pfnet_ae_summary(
     pfnet_result: dict,
     protein_sequence: str = "",
     reference_sources: Optional[dict[str, str]] = None,
+    *,
+    row_ae: Optional[dict[int, float]] = None,
 ) -> Optional[dict]:
     """Compute mean/max PFNet L1 envelope error across finite deuterated rows of one peptide."""
     from hxscope.core.xic import sum_slice_in_rt_window
@@ -576,6 +578,8 @@ def compute_peptide_pfnet_ae_summary(
         )
         if rec is not None and rec["ae"] is not None:
             aes.append(float(rec["ae"]))
+            if row_ae is not None:
+                row_ae[m.file_id] = aes[-1]
 
     if not aes:
         return None

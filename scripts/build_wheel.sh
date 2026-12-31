@@ -12,6 +12,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FRONTEND_DIR="$REPO_ROOT/frontend"
 BACKEND_DIR="$REPO_ROOT/backend"
 STAGED_UI_DIR="$BACKEND_DIR/hxscope/_frontend_dist"
+STAGED_SKILLS_DIR="$BACKEND_DIR/hxscope/_skills"
 STAGED_LICENSE="$BACKEND_DIR/LICENSE"
 OUT_DIR="$REPO_ROOT/dist"
 
@@ -31,7 +32,7 @@ for arg in "$@"; do
 done
 
 cleanup() {
-  rm -rf "$STAGED_UI_DIR"
+  rm -rf "$STAGED_UI_DIR" "$STAGED_SKILLS_DIR"
   rm -f "$STAGED_LICENSE"
 }
 trap cleanup EXIT
@@ -43,9 +44,12 @@ if [[ ! -f "$FRONTEND_DIR/dist/index.html" ]]; then
   exit 1
 fi
 
-echo "==> [2/3] Staging frontend assets and building wheel"
-rm -rf "$STAGED_UI_DIR"
+echo "==> [2/3] Staging frontend assets, skills, and building wheel"
+rm -rf "$STAGED_UI_DIR" "$STAGED_SKILLS_DIR"
 cp -R "$FRONTEND_DIR/dist" "$STAGED_UI_DIR"
+if [[ -d "$REPO_ROOT/.agents/skills" ]]; then
+  cp -R "$REPO_ROOT/.agents/skills" "$STAGED_SKILLS_DIR"
+fi
 if [[ -f "$REPO_ROOT/LICENSE" ]]; then
   cp "$REPO_ROOT/LICENSE" "$STAGED_LICENSE"
 fi
@@ -69,10 +73,13 @@ with zipfile.ZipFile(whl) as zf:
     names = zf.namelist()
 has_index = "hxscope/_frontend_dist/index.html" in names
 has_assets = any(n.startswith("hxscope/_frontend_dist/assets/") for n in names)
+has_skill = "hxscope/_skills/hxscope-auto-qc/SKILL.md" in names
 print(f"Wheel size: {sum(i.compress_size for i in zipfile.ZipFile(whl).infolist()) / 1024:.1f} KB ({len(names)} files)")
 if not has_index or not has_assets:
     raise SystemExit("ERROR: Wheel is missing bundled _frontend_dist/index.html or assets/")
-print("Verified bundled UI assets inside wheel.")
+if not has_skill:
+    raise SystemExit("ERROR: Wheel is missing bundled _skills/hxscope-auto-qc/SKILL.md")
+print("Verified bundled UI assets and hxscope-auto-qc skill inside wheel.")
 PY
 
 if [[ "$DO_VERIFY" -eq 1 ]]; then
@@ -101,7 +108,7 @@ if [[ "$DO_VERIFY" -eq 1 ]]; then
   # Launch from TMP_DIR (completely outside the source repo) to prove self-containment
   (
     cd "$TMP_DIR"
-    "$SMOKE_VENV/bin/hxscope" serve --demo --project "$SMOKE_DEMO" --host 127.0.0.1 --port "$TEST_PORT" \
+    HOME="$TMP_DIR" exec "$SMOKE_VENV/bin/hxscope" serve --demo --project "$SMOKE_DEMO" --host 127.0.0.1 --port "$TEST_PORT" \
       >"$SMOKE_LOG" 2>&1
   ) &
   SRV_PID=$!
@@ -150,6 +157,16 @@ print(
     f"JS asset={len(js_bytes)//1024} KB, demo peptides={len(proj['peptides'])}"
 )
 PY
+  (
+    cd "$TMP_DIR"
+    export HOME="$TMP_DIR"
+    echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' |
+      "$SMOKE_VENV/bin/hxscope" mcp --auto |
+      python3 -c 'import json, sys
+tools = json.load(sys.stdin)["result"]["tools"]
+assert any(t["name"] == "find_qc_outliers" and t["annotations"]["readOnlyHint"] for t in tools)
+print(f"Authenticated MCP discovery passed ({len(tools)} tools)")'
+  )
 fi
 
 echo "==> Done! Wheel ready at: $WHEEL_PATH"

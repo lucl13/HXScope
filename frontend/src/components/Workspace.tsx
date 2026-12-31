@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { shortcut, usePreferences } from '../shortcuts';
 import { History, Redo2, X } from 'lucide-react';
 import { listTasks, type Task, desktopSession, projectHistory, type ReviewLog } from '../api';
@@ -28,31 +28,42 @@ export function useView(path: string | null | undefined, peptide: number | null,
   }, [path, peptide, grid]);
 }
 
-export function useHistoryState(path?: string | null) {
+export function useHistoryState(path?: string | null, mcpRevision?: number, disabled = false) {
   const [log, setLog] = useState<ReviewLog>();
   const [error, setError] = useState('');
   const [status, setStatus] = useState('Saved');
   const [pending, setPending] = useState(true);
+  const revisionRef = useRef(0);
+
+  const refresh = useCallback(async () => {
+    if (!path || disabled) {
+      setLog(undefined);
+      setPending(false);
+      return;
+    }
+    const id = ++revisionRef.current;
+    setPending(true);
+    try {
+      const data = await projectHistory();
+      if (revisionRef.current === id) { setLog(data); setError(''); }
+    } catch (e) {
+      if (revisionRef.current === id) { setLog(undefined); setError(String(e)); }
+    } finally {
+      if (revisionRef.current === id) setPending(false);
+    }
+  }, [path, disabled]);
+
   useEffect(() => {
-    if (!path || !desktopSession.id) return;
-    let revision = 0;
-    const refresh = async () => {
-      const id = ++revision;
-      setPending(true);
-      try {
-        const data = await projectHistory();
-        if (revision === id) { setLog(data); setError(''); }
-      } catch (e) {
-        if (revision === id) { setLog(undefined); setError(String(e)); }
-      } finally {
-        if (revision === id) setPending(false);
-      }
-    };
+    if (!path || disabled) {
+      setLog(undefined);
+      setPending(false);
+      return;
+    }
     const update = (e: Event) => {
       const next = (e as CustomEvent<string>).detail;
       setStatus(next);
       if (next === 'Saving…') {
-        revision++;
+        revisionRef.current += 1;
         setPending(true);
       } else void refresh();
     };
@@ -63,20 +74,21 @@ export function useHistoryState(path?: string | null) {
       setStatus(previous => previous === 'Saved' ? previous : 'Reconnected · Check last edit');
       void refresh();
     });
-    return () => { revision++; off?.(); window.removeEventListener('hxscope-save', update); };
-  }, [path]);
+    return () => { revisionRef.current += 1; off?.(); window.removeEventListener('hxscope-save', update); };
+  }, [path, mcpRevision, disabled, refresh]);
   return {
-    status, log, error,
+    status, log, error, refresh,
     undo: !pending && !!log?.entries.some(r => r.applied),
     redo: !pending && !!log?.entries.some(r => !r.applied),
   };
 }
 
-export function WorkspaceBar({ project, move, open, review }: {
+export function WorkspaceBar({ project, move, open, review, onOpenHistory }: {
   review: ReturnType<typeof useHistoryState>;
   open: (path: string) => void;
   project: ProjectSummary | null;
   move: (direction: 'undo' | 'redo') => void;
+  onOpenHistory: () => void;
 }) {
   const { keys } = usePreferences();
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -108,13 +120,7 @@ export function WorkspaceBar({ project, move, open, review }: {
     window.addEventListener('hxscope-tasks', display);
     return () => { live = false; clearTimeout(timer); window.removeEventListener('hxscope-tasks', display); };
   }, [panel]);
-  const [show, setShow] = useState(false);
-  const { log, error, status, undo, redo } = review;
-  useEffect(() => {
-    const history = () => setShow(true);
-    window.addEventListener('hxscope-history', history);
-    return () => window.removeEventListener('hxscope-history', history);
-  }, []);
+  const { status, undo, redo } = review;
   const counts = project?.confidence_counts || {};
   return <footer className="workspace-bar" data-undo={undo} data-redo={redo}>
     <ConnectionButton path={project?.project_dir} statusBar />
@@ -128,7 +134,7 @@ export function WorkspaceBar({ project, move, open, review }: {
       <span>{project.reviewed_count || 0}/{project.peptides?.length ?? 0} reviewed</span>
       <span className="status-sep" />
       <span className={status === 'Save failed' ? 'save-error' : ''} role="status">{status}</span>
-      <button onClick={() => setShow(true)}><History size={12}/> History</button>
+      <button onClick={onOpenHistory}><History size={12}/> History</button>
       <button disabled={!redo} onClick={() => move('redo')} title={`Redo (${shortcut(keys.redo)})`}><Redo2 size={12}/> Redo</button>
     </>}
     <span style={{ flex: 1 }}/>
@@ -149,25 +155,6 @@ export function WorkspaceBar({ project, move, open, review }: {
           }}>Open Project</button>}
           {!!t.logs.length && <details><summary>Log</summary>{t.logs.map((l,i) => <code key={i}>{l}</code>)}</details>}
         </div>)}
-      </section>
-    </div>}
-    {show && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setShow(false); }}>
-      <section className="modal-box work-list" role="dialog" aria-label="Edit History">
-        <button className="icon-close" aria-label="Close history" onClick={() => setShow(false)}><X size={16}/></button>
-        <h3>Edit History</h3>
-        {error && <div className="error-banner">{error}</div>}
-        {log && <>
-          <div className="work-actions">
-            <button disabled={!undo} onClick={() => move('undo')}>Undo</button>
-            <button disabled={!redo} onClick={() => move('redo')}>Redo</button>
-          </div>
-          {!log.entries.length && <p>No edits yet</p>}
-          {log.entries.map(r => <div className="work-entry" key={r.id}>
-            <span>{r.label}{!r.applied && ' · Undone'}</span><time>{new Date(r.created).toLocaleString('en-US')}</time>
-          </div>)}
-          {log.backups.length > 0 && <h4>Database backups</h4>}
-          {log.backups.map(path => <code key={path}>{path}</code>)}
-        </>}
       </section>
     </div>}
   </footer>;

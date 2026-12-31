@@ -70,6 +70,7 @@ export interface UptakeGridPeptide {
   reviewed: boolean;
   pfnet_mean_ae?: number | null;
   pfnet_max_ae?: number | null;
+  fd_by_group?: Record<string, number>;
   fd_uptake_da: number | null;
   fd_uptake_pct: number | null;
   points: UptakeGridPoint[];
@@ -265,6 +266,7 @@ export interface PeptideDetailResponse {
   ref_apex_rt: number | null;
   input_rt_min: number | null;
   can_undo: boolean;
+  fd_by_group?: Record<string, number>;
   fd_uptake_da: number | null;
   fd_uptake_pct: number | null;
   rows: TimepointRowData[];
@@ -298,6 +300,7 @@ export interface RowPatchResponse {
   reference_group?: string;
   group_ref_centroid_mz?: number | null;
   group_ref_apex_rt?: number | null;
+  fd_by_group?: Record<string, number>;
   fd_uptake_da?: number | null;
   fd_uptake_pct?: number | null;
   peptide_qc: ConfidenceLevel;
@@ -407,3 +410,76 @@ export interface StructureResponse {
 
 export type StructureColorMode = 'peptide' | 'coverage' | 'uptake' | 'diff' | 'pfnet';
 export type StructureRepMode = 'cartoon' | 'surface' | 'cartoon_sticks';
+
+export type McpClientId = 'claude_code' | 'claude_desktop' | 'codex' | 'cursor';
+
+export interface McpClientInfo {
+  id: McpClientId;
+  label: string;
+  subtitle: string;
+  config_path: string;
+  detected: boolean;
+  connected: boolean;
+  skill_installed?: boolean;
+}
+
+export interface McpActivityItem {
+  timestamp: number;
+  tool: string;
+  mutating: boolean;
+  summary: string;
+  ok: boolean;
+}
+
+export interface QcProgress {
+  state: 'running' | 'paused' | 'finished' | 'stopped';
+  current: number;
+  total: number;
+  stage: string;
+  label: string;
+  evaluated: number;
+  project_dir: string;
+}
+
+export interface AiEdit {
+  label: string;
+  pid: number;
+  created: string;
+  reason: string;
+  applied: number | null;
+  details: Array<{file_id: number | null; before: Record<string, unknown>; after: Record<string, unknown>}>;
+}
+
+export interface McpLive {
+  qc?: QcProgress | null;
+  active_sessions: number;
+  instance: string;
+  focus: {
+    id: string;
+    preview_id?: string;
+    project_dir: string;
+    peptide_id: number;
+    file_id: number | null;
+    tab: 'detail' | 'grid' | 'structure';
+  } | null;
+  revision: number;
+  enabled: boolean;
+}
+
+export interface McpStatusResponse extends McpLive {
+  session_ttl_sec: number;
+  token_path: string;
+  endpoint_url: string;
+  base_url: string;
+  total_calls: number;
+  tool_count: number;
+  skill_name?: string;
+  skill_available?: boolean;
+  clients: McpClientInfo[];
+  activity: McpActivityItem[];
+  edits: AiEdit[];
+  project_dir: string;
+  config_snippet: Record<string, unknown>;
+  claude_cli_command: string;
+  http_config_snippet: Record<string, unknown>;
+}

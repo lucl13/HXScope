@@ -223,7 +223,8 @@ def analyze_deuterated_peptide(
 
 
 def fd_control_centroid(control: MeasurementResult) -> Optional[float]:
-    if control.confidence not in {"high", "medium"}:
+    if (control.confidence == "excluded" or control.uptake_da is None
+            or not np.isfinite(control.uptake_da) or control.uptake_da <= 0):
         return None
     mz = control.observed_centroid_mz if control.fit_mode == "centroid" else control.fitted_centroid_mz
     return mz if mz > 0 and np.isfinite(mz) else None

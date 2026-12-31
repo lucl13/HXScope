@@ -15,6 +15,7 @@ build/
 node_modules/
 frontend/dist/
 backend/hxscope/_frontend_dist/
+backend/hxscope/_skills/
 backend/LICENSE
 electron/dist/
 electron/release/

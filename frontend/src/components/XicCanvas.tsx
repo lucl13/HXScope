@@ -4,6 +4,7 @@ import type { XicTrace } from '../types';
 interface XicCanvasProps {
   xic: XicTrace;
   rtRange: [number, number];
+  savedWindow?: [number, number];
   rtStart: number;
   rtEnd: number;
   refApexRt: number | null;
@@ -25,6 +26,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   rtRange,
   rtStart,
   rtEnd,
+  savedWindow,
   refApexRt,
   inputRtMin = null,
   isReference = false,
@@ -389,6 +391,20 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         ctx.fillRect(tx + (tabW - 1.4) / 2, pad.t + 2.5, 1.4, tabH - 5);
       });
 
+      if (savedWindow) {
+        ctx.save();
+        ctx.strokeStyle = style.getPropertyValue('--orange').trim();
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        for (const rt of savedWindow) {
+          ctx.beginPath();
+          ctx.moveTo(xOf(rt), pad.t);
+          ctx.lineTo(xOf(rt), pad.t + ph);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       // Adaptive edge-aligned X ticks (soft muted contrast so peaks stay primary)
       ctx.fillStyle = muted;
       ctx.globalAlpha = 0.82;
@@ -411,7 +427,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [xic, viewRange, yZoom, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, isYZoomed, theme]);
+  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, isYZoomed, theme]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {

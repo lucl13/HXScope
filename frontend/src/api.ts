@@ -5,6 +5,9 @@ import type {
   BuildJobStatus,
   ConfidenceLevel,
   FitMode,
+  McpClientId,
+  McpLive,
+  McpStatusResponse,
   PeptideDetailResponse,
   PeptideListPreviewResponse,
   PreviewEvaluateResponse,
@@ -81,14 +84,39 @@ function getBaseUrl(): string {
 
 export type Task = BuildJobStatus & { name: string };
 export const listTasks = () => jsonFetch<Task[]>('/api/jobs');
+export type ReviewHistoryActor = 'human' | 'agent';
+export interface ReviewHistoryDetail {
+  file_id: number | null;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+}
+export interface ReviewHistoryEntry {
+  id: number;
+  label: string;
+  created: string;
+  applied: number;
+  actor: ReviewHistoryActor;
+  pid: number | null;
+  reason: string | null;
+  details: ReviewHistoryDetail[];
+  reverted: boolean;
+  is_revert: boolean;
+  can_revert: boolean;
+}
 export type ReviewLog = {
-  entries: { id: number; label: string; created: string; applied: number }[];
+  project_dir?: string;
+  entries: ReviewHistoryEntry[];
   backups: string[];
 };
 export const projectHistory = () => jsonFetch<ReviewLog>('/api/project/history');
 export class NoHistoryError extends Error {}
 export const moveHistory = (direction: 'undo' | 'redo') =>
   jsonFetch<ProjectSummary>('/api/project/history/' + direction, { method: 'POST' });
+export const revertHistoryEdit = (peptide_id: number, created: string, project_dir: string) =>
+  jsonFetch<ProjectSummary>('/api/project/history/revert', {
+    method: 'POST',
+    body: JSON.stringify({ peptide_id, created, project_dir }),
+  });
 
 let writeQueue = Promise.resolve();
 let writes = 0;
@@ -96,17 +124,17 @@ let failed = false;
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (writes && url === '/api/project/open') throw new Error('Wait for edits to finish saving.');
-  const editing = init?.method && /^\/api\/(peptides\/|project\/(settings|history))/.test(url)
+  const editing = init?.method && /^\/api\/(peptides\/|project\/(settings|history)|mcp\/revert)/.test(url)
     && !(url.endsWith('/evaluate') && JSON.parse(String(init.body)).commit === false);
-  if (!editing || !desktopSession.id) return sendJson<T>(url, init);
+  if (!editing) return sendJson<T>(url, init);
   const owner = desktopSession;
   if (!writes++) {
     failed = false;
-    window.hxscope?.activity?.(owner.id, 'save', true);
+    if (owner.id) window.hxscope?.activity?.(owner.id, 'save', true);
   }
   window.dispatchEvent(new CustomEvent('hxscope-save', { detail: 'Saving…' }));
   const result = writeQueue.then(() => {
-    if (owner !== desktopSession) throw new Error('Workspace closed.');
+    if (owner.id && owner !== desktopSession) throw new Error('Workspace closed.');
     return sendJson<T>(url, init);
   });
   writeQueue = result.then(() => {}, error => {
@@ -114,8 +142,8 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   try { return await result; }
   finally {
-    if (!--writes && owner === desktopSession) {
-      window.hxscope?.activity?.(owner.id, 'save', false);
+    if (!--writes && (!owner.id || owner === desktopSession)) {
+      if (owner.id) window.hxscope?.activity?.(owner.id, 'save', false);
       window.dispatchEvent(new CustomEvent('hxscope-save', { detail: failed ? 'Save failed' : 'Saved' }));
     }
   }
@@ -645,3 +673,49 @@ export function deleteStructure(): Promise<StructureResponse> {
     method: 'DELETE',
   });
 }
+
+export const fetchMcpPreview = (eventId: string) =>
+  jsonFetch<Pick<PreviewEvaluateResponse, 'measurement' | 'envelope'>>(
+    '/api/mcp/preview/' + encodeURIComponent(eventId), { cache: 'no-store' },
+  );
+
+export const fetchMcpLive = () => jsonFetch<McpLive>('/api/mcp/live');
+
+export function fetchMcpStatus(): Promise<McpStatusResponse> {
+  return jsonFetch<McpStatusResponse>('/api/mcp/status');
+}
+
+export function toggleMcpServer(enabled: boolean): Promise<McpStatusResponse> {
+  return jsonFetch<McpStatusResponse>('/api/mcp/toggle', {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function connectMcpClient(
+  clientId: McpClientId,
+  includeSkill = true,
+): Promise<{ client_id: McpClientId; connected: boolean; config_path: string; status: McpStatusResponse }> {
+  return jsonFetch('/api/mcp/connect', {
+    method: 'POST',
+    body: JSON.stringify({ client_id: clientId, include_skill: includeSkill }),
+  });
+}
+
+export function disconnectMcpClient(
+  clientId: McpClientId,
+  removeSkill = false,
+): Promise<{ client_id: McpClientId; connected: boolean; config_path: string; status: McpStatusResponse }> {
+  return jsonFetch('/api/mcp/disconnect', {
+    method: 'POST',
+    body: JSON.stringify({ client_id: clientId, remove_skill: removeSkill }),
+  });
+}
+
+export const controlQc = (action: 'pause' | 'resume' | 'stop') =>
+  jsonFetch<NonNullable<McpLive['qc']>>('/api/mcp/qc/' + action, { method: 'POST' });
+
+export const revertAiEdit = (peptide_id: number, created: string, project_dir: string) =>
+  jsonFetch<McpStatusResponse>('/api/mcp/revert', {
+    method: 'POST', body: JSON.stringify({ peptide_id, created, project_dir }),
+  });

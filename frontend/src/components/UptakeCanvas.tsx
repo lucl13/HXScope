@@ -16,7 +16,6 @@ interface UptakeCanvasProps {
   maxExchangeable: number;
   d2oFraction: number;
   fdUptakeDa: number | null;
-  fdUptakePct: number | null;
   activeFileId: number | null;
   unit: 'da' | 'pct';
   scale: 'log' | 'linear';
@@ -48,7 +47,6 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   maxExchangeable,
   d2oFraction,
   fdUptakeDa,
-  fdUptakePct,
   activeFileId,
   unit,
   scale,
@@ -143,7 +141,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         : 0;
       const maxY = Math.max(
         unit === 'da' ? 2 : 100,
-        fdLineVal !== null ? fdLineVal * 1.14 : 0,
+        (fdLineVal ?? 0) * 1.14,
         pfMaxVal * 1.12,
         ...(values.length ? values.map((v) => v * 1.16) : [0]),
       );
@@ -194,7 +192,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'right';
         const refLbl =
-          unit === 'da' ? `FD ${fdLineVal.toFixed(2)} D` : `FD ${fdLineVal.toFixed(0)}%`;
+          unit === 'da' ? `FD mean ${fdLineVal.toFixed(2)} D` : `FD ${fdLineVal.toFixed(0)}%`;
         ctx.fillText(refLbl, pad.l + pw - 4, Math.max(pad.t + 11, yRef - 6));
       }
 
@@ -427,7 +425,6 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     maxExchangeable,
     d2oFraction,
     fdUptakeDa,
-    fdUptakePct,
     activeFileId,
     hoveredFileId,
     unit,

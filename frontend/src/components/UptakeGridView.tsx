@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Download, Grid3X3, RefreshCw } from 'lucide-react';
 import {
   buildStateColorMap,
@@ -20,6 +20,7 @@ interface UptakeGridViewProps {
   /** Ordered peptide IDs matching the active Peptide Explorer filters & sort */
   visiblePeptideIds: number[];
   activePeptideId: number | null;
+  focusId?: string;
   unit: 'da' | 'pct';
   scale: 'log' | 'linear';
   showPfnet: boolean;
@@ -348,7 +349,7 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
                   className="ug-fd-txt"
                   style={fdLineColor ? { fill: fdLineColor } : undefined}
                 >
-                  FD {unit === 'pct' ? `${Math.round(fdLineVal)}%` : fdLineVal.toFixed(1)}
+                  {unit === 'pct' ? 'FD 100%' : `FD mean ${fdLineVal.toFixed(2)} D`}
                 </text>
               </g>
             )}
@@ -434,6 +435,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
   loading,
   visiblePeptideIds,
   activePeptideId,
+  focusId,
   unit,
   scale,
   showPfnet,
@@ -487,6 +489,19 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
     }
     return result;
   }, [gridData, visiblePeptideIds, hideRej]);
+
+  const lastFocus = useRef<string>();
+  useEffect(() => {
+    if (!focusId || lastFocus.current === focusId || !gridData) return;
+    if (hideRej && gridData.peptides.some(p => p.peptide_id === activePeptideId && p.peptide_qc === 'excluded')) {
+      setHideRej(false);
+      return;
+    }
+    const tile = scrollRef?.current?.querySelector('.ug-tile.active');
+    if (!tile) return;
+    lastFocus.current = focusId;
+    requestAnimationFrame(() => requestAnimationFrame(() => tile.scrollIntoView({ block: 'center' })));
+  }, [focusId, gridData, orderedTiles, activePeptideId, hideRej, scrollRef]);
 
   const handleExportPng = () => {
     if (!gridData || orderedTiles.length === 0) return;
@@ -670,6 +685,10 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
           ctx.stroke();
           ctx.setLineDash([]);
           ctx.globalAlpha = 1;
+          ctx.fillStyle = fdStroke;
+          ctx.textAlign = 'right';
+          ctx.fillText(unit === 'pct' ? 'FD 100%' : `FD mean ${fdVal.toFixed(2)} D`,
+            ox + pad.l + pw - 2, Math.max(oy + pad.t + 9, yOf(fdVal) - 3));
         }
 
         if (pfCurve) {

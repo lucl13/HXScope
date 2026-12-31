@@ -18,7 +18,11 @@ from hxscope.updates import check
 
 
 def _cmd_install_baf2sql(args: argparse.Namespace) -> int:
-    from hxscope.io.vendor_readers import BAF2SQL_SOURCE, get_baf2sql_status, install_baf2sql_library
+    from hxscope.io.vendor_readers import (
+        BAF2SQL_SOURCE,
+        get_baf2sql_status,
+        install_baf2sql_library,
+    )
 
     status = get_baf2sql_status()
     if status["available"]:
@@ -207,10 +211,139 @@ def _open_browser_when_ready(host: str, port: int, url: str, timeout_sec: float 
             time.sleep(0.15)
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
-    from hxscope.demo import create_demo_project
+def _serve_stdio_http_bridge(base_url: str | None) -> int:
+    """Bridge stdio MCP JSON-RPC directly to a running HXScope server's /mcp endpoint."""
+    import secrets
+    import urllib.error
+    import urllib.request
 
+    from hxscope.mcp.local import (
+        discover_server,
+        local_opener,
+        local_token,
+        loopback_url,
+    )
+
+    opener = local_opener()
+    session_id = None
+    bridge_id = secrets.token_hex(16)
+    endpoint = ""
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+            continue
+
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        is_notif = isinstance(msg, dict) and "id" not in msg
+        try:
+            url = loopback_url(base_url) if base_url else discover_server(opener, endpoint.removesuffix("/mcp"))
+            if endpoint != url + "/mcp":
+                endpoint = url + "/mcp"
+                session_id = None
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer " + local_token(),
+                "X-HXScope-Bridge": bridge_id,
+            }
+            if session_id:
+                headers["Mcp-Session-Id"] = session_id
+            req = urllib.request.Request(endpoint, data=line.encode("utf-8"), headers=headers)
+            with opener.open(req, timeout=120.0) as resp:
+                session_id = resp.headers.get("Mcp-Session-Id", session_id)
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                if body and not is_notif:
+                    sys.stdout.write(body + "\n")
+                    sys.stdout.flush()
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+            if not is_notif:
+                if body.startswith("{"):
+                    try:
+                        parsed = json.loads(body)
+                        if isinstance(parsed, dict) and "jsonrpc" in parsed:
+                            parsed["id"] = req_id
+                            sys.stdout.write(json.dumps(parsed, separators=(",", ":")) + "\n")
+                            sys.stdout.flush()
+                            continue
+                    except json.JSONDecodeError:
+                        pass
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": body or f"HTTP {exc.code}"},
+                }
+                sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+        except (OSError, ValueError) as exc:
+            if not is_notif:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": (
+                            f"Cannot reach HXScope ({exc}). "
+                            "Start HXScope or pass --project for standalone mode."
+                        ),
+                    },
+                }
+                sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.url or args.auto:
+        return _serve_stdio_http_bridge(args.url)
+
+    from hxscope.api.app import create_app
+    from hxscope.demo import create_demo_project
+    from hxscope.mcp.client import AsgiBackendClient
+    from hxscope.mcp.server import HxscopeMCPServer
+
+    proj_dir: str | None = None
+    if args.demo:
+        demo_dir = _resolve_demo_dir(args.project)
+        if not (demo_dir / "project.sqlite").exists():
+            create_demo_project(demo_dir)
+        proj_dir = str(demo_dir)
+    elif args.project:
+        proj_dir = str(Path(args.project).resolve())
+
+    app = create_app(project_dir=proj_dir)
+    server = HxscopeMCPServer(AsgiBackendClient(app))
+    return server.serve_stdio()
+
+
+def _cmd_install_skill(args: argparse.Namespace) -> int:
+    from hxscope.mcp.installer import install_skill
+
+    try:
+        res = install_skill(args.target)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
+
+    from hxscope.demo import create_demo_project
 
     if args.demo:
         demo_dir = _resolve_demo_dir(args.project)
@@ -223,8 +356,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     elif args.project:
         os.environ["HXSCOPE_PROJECT"] = str(Path(args.project).resolve())
 
-    browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
-    url = f"http://{browser_host}:{args.port}"
+    browser_host = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "::": "::1"}.get(args.host, args.host)
+    os.environ["HXSCOPE_BIND_HOST"] = args.host
+    listener = None
+    if args.port == 0:
+        listener = uvicorn.Config("hxscope.api.app:app", host=args.host, port=0).bind_socket()
+        args.port = listener.getsockname()[1]
+    authority = f"[{browser_host}]" if ":" in browser_host else browser_host
+    url = f"http://{authority}:{args.port}"
+    if browser_host in {"localhost", "127.0.0.1", "::1"}:
+        os.environ["HXSCOPE_SERVE_URL"] = url
     print(f"HXScope v{__version__} running at {url}", flush=True)
 
     if args.open:
@@ -234,11 +375,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             daemon=True,
         ).start()
 
+    if listener is not None and not args.reload:
+        config = uvicorn.Config("hxscope.api.app:app", host=args.host, port=args.port, proxy_headers=False)
+        with listener:
+            uvicorn.Server(config).run(sockets=[listener])
+        return 0
+
     uvicorn.run(
         "hxscope.api.app:app",
         host=args.host,
         port=args.port,
         reload=args.reload,
+        fd=listener.fileno() if listener else None,
+        proxy_headers=False,
     )
     return 0
 
@@ -316,10 +465,45 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--reload", action="store_true")
     p_srv.set_defaults(func=_cmd_serve)
 
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run the HXScope Model Context Protocol (MCP) server over stdio for AI agents",
+    )
+    bridge = p_mcp.add_mutually_exclusive_group()
+    bridge.add_argument("--auto", action="store_true", help="Discover the active local HXScope instance")
+    bridge.add_argument(
+        "--url",
+        default=None,
+        help="Bridge to a live running `hxscope serve` URL (e.g. http://127.0.0.1:8765)",
+    )
+    p_mcp.add_argument(
+        "--project",
+        default=None,
+        help="Open a .hdxproj directory directly in standalone offline MCP mode",
+    )
+    p_mcp.add_argument(
+        "--demo",
+        action="store_true",
+        help="Generate (if needed) and open the built-in demo project in standalone MCP mode",
+    )
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_skill = sub.add_parser(
+        "install-skill",
+        help="Install the bundled hxscope-auto-qc Agent Skill for Claude Code, Codex, Cursor, or universal .agents/skills",
+    )
+    p_skill.add_argument(
+        "--target",
+        choices=["all", "claude_code", "codex", "cursor", "agents"],
+        default="all",
+        help="Target agent skill directory (default: all)",
+    )
+    p_skill.set_defaults(func=_cmd_install_skill)
+
     args = parser.parse_args(argv)
     if args.command == "update":
         return check(manual=True, check_only=args.check)
-    if argv is None and check():
+    if args.command != "mcp" and argv is None and check():
         return 1
     return int(args.func(args))
 

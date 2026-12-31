@@ -99,6 +99,12 @@ class PeptideReviewedRequest(BaseModel):
     reviewed: bool
 
 
+class RevertHistoryRequest(BaseModel):
+    peptide_id: int
+    created: str
+    project_dir: Optional[str] = None
+
+
 class SampleMetadataUpdate(BaseModel):
     file_id: int
     role: Literal["reference", "deuterated", "fully_deuterated"]
@@ -268,15 +274,36 @@ def _find_linked_fd_centroid(
     files: list[MSFileSpec],
     meas_by_fid: dict[int, MeasurementResult],
 ) -> Optional[float]:
-    # File IDs preserve import order even when the review table is sorted by REP.
-    ids = (f.file_id for f in files
-           if f.role == "fully_deuterated" and f.reference_group == file_spec.reference_group)
-    for fid in sorted(ids, reverse=True):
-        if fid in meas_by_fid:
-            centroid = fd_control_centroid(meas_by_fid[fid])
-            if centroid is not None:
-                return centroid
-    return None
+    values = [fd_control_centroid(meas_by_fid[f.file_id]) for f in files
+              if f.role == "fully_deuterated" and f.reference_group == file_spec.reference_group
+              and f.file_id in meas_by_fid]
+    valid = [v for v in values if v is not None]
+    return float(np.mean(valid)) if valid else None
+
+
+def _normalize_display(rows, files, target, cfg):
+    """Normalize samples to the peptide mean after group-specific zero correction."""
+    controls = {}
+    values, retention = [], []
+    for m in rows:
+        f = files[m.file_id]
+        if f.role == "fully_deuterated" and fd_control_centroid(m) is not None:
+            controls.setdefault(f.reference_group, []).append(m.uptake_da)
+            values.append(m.uptake_da)
+            if m.uptake_pct is not None:
+                retention.append(m.uptake_pct)
+    means = {k: float(np.mean(v)) for k, v in controls.items()}
+    measured = float(np.mean(values)) if values else None
+    denom = measured or target.max_exchangeable * cfg.d2o_fraction
+    for m in rows:
+        f = files[m.file_id]
+        if f.role == "deuterated" and m.uptake_da is not None:
+            m.uptake_pct = 100 * m.uptake_da / denom if denom > 0 else None
+    return {
+        "fd_by_group": means,
+        "fd_uptake_da": measured,
+        "fd_uptake_pct": float(np.mean(retention)) if retention else None,
+    }
 
 
 def _xic_for_slice(
@@ -446,6 +473,7 @@ def _build_peptide_detail(
     file_labels = _build_file_labels(files)
     files_by_id = {f.file_id: f for f in files}
     measurements = db.get_peptide_measurements(peptide_id)
+    fd_summary = _normalize_display(measurements, files_by_id, target, cfg)
     meas_by_fid = {m.file_id: m for m in measurements}
     refs = _linked_references(db, files, meas_by_fid)
     present_files = [f for f in files if f.file_id in meas_by_fid]
@@ -532,8 +560,6 @@ def _build_peptide_detail(
     rows: list[dict] = []
     ref_centroid_mz = target.natural_centroid_mz
     ref_apex_rt: Optional[float] = None
-    fd_das: list[float] = []
-    fd_pcts: list[float] = []
 
     for f in present_files:
         m = meas_by_fid.get(f.file_id)
@@ -544,10 +570,6 @@ def _build_peptide_detail(
         if is_ref and m.observed_centroid_mz > 0:
             ref_centroid_mz = m.observed_centroid_mz
             ref_apex_rt = m.apex_rt_min
-        if f.role == "fully_deuterated" and m.confidence != "excluded" and m.uptake_da is not None:
-            fd_das.append(float(m.uptake_da))
-            if m.uptake_pct is not None:
-                fd_pcts.append(float(m.uptake_pct))
 
         xic_rts, xic_int = _xic_for_slice(target, slc, is_reference=is_ref)
         ref_m = refs.get(f.reference_group)
@@ -597,9 +619,6 @@ def _build_peptide_detail(
                 "envelope": env,
             }
         )
-
-    fd_uptake_da = float(np.mean(fd_das)) if fd_das else None
-    fd_uptake_pct = float(np.mean(fd_pcts)) if fd_pcts else None
 
     raw_pts, raw_summaries = build_raw_uptake_series(
         measurements, files_by_id, include_low_confidence=True
@@ -663,8 +682,7 @@ def _build_peptide_detail(
         "ref_apex_rt": ref_apex_rt,
         "input_rt_min": target.input_rt_min,
         "can_undo": db.has_undo_history(peptide_id),
-        "fd_uptake_da": fd_uptake_da,
-        "fd_uptake_pct": fd_uptake_pct,
+        **fd_summary,
         "rows": rows,
         "raw_uptake": {
             "points": [dataclasses.asdict(p) for p in raw_pts],
@@ -848,18 +866,44 @@ def build_analysis_router() -> APIRouter:
 
     @router.get("/project/history")
     def history(request: Request) -> dict:
-        from hxscope.storage.history import ensure_history
+        from hxscope.storage.history import project_history
         session = _session(request)
         with session.open_db() as db:
-            ensure_history(db.conn)
-            rows = db.conn.execute("SELECT id,label,created,applied FROM review_edits ORDER BY id DESC")
-            return {"entries": [dict(r) for r in rows],
-                    "backups": sorted(str(p) for p in (db.project_dir / ".hxscope-backups").glob("review-*.sqlite"))}
+            return {
+                "project_dir": str(db.project_dir),
+                "entries": project_history(db.conn),
+                "backups": sorted(
+                    str(p) for p in (db.project_dir / ".hxscope-backups").glob("review-*.sqlite")
+                ),
+            }
+
+    @router.post("/project/history/revert")
+    def revert_history_entry(payload: RevertHistoryRequest, request: Request) -> dict:
+        from hxscope.storage.history import revert_peptide
+        session = _session(request)
+        if not payload.created:
+            raise HTTPException(422, "created is required.")
+        if payload.project_dir and str(session.project_dir) != str(payload.project_dir):
+            raise HTTPException(409, "Project changed.")
+        mcp_server = getattr(request.app.state, "mcp_server", None)
+        if mcp_server and mcp_server.progress.data.get("state") in {"running", "paused"}:
+            raise HTTPException(409, "Stop the active QC run before undoing an edit.")
+        with session.open_db(f"Revert edit · peptide {payload.peptide_id}") as db:
+            try:
+                db.edit.reverted = revert_peptide(
+                    db.conn, payload.peptide_id, created=payload.created, ai_only=False
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return project_summary(session)
 
     @router.post("/project/history/{direction}")
     def move_history(direction: Literal["undo", "redo"], request: Request) -> dict:
         from hxscope.storage.history import backup, move
         session = _session(request)
+        mcp_server = getattr(request.app.state, "mcp_server", None)
+        if mcp_server and mcp_server.progress.data.get("state") in {"running", "paused"}:
+            raise HTTPException(409, "Stop the active QC run before changing edit history.")
         with session.open_db() as db:
             backup(db.project_dir)
             try:
@@ -925,20 +969,14 @@ def build_analysis_router() -> APIRouter:
             items = []
             for p in sorted_peptides:
                 pep_meas = meas_by_pep.get(p.peptide_id, [])
+                fd_summary = _normalize_display(pep_meas, files_by_id, p, cfg)
                 pep_qc, pep_qc_manual = derive_peptide_qc(p, pep_meas, files_by_id)
-                fd_das: list[float] = []
-                fd_pcts: list[float] = []
                 pts: list[dict] = []
                 for m in pep_meas:
                     f = files_by_id.get(m.file_id)
                     if f is None or m.confidence == "excluded":
                         continue
-                    if f.role == "fully_deuterated":
-                        if m.uptake_da is not None:
-                            fd_das.append(float(m.uptake_da))
-                        if m.uptake_pct is not None:
-                            fd_pcts.append(float(m.uptake_pct))
-                    elif f.role == "deuterated" and f.timepoint_sec > 0:
+                    if f.role == "deuterated" and f.timepoint_sec > 0:
                         if m.uptake_da is None and m.uptake_pct is None:
                             continue
                         pts.append(
@@ -983,8 +1021,7 @@ def build_analysis_router() -> APIRouter:
                         "reviewed": bool(p.reviewed),
                         "pfnet_mean_ae": ae_info.get("mean_ae"),
                         "pfnet_max_ae": ae_info.get("max_ae"),
-                        "fd_uptake_da": float(np.mean(fd_das)) if fd_das else None,
-                        "fd_uptake_pct": float(np.mean(fd_pcts)) if fd_pcts else None,
+                        **fd_summary,
                         "points": pts,
                         "pfnet_curve": pfnet_curve,
                     }
@@ -1402,7 +1439,11 @@ def build_analysis_router() -> APIRouter:
                 new_m.confidence = "excluded"
                 new_m.status_note = cur_m.status_note
 
+            meas_by_fid[file_id] = new_m
+            _normalize_display(meas_by_fid.values(), files_by_id, target, cfg)
             if payload.commit:
+                if db.edit.ai and db.edit.ai.get("preview") != dataclasses.asdict(new_m):
+                    raise HTTPException(409, "Fit changed since preview. Preview again.")
                 db.apply_manual_override(new_m, action="evaluate_override")
                 cascaded = False
                 if file_spec.role in {"reference", "fully_deuterated"}:
@@ -1424,22 +1465,11 @@ def build_analysis_router() -> APIRouter:
                     )
                     if not any(m.file_id == file_id for m in all_pep_meas):
                         all_pep_meas.append(new_m)
+                    fd_summary = _normalize_display(all_pep_meas, files_by_id, target, cfg)
                     raw_pts, raw_summaries = build_raw_uptake_series(
                         all_pep_meas, files_by_id, include_low_confidence=True
                     )
                     pep_qc, pep_qc_manual = derive_peptide_qc(target, all_pep_meas, files_by_id)
-
-                    fd_das: list[float] = []
-                    fd_pcts: list[float] = []
-                    for m_item in all_pep_meas:
-                        f_item = files_by_id.get(m_item.file_id)
-                        if f_item and f_item.role == "fully_deuterated" and m_item.confidence != "excluded":
-                            if m_item.uptake_da is not None:
-                                fd_das.append(float(m_item.uptake_da))
-                            if m_item.uptake_pct is not None:
-                                fd_pcts.append(float(m_item.uptake_pct))
-                    fd_uptake_da = float(np.mean(fd_das)) if fd_das else None
-                    fd_uptake_pct = float(np.mean(fd_pcts)) if fd_pcts else None
 
                     raw_pfnet = db.get_meta("pfnet_result")
                     pfnet_result = (
@@ -1482,8 +1512,7 @@ def build_analysis_router() -> APIRouter:
                         "peptide_qc": pep_qc,
                         "peptide_qc_manual": pep_qc_manual,
                         "can_undo": db.has_undo_history(peptide_id),
-                        "fd_uptake_da": fd_uptake_da,
-                        "fd_uptake_pct": fd_uptake_pct,
+                        **fd_summary,
                         "raw_uptake": {
                             "points": [dataclasses.asdict(p) for p in raw_pts],
                             "summaries": [dataclasses.asdict(s) for s in raw_summaries],
@@ -1499,7 +1528,6 @@ def build_analysis_router() -> APIRouter:
                 return _build_peptide_detail(db, slice_store, peptide_id)
 
             # Fast preview mode: return updated row + preview uptake without writing SQLite
-            meas_by_fid[file_id] = new_m
             raw_pts, raw_summaries = build_raw_uptake_series(
                 list(meas_by_fid.values()), files_by_id, include_low_confidence=True
             )
@@ -1563,19 +1591,12 @@ def build_analysis_router() -> APIRouter:
                 cascaded = True
             if payload.fast_patch and target is not None and file_spec is not None:
                 all_pep_meas = db.get_peptide_measurements(peptide_id)
+                fd_summary = _normalize_display(all_pep_meas, files_by_id, target, db.load_config())
+                m = next(item for item in all_pep_meas if item.file_id == file_id)
                 raw_pts, raw_summaries = build_raw_uptake_series(
                     all_pep_meas, files_by_id, include_low_confidence=True
                 )
                 pep_qc, pep_qc_manual = derive_peptide_qc(target, all_pep_meas, files_by_id)
-                fd_das: list[float] = []
-                fd_pcts: list[float] = []
-                for m_item in all_pep_meas:
-                    f_item = files_by_id.get(m_item.file_id)
-                    if f_item and f_item.role == "fully_deuterated" and m_item.confidence != "excluded":
-                        if m_item.uptake_da is not None:
-                            fd_das.append(float(m_item.uptake_da))
-                        if m_item.uptake_pct is not None:
-                            fd_pcts.append(float(m_item.uptake_pct))
                 resp_conf: dict = {
                     "patch": True,
                     "peptide_id": peptide_id,
@@ -1585,8 +1606,7 @@ def build_analysis_router() -> APIRouter:
                     "peptide_qc": pep_qc,
                     "peptide_qc_manual": pep_qc_manual,
                     "can_undo": db.has_undo_history(peptide_id),
-                    "fd_uptake_da": float(np.mean(fd_das)) if fd_das else None,
-                    "fd_uptake_pct": float(np.mean(fd_pcts)) if fd_pcts else None,
+                    **fd_summary,
                     "raw_uptake": {
                         "points": [dataclasses.asdict(p) for p in raw_pts],
                         "summaries": [dataclasses.asdict(s) for s in raw_summaries],
@@ -1736,16 +1756,14 @@ def build_analysis_router() -> APIRouter:
         session = _session(request)
         _, slice_store = session.require_open()
         with session.open_db(f"Revert override · peptide {peptide_id}") as db:
-            undone = db.undo_last_override(peptide_id)
-            if undone is not None:
-                changed_fid, _ = undone
-                target = db.get_peptide(peptide_id)
-                files = _sort_files(db.list_files())
-                fspec = next((f for f in files if f.file_id == changed_fid), None)
-                if target and fspec and fspec.role in {"reference", "fully_deuterated"}:
-                    _recompute_group_uptake_after_ref_or_fd_change(
-                        db, target, fspec, files, db.load_config()
-                    )
+            from hxscope.storage.history import ai_edit, revert_peptide
+            ctx = ai_edit.get()
+            try:
+                db.edit.reverted = revert_peptide(
+                    db.conn, peptide_id, ctx.get("created") if ctx else None, ai_only=ctx is not None
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
             return _build_peptide_detail(db, slice_store, peptide_id)
 
     @router.get("/export/hxms")

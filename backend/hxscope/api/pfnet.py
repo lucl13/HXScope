@@ -85,9 +85,19 @@ def build_pfnet_router() -> APIRouter:
             pfnet_root=payload.pfnet_root,
         )
 
+        with session.open_db() as db:
+            before = (summarize_pfnet_result(db.get_meta("pfnet_result")) or {}).get("ae_mean")
+        state = request.app.state
+
         def worker(on_progress):
             res = run_pfnet_for_project(proj_dir, options=opts, progress_callback=on_progress)
-            return summarize_pfnet_result(res) or {}
+            summary = summarize_pfnet_result(res) or {}
+            after = summary.get("ae_mean")
+            summary["previous_ae_mean"] = before
+            summary["delta_ae_mean"] = after - before if before is not None and after is not None else None
+            if state.session is session and hasattr(state, "mcp_server"):
+                state.mcp_server.revision += 1
+            return summary
 
         job = request.app.state.jobs.submit(worker, f"PFNet · {proj_dir.name}")
         return {"job_id": job.job_id, "status": job.status}

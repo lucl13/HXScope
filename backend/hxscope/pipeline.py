@@ -178,6 +178,7 @@ def build_project(
         ref_by_group: dict[str, dict[int, MeasurementResult]] = {}
         # FD centroids indexed by reference_group -> peptide_id -> float
         fd_by_group: dict[str, dict[int, float]] = {}
+        fd_counts: dict[str, dict[int, int]] = {}
 
         processed = 0
 
@@ -307,10 +308,7 @@ def build_project(
                     fd_centroid_mz=None,
                 )
                 results_batch.append(res)
-                # The last eligible FD in import order calibrates each peptide.
-                cent = fd_control_centroid(res)
-                if cent is not None:
-                    group_fds[t.peptide_id] = cent
+                _add_fd(group_fds, fd_counts.setdefault(entry.reference_group, {}), res)
 
             slice_store.write_file_slices(fid, slices)
             db.save_auto_measurements(results_batch)
@@ -380,6 +378,16 @@ def build_project(
 # ---------------------------------------------------------------------------
 
 
+def _add_fd(means, counts, result):
+    centroid = fd_control_centroid(result)
+    if centroid is None:
+        return
+    pid = result.peptide_id
+    n = counts.get(pid, 0) + 1
+    counts[pid] = n
+    means[pid] = means.get(pid, 0.0) + (centroid - means.get(pid, 0.0)) / n
+
+
 def _collect_active_group_refs_and_fds(
     db: ProjectDB,
     files: list[MSFileSpec],
@@ -390,6 +398,7 @@ def _collect_active_group_refs_and_fds(
     files_by_id = {f.file_id: f for f in files if f.file_id != exclude_file_id}
     ref_by_group: dict[str, dict[int, MeasurementResult]] = {}
     fd_by_group: dict[str, dict[int, float]] = {}
+    fd_counts: dict[str, dict[int, int]] = {}
 
     all_meas = db.get_all_measurements()
     meas_by_fid: dict[int, list[MeasurementResult]] = {}
@@ -410,9 +419,7 @@ def _collect_active_group_refs_and_fds(
         elif f.role == "fully_deuterated":
             g_fd = fd_by_group.setdefault(f.reference_group, {})
             for m in rows:
-                cent = fd_control_centroid(m)
-                if cent is not None:
-                    g_fd[m.peptide_id] = cent
+                _add_fd(g_fd, fd_counts.setdefault(f.reference_group, {}), m)
 
     return ref_by_group, fd_by_group
 
@@ -831,11 +838,8 @@ def add_runs_to_project(
             db.save_auto_measurements(results_batch)
             added_ids.append(fid)
 
-            g_fds = fd_by_group.setdefault(entry.reference_group, {})
-            for res in results_batch:
-                cent = fd_control_centroid(res)
-                if cent is not None:
-                    g_fds[res.peptide_id] = cent
+        if fd_inputs:
+            _, fd_by_group = _collect_active_group_refs_and_fds(db, db.list_files())
 
         # 3. New Deuterated runs
         n_workers = min(max(1, max_workers), max(1, len(deut_inputs)))
@@ -1091,6 +1095,7 @@ def append_peptides_to_project(
 
     ref_by_group: dict[str, dict[int, MeasurementResult]] = {}
     fd_by_group: dict[str, dict[int, float]] = {}
+    fd_counts: dict[str, dict[int, int]] = {}
 
     with ProjectDB(proj_path) as db:
         db.clear_review_edits()
@@ -1155,9 +1160,7 @@ def append_peptides_to_project(
                     t, slices[t.peptide_id], group_refs.get(t.peptide_id), run_drift_min=drift, config=cfg, fd_centroid_mz=None
                 )
                 results_batch.append(res)
-                cent = fd_control_centroid(res)
-                if cent is not None:
-                    g_fds[t.peptide_id] = cent
+                _add_fd(g_fds, fd_counts.setdefault(f.reference_group, {}), res)
             slice_store.append_peptides_to_file_slices(f.file_id, slices)
             db.save_auto_measurements(results_batch)
 

@@ -40,6 +40,7 @@ run('uv', 'pip', 'install', '--python', python, '--target', packages, '--only-bi
 cpSync('../backend/hxscope', packages + '/hxscope', {
   recursive: true, filter: path => !/__pycache__|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
 });
+cpSync('../.agents/skills/hxscope-auto-qc', packages + '/hxscope/_skills/hxscope-auto-qc', { recursive: true });
 // Keep startup bytecode and the analyzed demo inside the signed bundle.
 run(python, '-I', '-c', `
 import sys, uvicorn
