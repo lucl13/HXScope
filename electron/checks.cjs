@@ -315,11 +315,12 @@ test('sample roles and reference groups update uptake in the same review edit', 
   await check(before.uptake_pct);
   await call('peptides/1/files/2/confidence', { confidence: 'medium' });
   await settings({ ...fd, reference_group: 'separate' });
-  await check(expected);
+  await check(before.uptake_pct);
   assert.equal((await row()).is_manual, true);
   await call('peptides/1/files/2/reset', {});
-  await check(expected);
+  await check(before.uptake_pct);
   await settings({ ...fd, role: 'reference' });
+  await check(expected);
   assert.equal((await row(fd.file_id)).uptake_da, 0);
   assert.equal((await row(fd.file_id)).uptake_pct, 0);
 });
@@ -539,7 +540,7 @@ for (const parallel of [false, true]) {
     const fallback = await samples();
     assert.notDeepEqual(fallback, initial);
     await mark('low');
-    assert.deepEqual(await samples(), fallback);
+    assert.deepEqual(await samples(), initial);
     await mark('high');
     assert.deepEqual(await samples(), initial);
   });

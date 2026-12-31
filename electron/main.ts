@@ -117,7 +117,7 @@ function registerProtocol() {
     const file = url.pathname === '/' ? 'index.html' : url.pathname;
     return new Response(await readFile(join(ui, file)), { headers: {
       'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
-      'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'",
       'Cache-Control': 'no-store',
     } });
   });
