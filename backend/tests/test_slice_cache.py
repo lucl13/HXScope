@@ -1,0 +1,145 @@
+"""Archive validation, active selection lifetime and revision checks."""
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import numpy as np
+import pytest
+
+from hxscope.api.state import ProjectSession
+from hxscope.storage import slice_store
+from hxscope.storage.slice_store import SliceArchiveError, SliceStore
+from tests.test_rt_extension import _make_slice
+
+
+def _archives(path, ids=(1, 2, 3)):
+    store = SliceStore(path)
+    for fid in ids:
+        store.write_file_slices(fid, {
+            pid: _make_slice([1, 2], file_id=fid, peptide_id=pid, with_profile=pid == 1)
+            for pid in (1, 2)
+        })
+    return store
+
+
+@pytest.mark.parametrize("cores", [1, 8])
+def test_validation_and_reads_keep_order_and_validate_all_blocks(tmp_path, monkeypatch, cores):
+    monkeypatch.setattr(slice_store.os, "process_cpu_count", lambda: cores, raising=False)
+    ids = [4, 2, 1, 5, 3]
+    store = _archives(tmp_path, ids)
+    expected = {fid: {1} for fid in ids}
+    store.validate_files(expected)
+    assert list(store._index_cache) == ids
+    assert list(store.read_peptide_across_files(1, ids)) == ids
+    assert store.read_peptide_across_files(3, ids) == {}
+
+    path = store._file_path(2)
+    start, size = store._index_cache[2][2]
+    with path.open("r+b") as fh:
+        fh.seek(start)
+        fh.write(bytes(size))
+    store.delete_file_slices(1)
+    fresh = SliceStore(tmp_path)
+    with pytest.raises(SliceArchiveError, match="file_0002"):
+        fresh.validate_files(expected)
+    assert fresh._index_cache == {}
+
+
+def test_only_active_peptide_is_retained_and_read_only(tmp_path):
+    store = _archives(tmp_path)
+    first = store.read_peptide_across_files(1, [1, 2, 3])
+    for fid, item in first.items():
+        assert store.read_slice(fid, 1) is item
+        for array in vars(item).values():
+            if isinstance(array, np.ndarray):
+                assert not array.flags.writeable
+    other = store.read_slice(1, 2)
+    assert other is not store.read_slice(1, 2)
+    assert store.read_slice(1, 1) is first[1]
+    second = store.read_peptide_across_files(2, [1, 2])
+    assert store.read_slice(1, 1) is not first[1]
+    assert store.read_slice(1, 2) is second[1]
+    store.invalidate_file()
+    assert store.read_slice(1, 2) is not second[1]
+
+
+def test_decoded_budget_and_oversized_slice_bypass(tmp_path, monkeypatch):
+    store = _archives(tmp_path)
+    sample = store.read_slice(1, 1)
+    size = sum(a.nbytes for a in vars(sample).values() if isinstance(a, np.ndarray))
+    monkeypatch.setattr(slice_store, "_ACTIVE_BYTES", size)
+    items = store.read_peptide_across_files(1, [1, 2, 3])
+    assert store._active_bytes == size
+    assert sum(store.read_slice(fid, 1) is item for fid, item in items.items()) == 1
+    store.invalidate_file()
+    monkeypatch.setattr(slice_store, "_ACTIVE_BYTES", size - 1)
+    first = store.read_peptide_across_files(1, [1])[1]
+    assert store.read_slice(1, 1) is not first
+    assert store._active_bytes == 0
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_replacement_and_deletion_cannot_reuse_old_offsets_or_arrays(tmp_path, external):
+    store = _archives(tmp_path)
+    writer = SliceStore(tmp_path) if external else store
+    store.read_peptide_across_files(2, [2])
+    writer.append_peptides_to_file_slices(2, {
+        1: _make_slice([1, 2, 3, 4, 5], with_profile=True),
+        2: _make_slice([4, 5, 6], peptide_id=2),
+    })
+    np.testing.assert_array_equal(store.read_slice(2, 2).scan_rts, [4, 5, 6])
+    writer.delete_file_slices(2)
+    with pytest.raises(SliceArchiveError):
+        store.read_slice(2, 2)
+
+
+def test_invalidation_during_decode_does_not_revive_old_selection(tmp_path, monkeypatch):
+    store = _archives(tmp_path)
+    store.validate(2, {1})
+    started, resume = Event(), Event()
+    decode = store._decode
+
+    def pause(*args):
+        started.set()
+        assert resume.wait(timeout=5)
+        return decode(*args)
+
+    monkeypatch.setattr(store, "_decode", pause)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(store.read_peptide_across_files, 1, [2])
+        assert started.wait(timeout=5)
+        store.invalidate_file(2)
+        resume.set()
+        first = future.result()[2]
+    assert store.read_slice(2, 1) is not first
+
+
+def test_failed_open_preserves_session_and_releases_new_desktop_claim(tmp_path, monkeypatch):
+    monkeypatch.setenv("HXSCOPE_DESKTOP_SESSION", "1")
+    for name in ("old", "new"):
+        project = tmp_path / name
+        project.mkdir()
+        db = sqlite3.connect(project / "project.sqlite")
+        try:
+            db.executescript("""
+                CREATE TABLE project_meta (key TEXT);
+                CREATE TABLE peptides (peptide_id INTEGER);
+                CREATE TABLE ms_files (file_id INTEGER);
+                CREATE TABLE measurements (file_id INTEGER, peptide_id INTEGER);
+                INSERT INTO ms_files VALUES (1);
+                INSERT INTO measurements VALUES (1, 1);
+            """)
+        finally:
+            db.close()
+    _archives(tmp_path / "old")
+    session = ProjectSession(tmp_path / "old")
+    original = session.require_open()
+    with pytest.raises(SliceArchiveError) as error:
+        session.open(tmp_path / "new")
+    assert session.require_open() == original
+    _archives(tmp_path / "new")
+    # Keep the exception traceback alive to detect leaked claims.
+    assert error.value
+    other = ProjectSession(tmp_path / "new")
+    assert other.project_dir == (tmp_path / "new").resolve()

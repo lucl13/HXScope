@@ -7,13 +7,15 @@ import os
 import struct
 import tempfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from typing import BinaryIO, Optional
+from threading import Lock
+from typing import BinaryIO, Callable, Optional, TypeVar
 
 import numpy as np
 
-from hxscope.core.xic import PeptideSlice
+from hxscope.core.xic import PeptideSlice, WindowIntegralCache
 
 _MAGIC_START = b"OHDESLC1"
 _MAGIC_END = b"OHDEEND1"
@@ -23,6 +25,23 @@ _SLICE_HDR = struct.Struct("<7i")
 _SLICE_V2_PREFIX = b"S2"
 _SLICE_HDR_V2 = struct.Struct("<9i")
 _FOOTER_STRUCT = struct.Struct("<QQ")
+_ACTIVE_BYTES = 64 * 1024 * 1024
+_Index = dict[int, tuple[int, int]]
+_Revision = tuple[int, int, int, int, int]
+_T = TypeVar("_T")
+
+
+def _revision(st: os.stat_result) -> _Revision:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _map_files(fn: Callable[[int], _T], file_ids: list[int]) -> list[_T]:
+    cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
+    workers = min(4, cpu_count() or 1, len(file_ids))
+    if workers <= 1:
+        return list(map(fn, file_ids))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, file_ids))
 
 
 def _pack_slice(slc: PeptideSlice) -> bytes:
@@ -169,7 +188,14 @@ class SliceStore:
 
     def __init__(self, project_dir: str | Path) -> None:
         self.slices_dir = Path(project_dir) / "slices"
-        self._index_cache: dict[int, dict[int, tuple[int, int]]] = {}
+        self._index_cache: dict[int, _Index] = {}
+        self._revisions: dict[int, _Revision] = {}
+        self._active_peptide: int | None = None
+        self._active: dict[int, PeptideSlice] = {}
+        self._active_bytes = 0
+        self.integral_cache = WindowIntegralCache()
+        self._cache_lock = Lock()
+        self._batch_lock = Lock()
 
     def _file_path(self, file_id: int) -> Path:
         return self.slices_dir / f"file_{file_id:04d}.slices"
@@ -225,17 +251,41 @@ class SliceStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
-        self._index_cache[file_id] = {int(k): (v[0], v[1]) for k, v in index.items()}
+        self.invalidate_file(file_id)
         return out_path
 
-    def invalidate_file(self, file_id: int) -> None:
-        """Drop cached byte offsets for *file_id* so the next read reloads from disk."""
-        self._index_cache.pop(file_id, None)
+    def _clear_active(self) -> None:
+        self._active = {}
+        self._active_bytes = 0
+        self.integral_cache.clear()
+
+    def _retain(self, slc: PeptideSlice) -> None:
+        if slc.peptide_id != self._active_peptide or slc.file_id in self._active:
+            return
+        arrays = [a for a in vars(slc).values() if isinstance(a, np.ndarray)]
+        size = sum(a.nbytes for a in arrays)
+        if self._active_bytes + size > _ACTIVE_BYTES:
+            return
+        for array in arrays:
+            array.setflags(write=False)
+        self._active[slc.file_id] = slc
+        self._active_bytes += size
+
+    def invalidate_file(self, file_id: int | None = None) -> None:
+        """Discard decoded data and force a fresh index read for changed archives."""
+        with self._cache_lock:
+            self._clear_active()
+            if file_id is None:
+                self._index_cache.clear()
+                self._revisions.clear()
+            else:
+                self._index_cache.pop(file_id, None)
+                self._revisions.pop(file_id, None)
 
     def delete_file_slices(self, file_id: int) -> None:
         """Remove the binary slice archive for *file_id* and drop its index cache."""
-        self._index_cache.pop(file_id, None)
         self._file_path(file_id).unlink(missing_ok=True)
+        self.invalidate_file(file_id)
 
     def read_all_file_slices(self, file_id: int) -> dict[int, PeptideSlice]:
         """Read every PeptideSlice stored in *file_id*'s binary archive."""
@@ -248,7 +298,6 @@ class SliceStore:
             for pid, (offset, length) in index.items():
                 fh.seek(offset)
                 out[pid] = self._decode(fh, length, file_id, pid)
-        self._index_cache[file_id] = index
         return out
 
     @staticmethod
@@ -286,11 +335,25 @@ class SliceStore:
         return item
 
     def validate(self, file_id: int, required: set[int]) -> None:
+        self.validate_files({file_id: required})
+
+    def validate_files(self, expected: dict[int, set[int]]) -> None:
+        """Publish indexes only after all requested archives pass validation."""
+        with self._batch_lock:
+            results = _map_files(lambda fid: self._validate(fid, expected[fid]), list(expected))
+            with self._cache_lock:
+                self._clear_active()
+                for fid, (revision, index) in zip(expected, results):
+                    self._revisions[fid] = revision
+                    self._index_cache[fid] = index
+
+    def _validate(self, file_id: int, required: set[int]) -> tuple[_Revision, _Index]:
         path = self._file_path(file_id)
         if not path.is_file():
             raise SliceArchiveError(f"Missing HX-MS slice archive: {path}")
         try:
             with path.open("rb") as fh:
+                revision = _revision(os.fstat(fh.fileno()))
                 index = self._read_index(fh)
                 missing = required.difference(index)
                 if missing:
@@ -298,7 +361,9 @@ class SliceStore:
                 fh.seek(len(_MAGIC_START))
                 for pid, (_, size) in index.items():
                     self._decode(fh, size, file_id, pid)
-            self._index_cache[file_id] = index
+            if _revision(path.stat()) != revision:
+                raise ValueError("Archive changed during validation.")
+            return revision, index
         except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
             raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
 
@@ -306,15 +371,35 @@ class SliceStore:
         """O(1) seek-and-read of a single (file_id, peptide_id) slice."""
         path = self._file_path(file_id)
         try:
+            with self._cache_lock:
+                active = self._active
+                cached = active.get(file_id) if self._active_peptide == peptide_id else None
+                version = self._revisions.get(file_id)
+                previous = self._index_cache.get(file_id)
+            if cached is not None and _revision(path.stat()) == version:
+                return cached
             with path.open("rb") as fh:
-                if file_id not in self._index_cache:
-                    self._index_cache[file_id] = self._read_index(fh)
-                loc = self._index_cache[file_id].get(peptide_id)
-                if loc is None:
-                    return None
-                offset, length = loc
-                fh.seek(offset)
-                return self._decode(fh, length, file_id, peptide_id)
+                revision = _revision(os.fstat(fh.fileno()))
+                index = previous if previous is not None and version == revision else self._read_index(fh)
+                loc = index.get(peptide_id)
+                slc = None
+                if loc is not None:
+                    offset, length = loc
+                    fh.seek(offset)
+                    slc = self._decode(fh, length, file_id, peptide_id)
+            if _revision(path.stat()) != revision:
+                raise ValueError("Archive changed during read.")
+            with self._cache_lock:
+                # Late reads must not repopulate a replaced archive or a different selection.
+                if active is not self._active or self._index_cache.get(file_id) is not previous:
+                    return slc
+                if version is not None and version != revision:
+                    self._clear_active()
+                self._index_cache[file_id] = index
+                self._revisions[file_id] = revision
+                if slc is not None:
+                    self._retain(slc)
+            return slc
         except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
             raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
 
@@ -322,9 +407,10 @@ class SliceStore:
         self, peptide_id: int, file_ids: list[int]
     ) -> dict[int, PeptideSlice]:
         """Load one peptide's pre-extracted slices across all requested MS files."""
-        out: dict[int, PeptideSlice] = {}
-        for fid in file_ids:
-            slc = self.read_slice(fid, peptide_id)
-            if slc is not None:
-                out[fid] = slc
-        return out
+        with self._batch_lock:
+            with self._cache_lock:
+                if self._active_peptide != peptide_id:
+                    self._clear_active()
+                    self._active_peptide = peptide_id
+            slices = _map_files(lambda fid: self.read_slice(fid, peptide_id), file_ids)
+            return {fid: slc for fid, slc in zip(file_ids, slices) if slc is not None}

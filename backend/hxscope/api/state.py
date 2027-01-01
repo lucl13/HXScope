@@ -7,7 +7,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Optional
 
@@ -93,19 +93,20 @@ class ProjectSession:
                 f"Valid .hdxproj directory not found (missing project.sqlite): {p}"
             )
         owner = previous or self
-        claim = None
-        if os.environ.get("HXSCOPE_DESKTOP_SESSION") == "1":
-            claim = owner._claim if owner.project_dir == p else _claim(p)
-        with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
-            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"project_meta", "peptides", "ms_files", "measurements"} <= tables:
-                raise ValueError("Incomplete HX-MS database.")
-            expected = {fid: set() for (fid,) in db.execute("SELECT file_id FROM ms_files")}
-            for fid, pid in db.execute("SELECT file_id, peptide_id FROM measurements"):
-                expected.setdefault(fid, set()).add(pid)
-        store = SliceStore(p)
-        for fid, peptides in expected.items():
-            store.validate(fid, peptides)
+        with ExitStack() as stack:
+            claim = None
+            if os.environ.get("HXSCOPE_DESKTOP_SESSION") == "1":
+                claim = owner._claim if owner.project_dir == p else stack.enter_context(_claim(p))
+            with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"project_meta", "peptides", "ms_files", "measurements"} <= tables:
+                    raise ValueError("Incomplete HX-MS database.")
+                expected = {fid: set() for (fid,) in db.execute("SELECT file_id FROM ms_files")}
+                for fid, pid in db.execute("SELECT file_id, peptide_id FROM measurements"):
+                    expected.setdefault(fid, set()).add(pid)
+            store = SliceStore(p)
+            store.validate_files(expected)
+            stack.pop_all()
         self._claim = claim
         self._project_dir = p
         self._slice_store = store
@@ -123,7 +124,4 @@ class ProjectSession:
     def invalidate_slice_cache(self, file_id: Optional[int] = None) -> None:
         if self._slice_store is None:
             return
-        if file_id is None:
-            self._slice_store._index_cache.clear()
-        else:
-            self._slice_store.invalidate_file(file_id)
+        self._slice_store.invalidate_file(file_id)

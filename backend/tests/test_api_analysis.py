@@ -292,3 +292,49 @@ def test_full_analysis_api_workflow(tmp_path: Path):
     assert pfd["file_id"] == fid_fd
     assert "updated_measurements" in pfd
     assert str(fid_100s) in pfd["updated_measurements"]
+
+
+def test_active_peptide_reuses_only_pre_mask_data(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from hxscope.core import xic
+
+    project = tmp_path / "warm.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    store = app.state.session.slice_store
+    with TestClient(app) as client, TestClient(app) as editor:
+        peptides = client.get("/api/project").json()["peptides"]
+        path = f"/api/peptides/{peptides[0]['peptide_id']}"
+        initial = client.get(path)
+        row = next(r for r in initial.json()["rows"] if r["file"]["role"] == "deuterated")
+        evaluate = f"{path}/files/{row['file']['file_id']}/evaluate"
+        m = row["measurement"]
+        payload = {
+            "rt_start_min": m["rt_start_min"],
+            "rt_end_min": m["rt_end_min"],
+            "fit_mode": m["fit_mode"],
+            "masked_channels": [0],
+            "fast_patch": True,
+        }
+        decode = Mock(wraps=store._decode)
+        integrate = Mock(wraps=xic.sum_slice_in_rt_window)
+        monkeypatch.setattr(store, "_decode", decode)
+        monkeypatch.setattr(xic, "sum_slice_in_rt_window", integrate)
+        preview = client.post(evaluate, json={**payload, "commit": False}).json()
+        assert preview["measurement"]["masked_channels"] == [0]
+        assert client.get(path).content == initial.content
+        saved = editor.post(evaluate, json=payload).json()
+        assert saved["measurement"] == preview["measurement"]
+        updated = client.get(path).content
+        assert updated != initial.content
+        assert editor.post("/api/project/history/undo").is_success
+        assert client.get(path).content == initial.content
+        assert editor.post("/api/project/history/redo").is_success
+        assert client.get(path).content == updated
+        decode.assert_not_called()
+        integrate.assert_not_called()
+
+        app.state.session.invalidate_slice_cache()
+        assert client.get(path).content == updated
+        assert decode.called and integrate.called

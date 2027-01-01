@@ -15,6 +15,7 @@ from hxscope.core.scoring import assign_confidence, compute_aliasing_ratio, rt_i
 from hxscope.core.uptake import compute_raw_uptake
 from hxscope.core.xic import (
     PeptideSlice,
+    WindowIntegralCache,
     estimate_xic_baseline_and_noise,
     find_xic_peaks,
     slice_xic_trace,
@@ -149,23 +150,14 @@ def analyze_deuterated_peptide(
         max_candidates=6,
     )
 
-    if not candidates:
-        center = expected_rt if expected_rt is not None else float(sub_rts[int(np.argmax(sub_xic))])
-        rt_s = max(float(rts[0]), center - 0.5 * ref_width)
-        rt_e = min(float(rts[-1]), center + 0.5 * ref_width)
-        ch_sum, _, _ = sum_slice_in_rt_window(
-            slc, rt_s, rt_e, target=target, is_reference=False
-        )
-        auto_masked = detect_isolated_interference_channels(
-            ch_sum, p0, target.max_exchangeable, is_reference=False
-        )
+    def evaluate_candidate(rt_s: float, rt_e: float) -> tuple[MeasurementResult, EnvelopeFitResult]:
         return evaluate_window_override(
             target=target,
             slc=slc,
             rt_start_min=rt_s,
             rt_end_min=rt_e,
             fit_mode=config.default_fit_mode,
-            masked_channels=auto_masked,
+            masked_channels=None,
             ref_result=ref_result,
             expected_rt_min=expected_rt,
             config=config,
@@ -173,6 +165,12 @@ def analyze_deuterated_peptide(
             is_reference=False,
             is_manual=False,
         )
+
+    if not candidates:
+        center = expected_rt if expected_rt is not None else float(sub_rts[int(np.argmax(sub_xic))])
+        rt_s = max(float(rts[0]), center - 0.5 * ref_width)
+        rt_e = min(float(rts[-1]), center + 0.5 * ref_width)
+        return evaluate_candidate(rt_s, rt_e)
 
     # Pick best candidate using RT proximity + envelope fit quality + SNR
     best_score = -float("inf")
@@ -180,26 +178,7 @@ def analyze_deuterated_peptide(
     max_area = max((c.area for c in candidates), default=1.0)
 
     for cand in candidates:
-        ch_cand, _, _ = sum_slice_in_rt_window(
-            slc, cand.rt_start_min, cand.rt_end_min, target=target, is_reference=False
-        )
-        auto_masked = detect_isolated_interference_channels(
-            ch_cand, p0, target.max_exchangeable, is_reference=False
-        )
-        res, fit = evaluate_window_override(
-            target=target,
-            slc=slc,
-            rt_start_min=cand.rt_start_min,
-            rt_end_min=cand.rt_end_min,
-            fit_mode=config.default_fit_mode,
-            masked_channels=auto_masked,
-            ref_result=ref_result,
-            expected_rt_min=expected_rt,
-            config=config,
-            fd_centroid_mz=fd_centroid_mz,
-            is_reference=False,
-            is_manual=False,
-        )
+        res, fit = evaluate_candidate(cand.rt_start_min, cand.rt_end_min)
         rt_pen = 0.0
         if expected_rt is not None:
             rt_pen = 0.35 * min(
@@ -246,22 +225,29 @@ def evaluate_window_override(
     rt_start_min: float,
     rt_end_min: float,
     fit_mode: FitMode,
-    masked_channels: list[int],
+    masked_channels: Optional[list[int]],
     ref_result: Optional[MeasurementResult],
     expected_rt_min: Optional[float],
     config: AnalysisConfig,
     fd_centroid_mz: Optional[float] = None,
     is_reference: bool = False,
     is_manual: bool = True,
+    *,
+    integral_cache: Optional[WindowIntegralCache] = None,
 ) -> tuple[MeasurementResult, EnvelopeFitResult]:
-    """Recompute envelope fit, centroid, uptake, and QC for any user-selected RT window."""
+    """Evaluate one RT window. None selects automatic masking, while [] keeps all channels."""
     lo = min(rt_start_min, rt_end_min)
     hi = max(rt_start_min, rt_end_min)
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
 
-    ch_sum, al_sum, _ = sum_slice_in_rt_window(
+    integrate = integral_cache if integral_cache is not None else sum_slice_in_rt_window
+    ch_sum, al_sum, _ = integrate(
         slc, lo, hi, target=target, is_reference=is_reference
     )
+    if masked_channels is None:
+        masked_channels = detect_isolated_interference_channels(
+            ch_sum, p0, target.max_exchangeable, is_reference=is_reference
+        )
     if is_reference:
         fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0, masked_channels=masked_channels)
     else:

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Optional
+from weakref import ReferenceType, ref
 
 import numpy as np
 
@@ -620,6 +623,54 @@ def extend_peptide_slice_rt(
     }
 
 
+def _window_scans(rts: np.ndarray, start: float, end: float) -> np.ndarray:
+    return (rts >= min(start, end)) & (rts <= max(start, end))
+
+
+class WindowIntegralCache:
+    """Reuse pre-mask integrals for identical scans of an immutable slice."""
+
+    def __init__(self, max_entries: int = 128) -> None:
+        self._limit = max_entries
+        self._lock = Lock()
+        self._entries: OrderedDict[
+            tuple, tuple[ReferenceType[PeptideSlice], tuple[np.ndarray, np.ndarray, int]]
+        ] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            # In-flight computations must not refill a cleared cache.
+            self._entries = OrderedDict()
+
+    def __call__(
+        self,
+        slc: PeptideSlice,
+        rt_start: float,
+        rt_end: float,
+        target: Optional[PeptideTarget] = None,
+        is_reference: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        chemistry = (target.max_exchangeable, tuple(target.natural_envelope)) if target else None
+        scans = np.packbits(_window_scans(slc.scan_rts, rt_start, rt_end)).tobytes()
+        key = (id(slc), is_reference, chemistry, scans)
+        with self._lock:
+            entries = self._entries
+            hit = entries.get(key)
+            if hit is not None and hit[0]() is slc:
+                entries.move_to_end(key)
+                return hit[1]
+
+        result = sum_slice_in_rt_window(slc, rt_start, rt_end, target, is_reference)
+        result[0].setflags(write=False)
+        result[1].setflags(write=False)
+        with self._lock:
+            if entries is self._entries:
+                entries[key] = (ref(slc), result)
+                if len(entries) > self._limit:
+                    entries.popitem(last=False)
+        return result
+
+
 def sum_slice_in_rt_window(
     slc: PeptideSlice,
     rt_start: float,
@@ -640,9 +691,7 @@ def sum_slice_in_rt_window(
             np.zeros(slc.aliasing_intensities.shape[1], dtype=np.float64),
             0,
         )
-    lo = min(rt_start, rt_end)
-    hi = max(rt_start, rt_end)
-    mask = (slc.scan_rts >= lo) & (slc.scan_rts <= hi)
+    mask = _window_scans(slc.scan_rts, rt_start, rt_end)
     n_scans = int(mask.sum())
     if n_scans == 0:
         return (

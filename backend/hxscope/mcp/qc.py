@@ -8,7 +8,7 @@ import numpy as np
 from pydantic import Field
 
 from hxscope.core.deuterated import evaluate_window_override
-from hxscope.core.xic import find_xic_peaks, slice_xic_trace
+from hxscope.core.xic import WindowIntegralCache, find_xic_peaks, slice_xic_trace
 from hxscope.mcp.workflow import Arguments
 from hxscope.models import FitMode
 from hxscope.storage.history import version
@@ -171,6 +171,8 @@ def evaluate(session, params, progress):
                                       rt_end_min=min(float(slc.scan_rts[-1]), center+half)))
         windows = windows[:params.max_candidates-1]
 
+    integral_cache = WindowIntegralCache()
+
     def score(w):
         progress.check(store)
         lo, hi = w.rt_start_min, w.rt_end_min
@@ -179,7 +181,8 @@ def evaluate(session, params, progress):
             raise ValueError("Invalid RT or mask index")
         n = int(np.count_nonzero((slc.scan_rts >= lo) & (slc.scan_rts <= hi)))
         m, fit = evaluate_window_override(target, slc, lo, hi, w.fit_mode or cur.fit_mode, mask,
-                                          ref, expected, cfg, fd, f.role == "reference")
+                                          ref, expected, cfg, fd, f.role == "reference",
+                                          integral_cache=integral_cache)
         if f.role == "deuterated" and fd_mean and m.uptake_da is not None:
             m.uptake_pct = 100 * m.uptake_da / fd_mean
         diag = diagnostics(fit, m.masked_channels)

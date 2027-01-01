@@ -43,10 +43,10 @@ from hxscope.pipeline import (
 )
 from hxscope.core.xic import (
     PeptideSlice,
+    WindowIntegralCache,
     extend_peptide_slice_rt,
     slice_xic_trace,
     sum_raw_spectrum_in_rt_window,
-    sum_slice_in_rt_window,
 )
 from hxscope.models import (
     AnalysisConfig,
@@ -341,10 +341,13 @@ def _resolve_target_coords(
 
 
 def _normalized_t0_from_slice(
-    target: PeptideTarget, slc: Optional[PeptideSlice], ref_m: Optional[MeasurementResult]
+    target: PeptideTarget,
+    slc: Optional[PeptideSlice],
+    ref_m: Optional[MeasurementResult],
+    integral_cache: WindowIntegralCache,
 ) -> np.ndarray:
     if slc is not None and ref_m is not None and len(slc.isotope_mzs) > 0:
-        ch_sum, _, _ = sum_slice_in_rt_window(
+        ch_sum, _, _ = integral_cache(
             slc, ref_m.rt_start_min, ref_m.rt_end_min, target=target, is_reference=True
         )
         obs = np.maximum(np.asarray(ch_sum, dtype=np.float64), 0.0)
@@ -364,6 +367,7 @@ def _envelope_payload(
     slc: Optional[PeptideSlice],
     meas: MeasurementResult,
     is_reference: bool,
+    integral_cache: WindowIntegralCache,
     include_raw_spectrum: bool = True,
     pfnet_result: Optional[dict] = None,
     protein_sequence: str = "",
@@ -396,7 +400,7 @@ def _envelope_payload(
         fit = precomputed_fit
         ch_sum = np.asarray(fit.observed_intensities, dtype=np.float64)
     else:
-        ch_sum, _, _ = sum_slice_in_rt_window(
+        ch_sum, _, _ = integral_cache(
             slc, meas.rt_start_min, meas.rt_end_min, target=target, is_reference=is_reference
         )
         if is_reference and meas.fit_mode != "centroid":
@@ -501,9 +505,10 @@ def _build_peptide_detail(
     for f in present_files:
         if f.role == "reference":
             ref_xic_cache[f.file_id] = _xic_for_slice(target, slices.get(f.file_id), is_reference=True)
-            ref_t0_cache[f.file_id] = _normalized_t0_from_slice(
-                target, slices.get(f.file_id), meas_by_fid.get(f.file_id)
-            )
+            if pfnet_result and pfnet_result.get("log_kex"):
+                ref_t0_cache[f.file_id] = _normalized_t0_from_slice(
+                    target, slices.get(f.file_id), meas_by_fid.get(f.file_id), slice_store.integral_cache
+                )
 
     def _compute_group_rt_range(group_files: list[MSFileSpec]) -> tuple[list[float], float]:
         anchor_rts: list[float] = []
@@ -598,7 +603,9 @@ def _build_peptide_detail(
             ref_centroid_mz = m.observed_centroid_mz
             ref_apex_rt = m.apex_rt_min
 
-        xic_rts, xic_int = _xic_for_slice(target, slc, is_reference=is_ref)
+        xic_rts, xic_int = (
+            ref_xic_cache[f.file_id] if is_ref else _xic_for_slice(target, slc, is_reference=False)
+        )
         ref_m = refs.get(f.reference_group)
         ref_file = files_by_id[ref_m.file_id] if ref_m else None
         ref_rts, ref_int = (
@@ -622,6 +629,7 @@ def _build_peptide_detail(
             slc,
             m,
             is_reference=is_ref,
+            integral_cache=slice_store.integral_cache,
             include_raw_spectrum=True,
             pfnet_result=pfnet_result if isinstance(pfnet_result, dict) else None,
             protein_sequence=protein_seq,
@@ -1204,6 +1212,7 @@ def build_analysis_router() -> APIRouter:
                 for target in db.list_peptides():
                     _recompute_uptake(db, target, files, cfg, affected)
 
+        session.invalidate_slice_cache()
         return get_project(request)
 
     @router.put("/project/colors")
@@ -1670,6 +1679,7 @@ def build_analysis_router() -> APIRouter:
                 fd_centroid_mz=fd_cent,
                 is_reference=is_ref,
                 is_manual=True,
+                integral_cache=slice_store.integral_cache,
             )
             if payload.confidence_override is not None:
                 new_m.confidence = payload.confidence_override
@@ -1719,7 +1729,8 @@ def build_analysis_router() -> APIRouter:
                     protein_seq = str(db.get_meta("protein_sequence") or "")
                     t0_env = (
                         _normalized_t0_from_slice(
-                            target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
+                            target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m,
+                            slice_store.integral_cache,
                         )
                         if (
                             not is_ref
@@ -1735,6 +1746,7 @@ def build_analysis_router() -> APIRouter:
                         slc,
                         new_m,
                         is_reference=is_ref,
+                        integral_cache=slice_store.integral_cache,
                         include_raw_spectrum=False,
                         pfnet_result=pfnet_result,
                         protein_sequence=protein_seq,
@@ -1774,7 +1786,8 @@ def build_analysis_router() -> APIRouter:
             protein_seq = str(db.get_meta("protein_sequence") or "")
             t0_env = (
                 _normalized_t0_from_slice(
-                    target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m
+                    target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m,
+                    slice_store.integral_cache,
                 )
                 if (ref_file is not None and not is_ref and isinstance(pfnet_result, dict) and pfnet_result.get("log_kex"))
                 else None
@@ -1784,6 +1797,7 @@ def build_analysis_router() -> APIRouter:
                 slc,
                 new_m,
                 is_reference=is_ref,
+                integral_cache=slice_store.integral_cache,
                 include_raw_spectrum=False,
                 pfnet_result=pfnet_result if isinstance(pfnet_result, dict) else None,
                 protein_sequence=protein_seq,
@@ -1972,6 +1986,7 @@ def build_analysis_router() -> APIRouter:
                         fd_centroid_mz=fd_cent,
                         is_reference=(f.role == "reference"),
                         is_manual=True,
+                        integral_cache=slice_store.integral_cache,
                     )
                     if cur_m.confidence == "excluded":
                         new_m.confidence = "excluded"

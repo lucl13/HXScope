@@ -16,6 +16,7 @@ mass spectrometry workflow:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Optional
 
 import numpy as np
@@ -101,26 +102,25 @@ def extract_scan_local_profiles(
     lo = np.searchsorted(mz, centers - half_tol, side="left")
     hi = np.searchsorted(mz, centers + half_tol, side="right")
 
-    n_core = float(np.sum(_CORE_XIC_MASK))
-    for k in range(k_len):
+    occupied = np.flatnonzero(hi > lo)
+    if not occupied.size:
+        return profiles, xic_vals
+
+    for k in occupied:
         i0 = int(lo[k])
         i1 = int(hi[k])
-        if i1 <= i0:
-            continue
         ck = float(centers[k])
         d_ppm = (mz[i0:i1] - ck) / ck * 1e6
         seg_y = intensity[i0:i1].astype(np.float64, copy=False)
-        prof = resample_local_profile_gap_aware(
+        profiles[k] = resample_local_profile_gap_aware(
             d_ppm, seg_y, grid_ppm=PROFILE_GRID_PPM, max_gap_ppm=max_gap_ppm
         )
-        profiles[k] = prof
 
-        # Fast flank-subtracted core intensity for high-SNR XIC chromatogram construction
-        flank_vals = prof[_FLANK_XIC_MASK]
-        bg = float(np.percentile(flank_vals, 25)) if len(flank_vals) >= 4 else 0.0
-        core_sum = float(np.sum(prof[_CORE_XIC_MASK], dtype=np.float64))
-        xic_vals[k] = float(max(0.0, core_sum - n_core * bg))
-
+    # Match the per-channel summation order and float64 baseline subtraction.
+    core = np.ascontiguousarray(profiles[:, _CORE_XIC_MASK])
+    core_sum = core.sum(axis=1, dtype=np.float64)
+    bg = np.percentile(profiles[:, _FLANK_XIC_MASK], 25, axis=1).astype(np.float64)
+    np.fmax(core_sum - core.shape[1] * bg, 0.0, out=xic_vals)
     return profiles, xic_vals
 
 
@@ -157,24 +157,55 @@ def expected_c13_mass_defect_ppm(
     return float(delta_da / ch_mz * 1e6)
 
 
+def _masked_rows(
+    profiles: np.ndarray, mask: np.ndarray
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    # Equal lengths preserve NumPy's interpolation and tie handling without padding.
+    widths = mask.sum(axis=1)
+    for width in np.unique(widths):
+        rows = np.flatnonzero(widths == width)
+        yield rows, profiles[rows][mask[rows]].reshape(len(rows), width)
+
+
+def _flank_percentiles(profiles: np.ndarray, flank: np.ndarray, q: int) -> np.ndarray:
+    values = np.zeros(len(profiles), dtype=np.float64)
+    for rows, data in _masked_rows(profiles, flank):
+        if data.shape[1] >= 4:
+            values[rows] = np.percentile(data, q, axis=1)
+    return values
+
+
+def _flank_background(profiles: np.ndarray, flank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    q50 = _flank_percentiles(profiles, flank, 50)
+    low = flank & (profiles <= q50[:, None])
+    bg = np.empty(len(profiles), dtype=np.float64)
+    mad = np.empty_like(bg)
+    for rows, data in _masked_rows(profiles, low):
+        bg[rows] = np.median(data, axis=1)
+        mad[rows] = np.median(np.abs(data - bg[rows, None]), axis=1)
+    return bg, mad
+
+
 def _estimate_channel_fwhm_and_center(
     profile: np.ndarray,
     grid_ppm: np.ndarray = PROFILE_GRID_PPM,
     step_ppm: float = PROFILE_GRID_STEP_PPM,
+    *,
+    peak_and_bg: Optional[tuple[int, float]] = None,
 ) -> tuple[Optional[float], Optional[float]]:
     """Measure empirical peak center (ppm) and FWHM (ppm) on a clean high-SNR channel."""
     if len(profile) == 0 or float(profile.max()) <= 0.0:
         return None, None
 
-    core_idx = np.where(np.abs(grid_ppm) <= 32.0)[0]
-    if len(core_idx) == 0:
-        return None, None
-    p_idx = int(core_idx[int(np.argmax(profile[core_idx]))])
-    peak_ppm = float(grid_ppm[p_idx])
-
-    flank = np.abs(grid_ppm - peak_ppm) >= 20.0
-    fl_v = profile[flank]
-    bg = float(np.percentile(fl_v, 25)) if len(fl_v) >= 4 else 0.0
+    if peak_and_bg is None:
+        core_idx = np.where(np.abs(grid_ppm) <= 32.0)[0]
+        if len(core_idx) == 0:
+            return None, None
+        p_idx = int(core_idx[int(np.argmax(profile[core_idx]))])
+        fl_v = profile[np.abs(grid_ppm - grid_ppm[p_idx]) >= 20.0]
+        bg = float(np.percentile(fl_v, 25)) if len(fl_v) >= 4 else 0.0
+    else:
+        p_idx, bg = peak_and_bg
     net = np.maximum(0.0, profile - bg)
     h = float(net[p_idx])
     if h < max(bg * 5.0, float(profile.max()) * 0.15, 100.0):
@@ -224,6 +255,8 @@ def deconvolve_single_channel_profile(
     snr_thresh: float = 2.5,
     grid_ppm: np.ndarray = PROFILE_GRID_PPM,
     step_ppm: float = PROFILE_GRID_STEP_PPM,
+    *,
+    flank_stats: Optional[tuple[np.ndarray, float, float]] = None,
 ) -> tuple[float, float, float]:
     """Perform baseline estimation and multi-Gaussian NNLS peak deconvolution on one channel.
 
@@ -242,14 +275,17 @@ def deconvolve_single_channel_profile(
         return 0.0, expected_offset_ppm, 0.0
 
     # Robust outer-flank baseline & noise (lower half of outer flanks resists flank interferents)
-    dist_exp = np.abs(grid_ppm - expected_offset_ppm)
-    flank = dist_exp >= 20.0
-    fl_v = prof[flank]
-    if len(fl_v) >= 4:
-        q50 = float(np.percentile(fl_v, 50))
-        low_fl = fl_v[fl_v <= q50]
-        bg_est = float(np.median(low_fl))
-        mad = float(np.median(np.abs(low_fl - bg_est)))
+    if flank_stats is None:
+        flank = np.abs(grid_ppm - expected_offset_ppm) >= 20.0
+        fl_v = prof[flank]
+        if len(fl_v) >= 4:
+            q50 = float(np.percentile(fl_v, 50))
+            low_fl = fl_v[fl_v <= q50]
+            bg_est = float(np.median(low_fl))
+            mad = float(np.median(np.abs(low_fl - bg_est)))
+            flank_stats = flank, bg_est, mad
+    if flank_stats is not None:
+        flank, bg_est, mad = flank_stats
         noise_sigma = max(1.4826 * mad, bg_est * 0.08, p_max * 1e-4, 1e-6)
     else:
         bg_est = float(np.percentile(prof, 10))
@@ -417,10 +453,16 @@ def deconvolve_profile_envelope(
     per-channel multi-Gaussian NNLS peak deconvolution.
     """
     k_len = summed_profiles.shape[0]
-    if k_len == 0:
-        return np.zeros(0, dtype=np.float64), {"zero_ppm": 0.0, "fwhm_ppm": default_fwhm_ppm}
+    if not summed_profiles.size or float(summed_profiles.max()) <= 0.0:
+        return np.zeros(k_len, dtype=np.float64), {"zero_ppm": 0.0, "fwhm_ppm": default_fwhm_ppm}
 
     mono_mz = float(isotope_mzs[0]) if len(isotope_mzs) > 0 else 0.0
+    defects = [
+        expected_c13_mass_defect_ppm(
+            k, max_exchangeable, natural_p0, mono_mz, charge, is_reference=is_reference
+        )
+        for k in range(k_len)
+    ]
 
     # Stage 1: Self-calibrate peptide mass-axis zero offset (after 13C defect) and empirical FWHM.
     # Restrict calibration voting to physically plausible peptide channels so unreachable high-m/z
@@ -437,13 +479,17 @@ def deconvolve_profile_envelope(
     cal_fwhms: list[float] = []
     cal_weights: list[float] = []
 
+    cal_profiles = summed_profiles[: max_cal_k + 1]
+    core = np.flatnonzero(np.abs(PROFILE_GRID_PPM) <= 32.0)
+    peaks = core[np.argmax(cal_profiles[:, core], axis=1)]
+    cal_flank = np.abs(PROFILE_GRID_PPM - PROFILE_GRID_PPM[peaks, None]) >= 20.0
+    cal_bg = _flank_percentiles(cal_profiles, cal_flank, 25)
     for k in range(max_cal_k + 1):
-        c, fw = _estimate_channel_fwhm_and_center(summed_profiles[k])
+        c, fw = _estimate_channel_fwhm_and_center(
+            summed_profiles[k], peak_and_bg=(int(peaks[k]), float(cal_bg[k]))
+        )
         if c is not None and fw is not None:
-            defect_k = expected_c13_mass_defect_ppm(
-                k, max_exchangeable, natural_p0, mono_mz, charge, is_reference=is_reference
-            )
-            c_corr = c - defect_k
+            c_corr = c - defects[k]
             if abs(c_corr) <= 32.0:
                 cal_ks.append(k)
                 cal_offsets.append(c_corr)
@@ -543,15 +589,16 @@ def deconvolve_profile_envelope(
 
     # Stage 2: Multi-Gaussian NNLS peak deconvolution per isotope channel
     out = np.zeros(k_len, dtype=np.float64)
-    for k in range(k_len):
-        exp_k = pep_zero_ppm + expected_c13_mass_defect_ppm(
-            k, max_exchangeable, natural_p0, mono_mz, charge, is_reference=is_reference
-        )
+    offsets = [pep_zero_ppm + defect for defect in defects]
+    flanks = np.abs(PROFILE_GRID_PPM - np.asarray(offsets)[:, None]) >= 20.0
+    bg, mad = _flank_background(np.asarray(summed_profiles, dtype=np.float64), flanks)
+    for k, exp_k in enumerate(offsets):
         area, _, _ = deconvolve_single_channel_profile(
             summed_profiles[k],
             expected_offset_ppm=exp_k,
             sigma_ppm=sigma_ppm,
             tol_ppm=tol_ppm,
+            flank_stats=(flanks[k], float(bg[k]), float(mad[k])),
         )
         out[k] = area
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from hxscope.core import deuterated
 from hxscope.core.chemistry import isotope_channel_mzs, max_exchangeable_amides, monoisotopic_mz
 from hxscope.core.isotopes import natural_isotope_distribution
 from hxscope.core.peak_picking import (
@@ -18,8 +20,8 @@ from hxscope.core.peak_picking import (
     extract_scan_local_profiles,
     resample_local_profile_gap_aware,
 )
-from hxscope.core.xic import PeptideSlice, sum_slice_in_rt_window, trim_slice_to_rt_window
-from hxscope.models import PeptideTarget
+from hxscope.core.xic import PeptideSlice, XicPeakCandidate, sum_slice_in_rt_window, trim_slice_to_rt_window
+from hxscope.models import AnalysisConfig, PeptideTarget
 from hxscope.storage.slice_store import SliceStore
 
 
@@ -40,6 +42,85 @@ def test_gap_aware_resampling_eliminates_tof_comb_and_preserves_gaps():
     # Zero-suppressed gap at +24..+28 ppm must stay strictly 0.0
     gap_bins = prof[(PROFILE_GRID_PPM >= 22.0) & (PROFILE_GRID_PPM <= 30.0)]
     assert float(gap_bins.max()) == 0.0
+
+
+@pytest.mark.parametrize("max_gap_ppm", [6.0, 12.0])
+def test_batched_xic_matches_per_channel_extraction(max_gap_ppm):
+    centers = np.arange(600.0, 605.0)
+    ppm = np.arange(-44.0, 45.0, 4.0)
+    offsets = [ppm, np.array([1.0]), np.array([]), ppm[abs(ppm) > 4], ppm]
+    rng = np.random.default_rng(4354)
+    mz = np.concatenate([c * (1 + d * 1e-6) for c, d in zip(centers, offsets)])
+    intensity = np.concatenate([
+        1e6 + rng.uniform(0, 10, len(ppm)),
+        [42.0],
+        np.full(len(offsets[3]), 50.0),
+        np.where(abs(ppm) <= 8, 0.0, 100.0),
+    ])
+    profiles, xic = extract_scan_local_profiles(mz, intensity, centers, max_gap_ppm)
+
+    core = np.abs(PROFILE_GRID_PPM) <= 8
+    flank = (np.abs(PROFILE_GRID_PPM) >= 20) & (np.abs(PROFILE_GRID_PPM) <= 38)
+    expected = np.zeros_like(profiles)
+    expected_xic = np.zeros_like(xic)
+    for k, center in enumerate(centers):
+        local = np.abs(mz - center) <= center * 46e-6
+        d_ppm = (mz[local] - center) / center * 1e6
+        prof = resample_local_profile_gap_aware(d_ppm, intensity[local], max_gap_ppm=max_gap_ppm)
+        expected[k] = prof
+        bg = float(np.percentile(prof[flank], 25))
+        area = float(np.sum(prof[core], dtype=np.float64))
+        expected_xic[k] = max(0.0, area - int(core.sum()) * bg)
+
+    assert profiles.dtype == xic.dtype == np.float32
+    np.testing.assert_array_equal(profiles, expected)
+    np.testing.assert_array_equal(xic, expected_xic)
+
+
+def test_xic_without_matching_channels_is_zero():
+    profiles, xic = extract_scan_local_profiles(
+        np.array([500.0]), np.array([100.0]), np.array([600.0, 601.0])
+    )
+    np.testing.assert_array_equal(profiles, np.zeros((2, PROFILE_GRID_LEN), dtype=np.float32))
+    np.testing.assert_array_equal(xic, np.zeros(2, dtype=np.float32))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_automatic_mask_and_fit_integrate_each_window_once(monkeypatch, fallback):
+    target = PeptideTarget(
+        peptide_id=1, sequence="TQVHVDGVTYT", charge=2, input_rt_min=5.0,
+        natural_envelope=[0.8, 0.2], natural_centroid_mz=600.1, max_exchangeable=9,
+    )
+    rts = np.linspace(4.8, 5.6, 9, dtype=np.float32)
+    envelope = np.array([10, 60, 100, 65, 24, 5, 0, 0, 0, 75], dtype=np.float32)
+    trace = np.array([0, 1, 2, 1, 0, 0, 1, 0, 0], dtype=np.float32)
+    slc = PeptideSlice(
+        peptide_id=1, file_id=1, charge=2, isotope_mzs=600.0 + np.arange(10) * 0.5,
+        scan_rts=rts, channel_intensities=trace[:, None] * envelope,
+        aliasing_intensities=trace[:, None], raw_offsets=np.zeros(10, dtype=np.int32),
+        raw_mz=np.empty(0, dtype=np.float32), raw_intensity=np.empty(0, dtype=np.float32),
+    )
+    candidates = [] if fallback else [
+        XicPeakCandidate(4.875, 5.125, 5.0, 2.0, 4.0, 10.0),
+        XicPeakCandidate(5.3, 5.5, 5.4, 1.0, 1.0, 5.0),
+    ]
+    monkeypatch.setattr(deuterated, "find_xic_peaks", Mock(return_value=candidates))
+    integrate = Mock(wraps=sum_slice_in_rt_window)
+    monkeypatch.setattr(deuterated, "sum_slice_in_rt_window", integrate)
+    config = AnalysisConfig()
+    result = deuterated.analyze_deuterated_peptide(target, slc, None, 0.0, config)
+    windows = [(4.875, 5.125)] if fallback else [(4.875, 5.125), (5.3, 5.5)]
+    assert [call.args[1:3] for call in integrate.call_args_list] == windows
+    assert result[0].masked_channels == [9]
+    assert result[0].aliasing_ratio == pytest.approx(1 / envelope.sum())
+    assert result == deuterated.evaluate_window_override(
+        target, slc, 4.875, 5.125, "unimodal", [9], None, 5.0, config, is_manual=False,
+    )
+    for mask in ([], [3]):
+        manual, fit = deuterated.evaluate_window_override(
+            target, slc, 4.875, 5.125, "unimodal", mask, None, 5.0, config,
+        )
+        assert manual.masked_channels == fit.masked_channels == mask
 
 
 def test_multi_gaussian_deconvolution_separates_overlapping_interferent():
