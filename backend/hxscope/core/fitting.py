@@ -8,6 +8,7 @@ import numpy as np
 from scipy.optimize import minimize, minimize_scalar, nnls
 from scipy.special import gammaln
 
+from hxscope.core import native
 from hxscope.models import EnvelopeFitResult, FitMode
 
 
@@ -161,9 +162,10 @@ def _fit_unimodal_binomial(
     if float(y_act.sum()) <= 1e-12:
         return np.zeros(k_len, dtype=np.float64), 0.0
 
-    def eval_pr(p: float, rho: float = 0.0) -> tuple[float, np.ndarray]:
-        deut = _beta_binomial_pmf(max_exchangeable, p, rho)
-        basis = _convolve_template(natural_p0, deut, k_len)
+    def eval_pr(p: float, rho: float = 0.0, basis=None) -> tuple[float, np.ndarray]:
+        if basis is None:
+            deut = _beta_binomial_pmf(max_exchangeable, p, rho)
+            basis = _convolve_template(natural_p0, deut, k_len)
         b_act = basis[active]
         denom = float(np.dot(b_act, b_act))
         if denom <= 1e-12:
@@ -176,6 +178,10 @@ def _fit_unimodal_binomial(
     if max_exchangeable <= 0:
         _, pred = eval_pr(0.0, 0.0)
         return pred, 0.0
+
+    result = native.fit(obs, natural_p0, max_exchangeable, active, eval_pr)
+    if result is not None:
+        return result
 
     # Stage 1: Exact Binomial (rho = 0) coarse grid + Brent polish
     grid = np.linspace(0.0, 1.0, 21)

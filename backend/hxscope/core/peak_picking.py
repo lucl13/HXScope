@@ -22,6 +22,7 @@ from typing import Optional
 import numpy as np
 from scipy.optimize import nnls
 
+from hxscope.core import native
 from hxscope.core.chemistry import DEUTERIUM_SHIFT
 from hxscope.core.isotopes import C13_SHIFT
 
@@ -455,6 +456,13 @@ def deconvolve_profile_envelope(
     k_len = summed_profiles.shape[0]
     if not summed_profiles.size or float(summed_profiles.max()) <= 0.0:
         return np.zeros(k_len, dtype=np.float64), {"zero_ppm": 0.0, "fwhm_ppm": default_fwhm_ppm}
+
+    result = native.deconvolve(
+        summed_profiles, isotope_mzs, charge, max_exchangeable, natural_p0,
+        is_reference, default_fwhm_ppm,
+    )
+    if result is not None:
+        return result
 
     mono_mz = float(isotope_mzs[0]) if len(isotope_mzs) > 0 else 0.0
     defects = [

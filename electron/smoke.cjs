@@ -109,6 +109,7 @@ async function smoke() {
     if (process.env.HXSCOPE_CHECK_SSH) {
       await page.evaluate(() => window.hxscope.disconnect());
       await page.getByText('Connect to Host…', { exact: true }).click();
+      const remoteLive = page.waitForResponse(r => r.url().endsWith('/api/mcp/live') && r.ok(), { timeout: 300000 });
       await page.getByText(process.env.HXSCOPE_CHECK_SSH, { exact: true }).click();
       const openBtn = page.getByText('Open Project', { exact: true });
       const errBanner = page.locator('.connection-panel .error-banner');
@@ -122,6 +123,9 @@ async function smoke() {
       await openBtn.click();
       await page.getByText('RemoteDemo.hdxproj', { exact: true }).first().dblclick();
       await peptides.first().waitFor();
+      const url = (await remoteLive).url().replace(/mcp\/live$/, 'health');
+      const health = await page.evaluate(async u => (await fetch(u)).json(), url);
+      assert.deepEqual(health.native, { deconvolution: true, unimodal: true });
       console.log('Automatic SSH setup, remote browsing and project open passed.');
     }
   } finally {

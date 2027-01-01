@@ -42,10 +42,19 @@ def test_batched_profile_statistics_match_scalar_channels(monkeypatch, dtype, dr
 
     monkeypatch.setattr(pk, "_estimate_channel_fwhm_and_center", check_calibration)
     monkeypatch.setattr(pk, "deconvolve_single_channel_profile", check_deconvolution)
-    pk.deconvolve_profile_envelope(
-        profiles, 310 + np.arange(len(profiles)) * 0.5, charge=2, max_exchangeable=8,
-        natural_p0=np.array([0.6, 0.3, 0.1]), is_reference=reference,
-    )
+
+    def run():
+        return pk.deconvolve_profile_envelope(
+            profiles, 310 + np.arange(len(profiles)) * 0.5, charge=2, max_exchangeable=8,
+            natural_p0=np.array([0.6, 0.3, 0.1]), is_reference=reference,
+        )
+
+    actual = run()
+    checked.clear()
+    monkeypatch.setattr(pk.native, "library", lambda: None)
+    expected = run()
+    np.testing.assert_array_equal(actual[0], expected[0])
+    assert actual[1] == expected[1]
     assert checked.count("calibration") == (4 if reference else 12)
     assert checked.count("deconvolution") == len(profiles)
 

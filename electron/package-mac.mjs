@@ -1,3 +1,4 @@
+import { stageNative } from './stage-native.mjs';
 import { packager } from '@electron/packager';
 import { Resvg } from '@resvg/resvg-js';
 import { execFileSync } from 'node:child_process';
@@ -38,8 +39,9 @@ const packages = stage + '/python/lib/python3.12/site-packages';
 run('uv', 'pip', 'install', '--python', python, '--target', packages, '--only-binary=:all:', '--link-mode', 'copy',
   '-r', 'requirements-macos.txt');
 cpSync('../backend/hxscope', packages + '/hxscope', {
-  recursive: true, filter: path => !/__pycache__|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
+  recursive: true, filter: path => !/__pycache__|_native|_frontend_dist|libbaf2sql_c\.so|baf2sql_c\.dll/.test(path),
 });
+stageNative(packages, 'darwin');
 cpSync('../.agents/skills/hxscope-auto-qc', packages + '/hxscope/_skills/hxscope-auto-qc', { recursive: true });
 // Keep startup bytecode and the analyzed demo inside the signed bundle.
 run(python, '-I', '-c', `

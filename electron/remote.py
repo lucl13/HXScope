@@ -1,5 +1,6 @@
 """Install and lease the private HXScope backend for an SSH session."""
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -19,9 +20,15 @@ app_dir = root / "bin" / manifest["version"]
 runtime = Path(sys.executable).parent.parent
 
 
+def source(path, name):
+    if name.startswith("hxscope/_native/"):
+        return base64.b64encode((path / name).read_bytes()).decode("ascii")
+    return (path / name).read_text(encoding="utf-8")
+
+
 def valid(path):
     try:
-        sources = {name: (path / name).read_text(encoding="utf-8") for name in manifest["names"]}
+        sources = {name: source(path, name) for name in manifest["names"]}
         data = json.dumps(sources, ensure_ascii=False, separators=(",", ":")).encode()
         return hashlib.sha256(data).hexdigest()[:24] == manifest["version"]
     except (OSError, UnicodeError):
@@ -62,7 +69,10 @@ with (root / ".install-lock").open("a") as lock:
             for name, text in json.loads(sys.stdin.readline()).items():
                 path = app / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+                if name.startswith("hxscope/_native/"):
+                    path.write_bytes(base64.b64decode(text, validate=True))
+                else:
+                    path.write_text(text, encoding="utf-8")
             if not valid(app):
                 raise RuntimeError("HXScope source verification failed.")
             if app_dir.exists():

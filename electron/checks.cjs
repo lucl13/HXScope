@@ -15,6 +15,34 @@ const remote = {
   source: '', backend: 'custom', port: 8765,
 };
 
+test('automatic SSH selects the remote kernel and versions its exact bytes', async t => {
+  const { mkdirSync } = require('node:fs');
+  const { remoteFiles } = require('./dist/connection');
+  const root = mkdtempSync(join(tmpdir(), 'hxscope-native-'));
+  t.after(() => removeTemp(root));
+  const source = join(root, 'hxscope');
+  const libs = join(source, '_native');
+  mkdirSync(libs, { recursive: true });
+  writeFileSync(join(root, 'server.py'), 'pass\n');
+  writeFileSync(join(source, 'NATIVE_NOTICE.txt'), 'test\n');
+  const paths = { resources: root, source: root };
+  const targets = ['Linux-aarch64.so', 'Linux-x86_64.so', 'Darwin-arm64.dylib'];
+  const data = Buffer.from([0, 255, 13, 10, 1]);
+  for (const name of [...targets, 'Windows-AMD64.dll']) writeFileSync(join(libs, name), data);
+  const versions = new Set();
+  for (const name of targets) {
+    const remote = remoteFiles(paths, name.split('.')[0]);
+    const key = 'hxscope/_native/' + name;
+    assert.deepEqual(Object.keys(remote.files).filter(k => k.startsWith('hxscope/_native/')), [key]);
+    assert.deepEqual(Buffer.from(remote.files[key], 'base64'), data);
+    versions.add(remote.version);
+  }
+  assert.equal(versions.size, targets.length);
+  writeFileSync(join(libs, targets[0]), Buffer.from([1]));
+  assert.ok(!versions.has(remoteFiles(paths, 'Linux-aarch64').version));
+  assert.throws(() => remoteFiles(paths, '../unexpected'));
+});
+
 test('managed SSH quotes the executable and keeps configuration out of the command', () => {
   const args = sshArgs({ ...remote, sshPort: 2222, source: '/private/backend' }, '/tmp/api', 41553);
   assert.ok(args.includes('/tmp/api:127.0.0.1:41553'));
@@ -53,6 +81,7 @@ test('bundled Python generates and exports a private demo', { skip: !bundle }, a
     return removeTemp(temp);
   });
   await connection.start({ resources, demo, python: bundledPython(resources) });
+  assert.deepEqual((await (await connection.api('/api/health')).json()).native, { deconvolution: true, unimodal: true });
   const project = await (await connection.api('/api/project')).json();
   assert.equal(project.peptides.length, 6);
   assert.equal(project.files.length, 6);

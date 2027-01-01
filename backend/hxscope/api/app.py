@@ -19,6 +19,7 @@ from hxscope.api.mcp import build_mcp_router, initialize_mcp
 from hxscope.api.pfnet import build_pfnet_router
 from hxscope.api.state import BACKEND_ID, ProjectBusyError, ProjectSession
 from hxscope.api.structure import build_structure_router
+from hxscope.core import native
 from hxscope.jobs.runner import JobManager
 from hxscope.mcp.local import LocalAccess, advertised_server
 from hxscope.storage.slice_store import SliceArchiveError
@@ -86,6 +87,7 @@ def create_app(
             "version": __version__,
             "project_loaded": app.state.session.project_dir is not None,
             "ui_available": ui_available,
+            "native": native.status(),
         }
 
     app.include_router(build_analysis_router())

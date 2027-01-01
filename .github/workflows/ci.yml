@@ -7,7 +7,11 @@ on:
     branches: [main]
 
 jobs:
+  kernels:
+    uses: ./.github/workflows/native.yml
+
   test-and-build:
+    needs: kernels
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +27,12 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kernels-*
+          path: backend/hxscope/_native
+          merge-multiple: true
 
       - name: Install frontend dependencies
         working-directory: frontend
@@ -54,4 +64,4 @@ jobs:
             tests/test_pipeline_end_to_end.py
 
       - name: Build self-contained wheel and run clean-venv smoke test
-        run: ./scripts/build_wheel.sh --verify
+        run: ./scripts/build_wheel.sh --verify --platforms

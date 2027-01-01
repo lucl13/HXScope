@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,12 +49,18 @@ function automaticCommand(resources: string) {
   return 'exec /bin/sh -c ' + quote(script) + ' hxscope ' + quote(loader);
 }
 
-function remoteFiles(paths: Paths) {
+export function remoteFiles(paths: Paths, platform: string) {
   const base = paths.source || join(paths.resources, windows ? 'python/Lib/site-packages' : 'python/lib/python3.12/site-packages');
   const source = join(base, 'hxscope');
   const files: Record<string, string> = { 'server.py': readFileSync(join(paths.resources, 'server.py'), 'utf8').replace(/\r\n/g, '\n') };
   for (const name of readdirSync(source, { recursive: true, encoding: 'utf8' }).sort()) {
     if (name.endsWith('.py') || (name.startsWith('_skills') && name.endsWith('.md'))) files['hxscope/' + name.replaceAll('\\', '/')] = readFileSync(join(source, name), 'utf8').replace(/\r\n/g, '\n');
+  }
+  if (!['Linux-x86_64', 'Linux-aarch64', 'Darwin-arm64'].includes(platform)) throw new Error('Unsupported native server platform.');
+  const library = '_native/' + platform + (platform === 'Darwin-arm64' ? '.dylib' : '.so');
+  if (existsSync(join(source, library))) {
+    files['hxscope/' + library] = readFileSync(join(source, library)).toString('base64');
+    files['hxscope/NATIVE_NOTICE.txt'] = readFileSync(join(source, 'NATIVE_NOTICE.txt'), 'utf8');
   }
   const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 24);
   return { files, version };
@@ -145,7 +151,7 @@ export class Connection {
       demo: !remote && t.demo ? paths.demo : undefined,
     });
     if (remote && !attach) {
-      const bundle = auto ? remoteFiles(paths) : undefined;
+      let bundle: ReturnType<typeof remoteFiles> | undefined;
       const lines = createInterface({ input: child.stdout });
       let runtime: ReturnType<typeof runtimeFor> | undefined;
       let phase = auto ? 'platform' : 'server';
@@ -159,9 +165,10 @@ export class Connection {
           waiting = false;
           lines.close();
           child.stdout.resume();
-        } else if (bundle && phase === 'platform' && line.startsWith('HXSCOPE_PLATFORM ')) {
+        } else if (auto && phase === 'platform' && line.startsWith('HXSCOPE_PLATFORM ')) {
           try {
             runtime = runtimeFor(paths.resources, line.slice('HXSCOPE_PLATFORM '.length));
+            bundle = remoteFiles(paths, runtime.platform);
             phase = 'runtime';
             child.stdin.write(runtime.version + '\n');
           } catch (e) { fail(e as Error); }
@@ -203,7 +210,7 @@ export class Connection {
           configure();
         }
       });
-      if (!bundle) {
+      if (!auto) {
         send(readFileSync(script, 'utf8'));
         configure();
       }

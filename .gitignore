@@ -54,3 +54,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Local and CI builds of the native numerical kernels
+backend/hxscope/_native/

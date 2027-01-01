@@ -10,7 +10,11 @@ permissions:
   contents: read
 
 jobs:
+  kernels:
+    uses: ./.github/workflows/native.yml
+
   build-wheel:
+    needs: kernels
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,12 +31,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kernels-*
+          path: backend/hxscope/_native
+          merge-multiple: true
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
 
       - name: Build and verify self-contained wheel
-        run: ./scripts/build_wheel.sh --verify
+        run: ./scripts/build_wheel.sh --verify --platforms
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
@@ -42,6 +52,7 @@ jobs:
 
   build-desktop:
     name: Desktop ${{ matrix.os }} ${{ matrix.arch }}
+    needs: kernels
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -95,6 +106,11 @@ jobs:
           if (!(Test-Path "$dir\makensis.exe")) { choco install nsis -y --no-progress }
           if (!(Test-Path "$dir\makensis.exe")) { throw 'NSIS is missing' }
           $dir >> $env:GITHUB_PATH
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kernels-*
+          path: backend/hxscope/_native
+          merge-multiple: true
       - name: Build installer
         run: npm run ${{ matrix.build }}
       - name: Prepare macOS bundle for testing
@@ -170,6 +186,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: "{HXScope-*,hxscope-wheel}"
           path: release-assets
           merge-multiple: true
 

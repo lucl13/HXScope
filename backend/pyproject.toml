@@ -68,10 +68,12 @@ hxscope = "hxscope.cli:main"
 
 [tool.hatch.build]
 artifacts = ["hxscope/_frontend_dist/**", "hxscope/_skills/**"]
-exclude = ["**/libbaf2sql_c.so*", "**/baf2sql_c.dll"]
+exclude = ["hxscope/_native/**", "**/libbaf2sql_c.so*", "**/baf2sql_c.dll"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["hxscope"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

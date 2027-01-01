@@ -17,11 +17,13 @@ STAGED_LICENSE="$BACKEND_DIR/LICENSE"
 OUT_DIR="$REPO_ROOT/dist"
 
 DO_VERIFY=0
+PLATFORMS=0
 for arg in "$@"; do
   case "$arg" in
     --verify) DO_VERIFY=1 ;;
+    --platforms) PLATFORMS=1 ;;
     -h|--help)
-      echo "Usage: $0 [--verify]"
+      echo "Usage: $0 [--verify] [--platforms]"
       exit 0
       ;;
     *)
@@ -82,6 +84,33 @@ if not has_skill:
 print("Verified bundled UI assets and hxscope-auto-qc skill inside wheel.")
 PY
 
+if [[ "$PLATFORMS" -eq 1 ]]; then
+  for lib in Darwin-arm64.dylib Linux-x86_64.so Linux-aarch64.so Windows-AMD64.dll; do
+    test -s "$BACKEND_DIR/hxscope/_native/$lib"
+    (cd "$BACKEND_DIR" && HXSCOPE_WHEEL_TARGET="$lib" uv build --wheel --out-dir "$OUT_DIR")
+  done
+  python3 - "$OUT_DIR" <<'PYTHON'
+from pathlib import Path
+import sys, zipfile
+
+wheels = list(Path(sys.argv[1]).glob("hxscope-*.whl"))
+assert len(wheels) == 5
+for path in wheels:
+    with zipfile.ZipFile(path) as wheel:
+        libraries = [n for n in wheel.namelist() if n.startswith("hxscope/_native/")]
+        assert len(libraries) == (0 if path.name.endswith("-any.whl") else 1)
+PYTHON
+  if [[ "$DO_VERIFY" -eq 1 ]]; then
+    case "$(uname -s)-$(uname -m)" in
+      Darwin-arm64) tag=macosx_11_0_arm64 ;;
+      Linux-x86_64) tag=manylinux_2_17_x86_64 ;;
+      Linux-aarch64) tag=manylinux_2_17_aarch64 ;;
+      *) echo "No native smoke test for this host" >&2; exit 1 ;;
+    esac
+    WHEEL_PATH="$(ls "$OUT_DIR"/hxscope-*-"$tag".whl)"
+  fi
+fi
+
 if [[ "$DO_VERIFY" -eq 1 ]]; then
   echo "==> Running isolated clean-venv smoke test"
   TMP_DIR="$(mktemp -d -t hxscope_wheel_test_XXXXXX)"
@@ -103,6 +132,9 @@ if [[ "$DO_VERIFY" -eq 1 ]]; then
   uv venv "$SMOKE_VENV" --python 3.12 >/dev/null 2>&1 || uv venv "$SMOKE_VENV"
   uv pip install --python "$SMOKE_VENV/bin/python" "$WHEEL_PATH"
 
+  if [[ "$PLATFORMS" -eq 1 ]]; then
+    "$SMOKE_VENV/bin/python" -I -c 'from hxscope.core.native import status; assert all(status().values())'
+  fi
   TEST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
   # Launch from TMP_DIR (completely outside the source repo) to prove self-containment

@@ -40,7 +40,7 @@ HXScope checks GitHub Releases automatically and installs verified updates on re
 
 ## Build from source
 
-Requires Node.js 24, npm, and `uv`:
+Install Node.js 24, npm, and `uv`. Before building an installer, stage the [precompiled kernels](../backend/native/README.md) for local analysis and automatic SSH. End users do not need a Rust toolchain.
 
 ```bash
 npm ci --prefix frontend
