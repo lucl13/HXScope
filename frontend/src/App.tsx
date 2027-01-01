@@ -1,7 +1,9 @@
+import { SpectrumDivider, SpectrumLayout } from './components/SpectrumLayout';
 import { matchKey, shortcut, usePreferences } from './shortcuts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  ChevronsDownUp,
   Circle,
   CircleCheck,
   Download,
@@ -12,6 +14,7 @@ import {
   FolderOpen,
   Grid3X3,
   History,
+  Info,
   Link2,
   Lock,
   Moon,
@@ -118,6 +121,40 @@ const peptideQcOptions = [
   { level: 'excluded', label: 'Rejected', key: '0' },
 ] as const;
 
+function PlotHelp({ plot, children }: { plot: 'Uptake' | 'XIC' | 'Envelope'; children: React.ReactNode }) {
+  const id = React.useId();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', dismiss);
+    return () => window.removeEventListener('keydown', dismiss);
+  }, [open]);
+
+  return (
+    <span className="plot-help" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button
+        type="button"
+        aria-label={`${plot} controls`}
+        aria-describedby={id}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onClick={() => setOpen(true)}
+      >
+        <Info size={14} aria-hidden="true" />
+      </button>
+      <span id={id} role="tooltip" hidden={!open} className={plot === 'Envelope' ? 'align-end' : undefined}>
+        {children}
+        {plot !== 'Uptake' && (
+          <span>Scroll to zoom. Shift + scroll scales the Y-axis. Double-click to reset zoom.</span>
+        )}
+      </span>
+    </span>
+  );
+}
+
 export default function App({ websiteDemo = false, initialProject }: { websiteDemo?: boolean; initialProject?: ProjectSummary }) {
   const pfnetKey = hostLabel ? 'hxscope_pfnet_root:' + hostLabel : 'hxscope_pfnet_root';
   const [project, setProject] = useState<ProjectSummary | null>(initialProject ?? null);
@@ -176,16 +213,26 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [plotColors, setPlotColors] = useState<PlotColorsConfig>({});
   const colorSaveTimerRef = useRef<number | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(264);
+  const [compact, setCompact] = useState(() => {
+    try { return localStorage.getItem('hxscope.compact') === 'true'; }
+    catch { return false; }
+  });
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const [mainTab, setMainTab] = useState<'detail' | 'grid' | 'structure'>('detail');
+  const compactDetail = compact && mainTab === 'detail';
   useView(project?.project_dir, activePeptideId, mainTab === 'grid');
   const [gridData, setGridData] = useState<UptakeGridResponse | null>(null);
   const [gridLoading, setGridLoading] = useState(false);
   const [filteredPeptideIds, setFilteredPeptideIds] = useState<number[]>([]);
+  const syncFilteredPeptideIds = useCallback((ids: number[]) => {
+    setFilteredPeptideIds(prev =>
+      prev.length === ids.length && prev.every((id, i) => id === ids[i]) ? prev : ids,
+    );
+  }, []);
   const gridDirtyRef = useRef(true);
   const gridScrollPosRef = useRef(0);
   const gridScrollElRef = useRef<HTMLDivElement | null>(null);
-  const pendingFocusFileIdRef = useRef<number | null>(null);
+  const pendingFocus = useRef<{ pid: number; fid: number } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [extendingRtByRow, setExtendingRtByRow] = useState<Record<string, 'left' | 'right'>>({});
@@ -306,8 +353,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       const data = await fetchPeptideDetail(peptideId, request.signal);
       if (request.signal.aborted || selection.current !== peptideId) return;
       setDetail(data);
-      const pendingFid = pendingFocusFileIdRef.current;
-      pendingFocusFileIdRef.current = null;
+      const pendingFid = pendingFocus.current?.pid === peptideId ? pendingFocus.current.fid : null;
+      pendingFocus.current = null;
       if (pendingFid !== null && data.rows.some((r) => r.file.file_id === pendingFid)) {
         setActiveFileId(pendingFid);
         scrollToFileRow(pendingFid);
@@ -651,11 +698,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     setGridFocus(tab === 'grid' ? mcpFocus.id : undefined);
     setMainTab(tab);
     setActivePeptideId(pid);
-    pendingFocusFileIdRef.current = null;
+    pendingFocus.current = null;
     if (fid !== null) {
       setStateFilter('all');
       setRepFilter('all');
-      if (selection.current !== pid || detailRef.current?.peptide.peptide_id !== pid) pendingFocusFileIdRef.current = fid;
+      if (selection.current !== pid || detailRef.current?.peptide.peptide_id !== pid) pendingFocus.current = { pid, fid };
       else {
         setActiveFileId(fid);
         if (tab === 'detail') scrollToFileRow(fid);
@@ -693,6 +740,55 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [sidebarWidth],
   );
 
+  const availableStates = useMemo(
+    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.state))),
+    [detail],
+  );
+  const availableReps = useMemo(
+    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.replicate))).sort((a, b) => a - b),
+    [detail],
+  );
+  const effectiveStateFilter =
+    stateFilter !== 'all' && availableStates.includes(stateFilter) ? stateFilter : 'all';
+  const effectiveRepFilter =
+    repFilter !== 'all' && availableReps.includes(repFilter) ? repFilter : 'all';
+
+  const visibleRows = useMemo(
+    () =>
+      (detail?.rows || []).filter(
+        (r) =>
+          (effectiveStateFilter === 'all' || r.file.state === effectiveStateFilter) &&
+          (effectiveRepFilter === 'all' || r.file.replicate === effectiveRepFilter),
+      ).map((r) => {
+        if (r.file.role !== 'deuterated') return r;
+        const measurement = withMeanFd(r.measurement, detail?.fd_uptake_da);
+        return measurement === r.measurement ? r : { ...r, measurement };
+      }),
+    [detail, effectiveStateFilter, effectiveRepFilter],
+  );
+
+  React.useLayoutEffect(() => {
+    if (detail && !visibleRows.some(row => row.file.file_id === activeFileId)) {
+      setActiveFileId(visibleRows[0]?.file.file_id ?? null);
+    }
+  }, [detail, visibleRows, activeFileId]);
+
+  const openSpectrum = (pid: number, fid?: number) => {
+    setMainTab('detail');
+    setActivePeptideId(pid);
+    pendingFocus.current = null;
+    if (fid === undefined) return;
+    const file = project?.files?.find(f => f.file_id === fid);
+    if (file?.state !== stateFilter) setStateFilter('all');
+    if (file?.replicate !== repFilter) setRepFilter('all');
+    if (detail?.peptide.peptide_id === pid) {
+      setActiveFileId(fid);
+      scrollToFileRow(fid);
+    } else {
+      pendingFocus.current = { pid, fid };
+    }
+  };
+
   const handleToggleReviewed = useCallback(() => {
     if (!detail) return;
     const nextState = !detail.reviewed;
@@ -704,35 +800,41 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       .catch((err) => setError(String(err)));
   }, [detail, applyUpdatedDetail, showToast]);
 
-  const handleMarkReviewedAndNext = useCallback(() => {
-    if (!detail || !project?.peptides) return;
+  // Filters and sort order can change while a review is being saved.
+  const reviewScope = useRef({ ids: filteredPeptideIds, peptides: project?.peptides });
+  React.useLayoutEffect(() => {
+    reviewScope.current = { ids: filteredPeptideIds, peptides: project?.peptides };
+  }, [filteredPeptideIds, project?.peptides]);
+
+  const handleMarkReviewedAndNext = useCallback(async () => {
+    if (!detail || !filteredPeptideIds.length) return;
     const pid = detail.peptide.peptide_id;
-    const list = project.peptides;
-    const curIdx = list.findIndex((p) => p.peptide_id === pid);
-    const alreadyReviewed = detail.reviewed;
-    const newRevCount = list.filter((p) => p.reviewed).length + (alreadyReviewed ? 0 : 1);
-    // Find next unreviewed peptide after current index (wrapping around)
-    let nextId: number | null = null;
-    for (let offset = 1; offset < list.length; offset++) {
-      const cand = list[(curIdx + offset) % list.length];
-      if (!cand.reviewed) {
-        nextId = cand.peptide_id;
+    const markCurrent = filteredPeptideIds.includes(pid);
+    if (markCurrent) {
+      try {
+        applyUpdatedDetail(await setPeptideReviewed(pid, true));
+      } catch (err) {
+        setError(String(err));
+        return;
+      }
+    }
+    if (selection.current !== pid) return;
+    const { ids, peptides } = reviewScope.current;
+    if (!peptides) return;
+    const reviewed = new Set(peptides.filter(p => p.reviewed).map(p => p.peptide_id));
+    if (markCurrent) {
+      reviewed.add(pid);
+      showToast(`Reviewed · ${reviewed.size}/${peptides.length}`);
+    }
+    const start = ids.indexOf(pid) + 1;
+    for (let i = 0; i < ids.length; i++) {
+      const next = ids[(start + i) % ids.length];
+      if (!reviewed.has(next)) {
+        setActivePeptideId(next);
         break;
       }
     }
-    if (nextId === null && curIdx >= 0 && curIdx + 1 < list.length) {
-      nextId = list[curIdx + 1].peptide_id;
-    }
-    setPeptideReviewed(pid, true)
-      .then((updated) => {
-        applyUpdatedDetail(updated);
-        showToast(`Reviewed · ${newRevCount}/${list.length}`);
-        if (nextId !== null && nextId !== pid) {
-          setActivePeptideId(nextId);
-        }
-      })
-      .catch((err) => setError(String(err)));
-  }, [detail, project, applyUpdatedDetail, showToast]);
+  }, [detail, filteredPeptideIds, applyUpdatedDetail, showToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -743,12 +845,12 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       ) {
         return;
       }
-      if (document.querySelector('.modal-backdrop')) return;
+      if (document.querySelector('.modal-backdrop, .row-options-panel')) return;
       if (rtPreview) {
         if (e.key === 'Escape') setRtPreview(null);
         return;
       }
-      if (!project?.peptides || !detail) return;
+      if (!project?.peptides) return;
 
       if ((e.target as HTMLElement)?.isContentEditable) return;
       const action = !window.hxscope && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z'
@@ -763,23 +865,28 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         setMainTab(prev => prev === 'grid' ? 'detail' : 'grid');
       } else if (['down', 'up', 'previous', 'next'].includes(action)) {
         e.preventDefault();
-        const list = project.peptides;
-        const idx = list.findIndex(p => p.peptide_id === activePeptideId);
-        if (idx < 0) return;
-        const stepDown = action === 'down' || action === 'next';
-        const next = stepDown ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
-        setActivePeptideId(list[next].peptide_id);
+        const ids = filteredPeptideIds;
+        if (!ids.length) return;
+        const forward = action === 'down' || action === 'next';
+        setActivePeptideId(current => {
+          const idx = current === null ? -1 : ids.indexOf(current);
+          if (idx < 0) return ids[forward ? 0 : ids.length - 1];
+          return ids[idx + (forward ? 1 : -1)] ?? current;
+        });
+      } else if (!detail) {
+        return;
       } else if (action === 'review' || action === 'toggle') {
         e.preventDefault();
-        if (action === 'toggle') handleToggleReviewed();
-        else handleMarkReviewedAndNext();
+        if (action === 'review') void handleMarkReviewedAndNext();
+        else if (filteredPeptideIds.includes(detail.peptide.peptide_id)) handleToggleReviewed();
       } else if (action === 'right' || action === 'left') {
         e.preventDefault();
-        const rows = detail.rows;
+        const rows = visibleRows;
         const idx = rows.findIndex(r => r.file.file_id === activeFileId);
         if (idx < 0) return;
         const next = action === 'right' ? Math.min(rows.length - 1, idx + 1) : Math.max(0, idx - 1);
         setActiveFileId(rows[next].file.file_id);
+        if (mainTab === 'detail') scrollToFileRow(rows[next].file.file_id);
       } else if (activePeptideId !== null) {
         const qc = peptideQcOptions.find(({ key }) => action === 'peptide' + key || action === 'row' + key);
         if (!qc) return;
@@ -807,6 +914,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     handlePeptideQc,
     handleToggleReviewed,
     handleMarkReviewedAndNext,
+    filteredPeptideIds,
+    visibleRows,
+    mainTab,
+    scrollToFileRow,
   ]);
 
   const handleExtendRt = useCallback(
@@ -1309,33 +1420,6 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [project?.files],
   );
 
-  const availableStates = useMemo(
-    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.state))),
-    [detail],
-  );
-  const availableReps = useMemo(
-    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.replicate))).sort((a, b) => a - b),
-    [detail],
-  );
-  const effectiveStateFilter =
-    stateFilter !== 'all' && availableStates.includes(stateFilter) ? stateFilter : 'all';
-  const effectiveRepFilter =
-    repFilter !== 'all' && availableReps.includes(repFilter) ? repFilter : 'all';
-
-  const visibleRows = useMemo(
-    () =>
-      (detail?.rows || []).filter(
-        (r) =>
-          (effectiveStateFilter === 'all' || r.file.state === effectiveStateFilter) &&
-          (effectiveRepFilter === 'all' || r.file.replicate === effectiveRepFilter),
-      ).map((r) => {
-        if (r.file.role !== 'deuterated') return r;
-        const measurement = withMeanFd(r.measurement, detail?.fd_uptake_da);
-        return measurement === r.measurement ? r : { ...r, measurement };
-      }),
-    [detail, effectiveStateFilter, effectiveRepFilter],
-  );
-
   const visibleUptakePoints = useMemo(
     () =>
       (detail?.raw_uptake.points || []).filter(
@@ -1521,6 +1605,49 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     },
     [websiteDemo, project?.loaded],
   );
+  const groupFilters = (availableStates.length > 1 || availableReps.length > 1) && (
+    <div className="group-filter-bar">
+      {availableStates.length > 1 && (
+        <div className="seg">
+          <button
+            className={effectiveStateFilter === 'all' ? 'active' : ''}
+            onClick={() => setStateFilter('all')}
+          >
+            All States
+          </button>
+          {availableStates.map((st) => (
+            <button
+              key={st}
+              className={effectiveStateFilter === st ? 'active' : ''}
+              onClick={() => setStateFilter(st)}
+            >
+              {st}
+            </button>
+          ))}
+        </div>
+      )}
+      {availableReps.length > 1 && (
+        <div className="seg">
+          <button
+            className={effectiveRepFilter === 'all' ? 'active' : ''}
+            onClick={() => setRepFilter('all')}
+          >
+            All Reps
+          </button>
+          {availableReps.map((rep) => (
+            <button
+              key={rep}
+              className={effectiveRepFilter === rep ? 'active' : ''}
+              onClick={() => setRepFilter(rep)}
+            >
+              Rep {rep}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   const pepRange =
     detail && detail.peptide.start != null && detail.peptide.end != null
       ? `${detail.peptide.start}–${detail.peptide.end} · `
@@ -1591,6 +1718,25 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
             >
               <Palette size={12} />
               <span>Colors</span>
+            </button>
+          )}
+          {project?.loaded && (
+            <button
+              type="button"
+              className="btn-ghost compact-toggle"
+              aria-label="Compact"
+              aria-pressed={compact}
+              disabled={mainTab !== 'detail'}
+              title={mainTab !== 'detail' ? 'Compact layout is available in the Peptide view'
+                : compact ? 'Restore standard spacing' : 'Show more timepoints on screen'}
+              onClick={() => {
+                setCompact(!compact);
+                try { localStorage.setItem('hxscope.compact', String(!compact)); }
+                catch { /* Session only. */ }
+              }}
+            >
+              <ChevronsDownUp size={12} />
+              <span>Compact</span>
             </button>
           )}
           {project?.loaded && (
@@ -1686,7 +1832,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           </div>
         </div>
       ) : (
-        <div className="main-split">
+        <div className={`main-split${compactDetail ? ' compact' : ''}`}>
           {/* Left Sidebar: VS Code Peptide Explorer */}
           <PeptideExplorer
             key={explorerKey}
@@ -1694,13 +1840,16 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
             files={project.files || []}
             hasPfnet={Boolean(project.pfnet_summary)}
             widthPx={sidebarWidth}
+            compact={compactDetail}
             activePeptideId={activePeptideId}
             search={search}
             filter={filter}
             projectLabel={project.name || 'Peptide Pool'}
             onSearchChange={setSearch}
             onFilterChange={setFilter}
-            onFilteredIdsChange={setFilteredPeptideIds}
+            onFilteredIdsChange={syncFilteredPeptideIds}
+            activeFileId={activeFileId}
+            onSelectSpectrum={openSpectrum}
             onSelectPeptide={(pid) => {
               setActivePeptideId(pid);
               setMainTab((prev) => (prev === 'structure' ? 'structure' : 'detail'));
@@ -1880,11 +2029,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   projectStates={projectStates}
                   plotColors={plotColors}
                   loading={gridLoading}
-                  visiblePeptideIds={
-                    filteredPeptideIds.length > 0 || search.trim() !== '' || filter !== 'all'
-                      ? filteredPeptideIds
-                      : (project.peptides || []).map((p) => p.peptide_id)
-                  }
+                  visiblePeptideIds={filteredPeptideIds}
                   activePeptideId={activePeptideId}
                   unit={uptakeUnit}
                   scale={timeScale}
@@ -1898,23 +2043,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   onScroll={(top) => {
                     gridScrollPosRef.current = top;
                   }}
-                  onSelectPeptide={(pid, focusFid) => {
-                    if (focusFid !== undefined) {
-                      if (pid === activePeptideId && detail) {
-                        setActiveFileId(focusFid);
-                        setMainTab('detail');
-                        scrollToFileRow(focusFid);
-                        return;
-                      }
-                      pendingFocusFileIdRef.current = focusFid;
-                    }
-                    setActivePeptideId(pid);
-                    setMainTab('detail');
-                  }}
+                  onSelectPeptide={openSpectrum}
                 />
               </div>
             ) : (
-            <div className="doc-scroll">
+            <SpectrumLayout compactUnit={compact ? uptakeUnit : null}>
               {error && <div className="error-banner">{error}</div>}
 
               {detail && (
@@ -1923,11 +2056,13 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   <section className="card">
                     <div className="card-hdr">
                       <div className="card-title-grp">
-                        <span className="card-title">Raw Deuterium Uptake</span>
-                        <span className="card-sub">
-                          Raw points · no kinetic curve fit · click any point to focus row
-                        </span>
+                        <span className="card-title">{compact ? 'Uptake' : 'Raw Deuterium Uptake'}</span>
+                        <PlotHelp plot="Uptake">
+                          Click a point to select its timepoint. No kinetic curve is fitted.
+                        </PlotHelp>
+                        {!compact && <span className="card-sub">Raw points</span>}
                       </div>
+                      {compact && groupFilters}
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <div className="seg">
                           <button
@@ -1979,54 +2114,16 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                     </div>
                   </section>
 
-                  {/* Optional State / Replicate Filter Bar for multi-state or multi-replicate projects */}
-                  {(availableStates.length > 1 || availableReps.length > 1) && (
-                    <div className="group-filter-bar">
-                      {availableStates.length > 1 && (
-                        <div className="seg">
-                          <button
-                            className={effectiveStateFilter === 'all' ? 'active' : ''}
-                            onClick={() => setStateFilter('all')}
-                          >
-                            All States
-                          </button>
-                          {availableStates.map((st) => (
-                            <button
-                              key={st}
-                              className={effectiveStateFilter === st ? 'active' : ''}
-                              onClick={() => setStateFilter(st)}
-                            >
-                              {st}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {availableReps.length > 1 && (
-                        <div className="seg">
-                          <button
-                            className={effectiveRepFilter === 'all' ? 'active' : ''}
-                            onClick={() => setRepFilter('all')}
-                          >
-                            All Reps
-                          </button>
-                          {availableReps.map((rep) => (
-                            <button
-                              key={rep}
-                              className={effectiveRepFilter === rep ? 'active' : ''}
-                              onClick={() => setRepFilter(rep)}
-                            >
-                              Rep {rep}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {!compact && groupFilters}
 
-                  {/* BOTTOM: 3-Column Header + Strictly Aligned Timepoint Cards */}
                   <div className="three-col-hdr">
                     <div className="col-hdr-box">
-                      <span className="card-title">1. Chromatogram (XIC) · RT (min)</span>
+                      <div className="card-title-grp">
+                        <span className="card-title">{compact ? 'XIC' : <>1. <span className="plot-name">Chromatogram (XIC)</span><span className="plot-short-name">XIC</span> · RT (min)</>}</span>
+                        <PlotHelp plot="XIC">
+                          Drag the RT window to move it or drag either edge to resize it.
+                        </PlotHelp>
+                      </div>
                       <div className="legend-row">
                         <span>
                           <span className="lg-swatch" style={{ background: 'var(--fg)' }} />
@@ -2041,14 +2138,18 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         </span>
                         <span>
                           <span className="lg-swatch" style={{ background: 'var(--accent)' }} />
-                          Drag RT
+                          RT window
                         </span>
-                        <span>Scroll zoom · Dbl-click reset</span>
                       </div>
                     </div>
 
                     <div className="col-hdr-box">
-                      <span className="card-title">2. MS1 Envelope &amp; Fit · m/z</span>
+                      <div className="card-title-grp">
+                        <span className="card-title">{compact ? 'Envelope' : <>2. <span className="plot-name">MS1 Envelope &amp; Fit</span><span className="plot-short-name">Envelope</span> · m/z</>}</span>
+                        <PlotHelp plot="Envelope">
+                          Click a peak to mask or unmask it.
+                        </PlotHelp>
+                      </div>
                       <div className="legend-row">
                         <span>
                           <span className="lg-swatch" style={{ background: 'var(--fg)' }} />
@@ -2075,16 +2176,13 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                             PFNet
                           </span>
                         )}
-                        <span>Click mask · Scroll zoom</span>
                       </div>
                     </div>
 
                     <div className="col-hdr-box">
-                      <span className="card-title">3. Timepoint Status</span>
-                      <div className="legend-row">
-                        <span>Metrics · Fit Mode · Override</span>
-                      </div>
+                      <span className="card-title">{compact ? 'QC' : '3. Timepoint Status'}</span>
                     </div>
+                    <SpectrumDivider header />
                   </div>
 
                   <section className="tp-list">
@@ -2145,7 +2243,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   </section>
                 </>
               )}
-            </div>
+            </SpectrumLayout>
             )}
           </main>
         </div>
@@ -2847,7 +2945,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
             if (selection.current === pid && detailRef.current?.peptide.peptide_id === pid) {
               setActiveFileId(fid);
               scrollToFileRow(fid);
-            } else pendingFocusFileIdRef.current = fid;
+            } else pendingFocus.current = { pid, fid };
           }}
           onClose={() => setHistoryModalVisible(false)}
         />

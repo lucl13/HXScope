@@ -1,3 +1,4 @@
+import { SpectrumDivider } from './SpectrumLayout';
 import React, { useEffect, useState } from 'react';
 import { fetchMcpPreview } from '../api';
 import type { PlotColorsConfig, TimepointRowData } from '../types';
@@ -75,6 +76,7 @@ export function McpRtPreview({ eventId, row, runLabel, mzRange, refCentroidMz, s
         <div className="kv"><span>Uptake</span><span>{uptake(original)} → {uptake(candidate)}</span></div>
         <span>Read only · Esc to dismiss</span>
       </div>
+      <SpectrumDivider />
     </div>
   </section>;
 }

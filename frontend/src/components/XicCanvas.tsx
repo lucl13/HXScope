@@ -1,3 +1,4 @@
+import { CompactUnit } from './SpectrumLayout';
 import React, { useEffect, useRef, useState } from 'react';
 import type { XicTrace } from '../types';
 
@@ -45,6 +46,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   onDragChange,
   onFocusRow,
 }) => {
+  const compact = React.useContext(CompactUnit) !== null;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewRange, setViewRange] = useState<[number, number]>(rtRange);
@@ -179,7 +181,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const rect = host.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       const w = Math.max(120, Math.floor(rect.width));
-      const h = Math.max(90, Math.floor(rect.height));
+      const h = Math.max(compact ? 64 : 90, Math.floor(rect.height));
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
@@ -199,7 +201,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.03)';
       const bandFill = style.getPropertyValue('--accent-band').trim() || 'rgba(116, 173, 232, 0.08)';
 
-      const pad = { l: 48, r: 14, t: 12, b: 24 };
+      const pad = compact ? { l: 14, r: 8, t: 9, b: 6 } : { l: 48, r: 14, t: 12, b: 24 };
       const pw = w - pad.l - pad.r;
       const ph = h - pad.t - pad.b;
 
@@ -240,24 +242,26 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         ctx.fillRect(0, pad.t, pad.l - 2, ph);
       }
 
-      // Subtle dotted horizontal gridlines
-      ctx.strokeStyle = border;
-      ctx.lineWidth = 0.8;
-      ctx.setLineDash([2, 4]);
-      for (const f of [0.5, 1.0]) {
-        const gy = yOf(maxSample * f);
-        ctx.beginPath();
-        ctx.moveTo(pad.l, gy);
-        ctx.lineTo(pad.l + pw, gy);
-        ctx.stroke();
+      if (!compact) {
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 0.8;
+        ctx.setLineDash([2, 4]);
+        for (const f of [0.5, 1.0]) {
+          const gy = yOf(maxSample * f);
+          ctx.beginPath();
+          ctx.moveTo(pad.l, gy);
+          ctx.lineTo(pad.l + pw, gy);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
       }
-      ctx.setLineDash([]);
 
       // Baseline
       ctx.strokeStyle = border;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.moveTo(pad.l, pad.t + ph);
+      ctx.moveTo(pad.l, compact ? pad.t : pad.t + ph);
+      if (compact) ctx.lineTo(pad.l, pad.t + ph);
       ctx.lineTo(pad.l + pw, pad.t + ph);
       ctx.stroke();
 
@@ -449,6 +453,8 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         ctx.restore();
       }
 
+      if (compact) return;
+
       // Adaptive edge-aligned X ticks (soft muted contrast so peaks stay primary)
       ctx.fillStyle = muted;
       ctx.globalAlpha = 0.82;
@@ -471,7 +477,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme]);
+  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme, compact]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {
@@ -656,8 +662,8 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         }}
       />
       {hoverYAxis && (
-        <div className="canvas-tooltip">
-          Y-axis {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Scroll or drag vertically to scale · Double-click to reset
+        <div className="canvas-tooltip axis-tip">
+          Y {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Drag to scale · Double-click to reset
         </div>
       )}
       {!hoverYAxis && extendingDir && (

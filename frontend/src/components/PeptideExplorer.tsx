@@ -8,6 +8,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type { ConfidenceLevel, MSFileSpec, PeptideSummaryItem } from '../types';
+import { mcpLabels } from '../mcpLabels';
 
 const PEP_QC_SHORT: Record<ConfidenceLevel, string> = {
   high: 'H',
@@ -33,7 +34,10 @@ interface PeptideExplorerProps {
   files?: MSFileSpec[];
   hasPfnet?: boolean;
   widthPx?: number;
+  compact: boolean;
   activePeptideId: number | null;
+  activeFileId: number | null;
+  onSelectSpectrum: (peptideId: number, fileId: number) => void;
   search: string;
   filter: FilterMode;
   projectLabel: string;
@@ -48,7 +52,10 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   files = [],
   hasPfnet = false,
   widthPx,
+  compact,
   activePeptideId,
+  activeFileId,
+  onSelectSpectrum,
   search,
   filter,
   projectLabel,
@@ -66,6 +73,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   const [sortBy, setSortBy] = useState<SortMode>('position');
   const [moreOpen, setMoreOpen] = useState<boolean>(false);
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const labels = useMemo(() => mcpLabels(files), [files]);
 
   const fileStateById = useMemo(() => {
     const m = new Map<number, string>();
@@ -250,14 +258,14 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   );
   const reviewedPct = peptides.length > 0 ? Math.round((reviewedCount / peptides.length) * 100) : 0;
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (onFilteredIdsChange) {
       onFilteredIdsChange(filtered.map((p) => p.peptide_id));
     }
   }, [filtered, onFilteredIdsChange]);
 
   const virtual = filtered.length > 150;
-  const rowHeight = 48;
+  const rowHeight = compact ? 42 : 48;
   const [viewport, setViewport] = useState({ top: 0, height: 900 });
   useEffect(() => {
     const tree = treeRef.current;
@@ -302,7 +310,7 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
       behavior: farJump ? 'smooth' : 'auto',
       block: farJump ? 'center' : 'nearest',
     });
-  }, [activePeptideId, virtual]);
+  }, [activePeptideId, virtual, rowHeight]);
 
   return (
     <aside className="sidebar" style={widthPx ? { width: widthPx } : undefined}>
@@ -535,6 +543,8 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
           </div>
         ) : (
           visible.map((p) => {
+            const sequence = p.sequence.length > 15
+              ? `${p.sequence.slice(0, 6)}...${p.sequence.slice(-6)}` : p.sequence;
             const rangeText =
               p.start != null && p.end != null
                 ? `${p.start}–${p.end}`
@@ -573,13 +583,27 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
                 <div className="pep-r2">
                   <span className="range-txt">{rangeText}</span>
                   <span className="tp-strip">
-                    {p.statuses.map((st) => (
-                      <span
-                        key={st.file_id}
-                        className={`tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
-                        title={`${st.label} · ${st.confidence.toUpperCase()} · R²=${st.r2.toFixed(3)}`}
-                      />
-                    ))}
+                    {p.statuses.map((st) => {
+                      const selected = p.peptide_id === activePeptideId && st.file_id === activeFileId;
+                      const info = [labels.fileLabel(st.file_id), st.confidence.toUpperCase(),
+                        `R² ${st.r2.toFixed(3)}`, st.uptake_da == null ? null : `${st.uptake_da.toFixed(2)} D`,
+                        st.is_manual ? 'Manual' : null].filter(Boolean).join(' · ');
+                      return (
+                        <button
+                          key={st.file_id}
+                          type="button"
+                          className={`tp-jump tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
+                          title={info}
+                          aria-label={`Show ${rangeText} ${sequence} (+${p.charge}) · ${info}`}
+                          aria-current={selected ? 'true' : undefined}
+                          tabIndex={selected ? 0 : -1}
+                          onClick={event => {
+                            event.stopPropagation();
+                            onSelectSpectrum(p.peptide_id, st.file_id);
+                          }}
+                        />
+                      );
+                    })}
                   </span>
                 </div>
               </div>

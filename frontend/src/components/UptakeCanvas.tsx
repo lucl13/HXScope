@@ -91,6 +91,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
       const fdLineLabelCol = plotColors?.fd_line || muted;
 
       const pad = { l: 54, r: 24, t: 18, b: 32 };
+      const compact = h < 160;
       const pw = w - pad.l - pad.r;
       const ph = h - pad.t - pad.b;
 
@@ -193,7 +194,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.textAlign = 'right';
         const refLbl =
           unit === 'da' ? `FD mean ${fdLineVal.toFixed(2)} D` : `FD ${fdLineVal.toFixed(0)}%`;
-        ctx.fillText(refLbl, pad.l + pw - 4, Math.max(pad.t + 11, yRef - 6));
+        ctx.fillText(refLbl, pad.l + pw - 4, compact ? pad.t - 5 : Math.max(pad.t + 11, yRef - 6));
       }
 
       // Group mean points per state for subtle straight segments (NO kinetic curve fit)
@@ -332,7 +333,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.font = '600 10.5px ui-monospace, monospace';
         ctx.textAlign = 'left';
         let lx = pad.l + 10;
-        const ly = pad.t + 10;
+        const ly = compact ? pad.t - 5 : pad.t + 10;
         if (showStateLegend) {
           stateColors.forEach((col, stateName) => {
             ctx.fillStyle = col;

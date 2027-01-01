@@ -1,3 +1,4 @@
+import { CompactUnit } from './SpectrumLayout';
 import React, { useEffect, useRef, useState } from 'react';
 import type { EnvelopeData, PlotColorsConfig } from '../types';
 
@@ -30,6 +31,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   onToggleMaskChannel,
   onFocusRow,
 }) => {
+  const compact = React.useContext(CompactUnit) !== null;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewRange, setViewRange] = useState<[number, number]>(mzRange);
@@ -126,7 +128,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       const rect = host.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       const w = Math.max(120, Math.floor(rect.width));
-      const h = Math.max(90, Math.floor(rect.height));
+      const h = Math.max(compact ? 64 : 90, Math.floor(rect.height));
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
@@ -149,7 +151,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.24)';
       const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.02)';
 
-      const pad = { l: 48, r: 14, t: 12, b: 24 };
+      const pad = compact ? { l: 14, r: 8, t: 9, b: 6 } : { l: 48, r: 14, t: 12, b: 24 };
       const pw = w - pad.l - pad.r;
       const ph = h - pad.t - pad.b;
 
@@ -220,24 +222,26 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
         ctx.fillRect(0, pad.t, pad.l - 2, ph);
       }
 
-      // Subtle gridlines at 50% and 100% of raw peak max
-      ctx.strokeStyle = border;
-      ctx.lineWidth = 0.8;
-      ctx.setLineDash([2, 4]);
-      for (const frac of [0.5, 1.0]) {
-        const gy = yOf(maxVal * frac);
-        ctx.beginPath();
-        ctx.moveTo(pad.l, gy);
-        ctx.lineTo(pad.l + pw, gy);
-        ctx.stroke();
+      if (!compact) {
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 0.8;
+        ctx.setLineDash([2, 4]);
+        for (const frac of [0.5, 1.0]) {
+          const gy = yOf(maxVal * frac);
+          ctx.beginPath();
+          ctx.moveTo(pad.l, gy);
+          ctx.lineTo(pad.l + pw, gy);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
       }
-      ctx.setLineDash([]);
 
       // Baseline
       ctx.strokeStyle = border;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.moveTo(pad.l, pad.t + ph);
+      ctx.moveTo(pad.l, compact ? pad.t : pad.t + ph);
+      if (compact) ctx.lineTo(pad.l, pad.t + ph);
       ctx.lineTo(pad.l + pw, pad.t + ph);
       ctx.stroke();
 
@@ -479,6 +483,8 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       }
       ctx.restore();
 
+      if (compact) return;
+
       // Adaptive edge-aligned m/z ticks
       ctx.fillStyle = muted;
       ctx.font = '10px ui-monospace, monospace';
@@ -499,7 +505,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, plotColors, hoverCh, hoverYAxis, isYZoomed, theme]);
+  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, plotColors, hoverCh, hoverYAxis, isYZoomed, theme, compact]);
 
   const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;
@@ -564,8 +570,8 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
         }}
       />
       {hoverYAxis && (
-        <div className="canvas-tooltip">
-          Y-axis {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Scroll or drag vertically to scale · Double-click to reset
+        <div className="canvas-tooltip axis-tip">
+          Y {yZoom >= 1 ? `×${yZoom.toFixed(1)}` : `÷${(1 / yZoom).toFixed(1)}`} · Drag to scale · Double-click to reset
         </div>
       )}
       {!hoverYAxis && hoverCh !== null && hoverCh < envelope.isotope_mzs.length && (
