@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass
 import multiprocessing
 from pathlib import Path
@@ -12,11 +13,10 @@ from hxscope import __version__
 from hxscope.core.deuterated import (
     analyze_deuterated_peptide,
     estimate_run_rt_drift,
-    fd_control_centroid,
     reference_centroid,
 )
 from hxscope.core.reference import analyze_reference_peptide, reference_rank, reference_sources
-from hxscope.core.uptake import compute_raw_uptake
+from hxscope.core.uptake import compute_raw_uptake, fd_control_centroid
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
 from hxscope.io.fasta import FastaEntry, project_protein
 from hxscope.io.peptide_list import (
@@ -27,8 +27,9 @@ from hxscope.io.peptide_list import (
     preview_peptide_list,
 )
 from hxscope.io.vendor_readers import check_ms_path_readable, ms_path_size_bytes
-from hxscope.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult
+from hxscope.models import AnalysisConfig, FileRole, MSFileSpec, MeasurementResult, PeptideTarget
 from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.reextract import stage_reextraction
 from hxscope.storage.slice_store import SliceStore
 
 ProgressCallback = Callable[[str, int, int, str], None]
@@ -539,6 +540,7 @@ def recalculate_project(
     reextract_raw: bool = False,
     max_workers: int = 4,
     progress_callback: Optional[ProgressCallback] = None,
+    apply_settings: Optional[Callable[[ProjectDB], None]] = None,
 ) -> dict:
     """Recalculate automated peak picking and fits using current project-level config.
 
@@ -547,37 +549,37 @@ def recalculate_project(
     overrides and updating uptake percentages consistently.
     """
     proj_path = Path(project_dir)
-    slice_store = SliceStore(proj_path)
 
     def emit(stage: str, cur: int, tot: int, msg: str) -> None:
         if progress_callback is not None:
             progress_callback(stage, cur, tot, msg)
 
-    with ProjectDB(proj_path) as db:
+    edit_label = "" if reextract_raw else (
+        "Recalculate project (preserve manual)" if preserve_manual else "Recalculate project (reset all)"
+    )
+    with (
+        ProjectDB(proj_path, edit=edit_label) as db,
+        (stage_reextraction(db) if reextract_raw else nullcontext(SliceStore(proj_path))) as slice_store,
+    ):
+        if apply_settings is not None:
+            apply_settings(db)
         targets = db.list_peptides()
         files = db.list_files()
         cfg = db.load_config()
 
-    if not files or not targets:
-        raise ValueError("Project has no MS files or peptides to recalculate.")
+        if not files or not targets:
+            raise ValueError("Project has no MS files or peptides to recalculate.")
 
-    if reextract_raw:
-        for f in files:
-            check_ms_path_readable(f.path)
+        ref_files = [f for f in files if f.role == "reference"]
+        fd_files = [f for f in files if f.role == "fully_deuterated"]
+        deut_files = [f for f in files if f.role == "deuterated"]
+        total_files = len(files)
+        processed = 0
+        unanchored_references = 0
 
-    ref_files = [f for f in files if f.role == "reference"]
-    fd_files = [f for f in files if f.role == "fully_deuterated"]
-    deut_files = [f for f in files if f.role == "deuterated"]
-    total_files = len(files)
-    processed = 0
-
-    edit_label = "" if reextract_raw else (
-        "Recalculate project (preserve manual)" if preserve_manual else "Recalculate project (reset all)"
-    )
-
-    with ProjectDB(proj_path, edit=edit_label) as db:
         if reextract_raw:
-            db.clear_review_edits()
+            for f in files:
+                check_ms_path_readable(f.path)
         if not preserve_manual:
             db.reset_all_peptide_qc()
 
@@ -601,12 +603,17 @@ def recalculate_project(
                 db.save_auto_measurements(results_batch, overwrite_manual=not preserve_manual)
             else:
                 slices = slice_store.read_all_file_slices(f.file_id)
+                anchors = db.reference_anchors(f.file_id)
                 results_batch = []
                 for t in targets:
                     slc = slices.get(t.peptide_id)
                     if slc is None:
                         continue
-                    res, _ = analyze_reference_peptide(t, slc, [], cfg)
+                    res, _ = analyze_reference_peptide(
+                        t, slc, [], cfg, cached_anchor=anchors.get(t.peptide_id)
+                    )
+                    if res.expected_rt_min is None:
+                        unanchored_references += 1
                     results_batch.append(res)
                 if results_batch:
                     db.save_auto_measurements(results_batch, overwrite_manual=not preserve_manual)
@@ -748,6 +755,8 @@ def recalculate_project(
         _recompute_all_uptake_in_db(db, targets, updated_files, cfg)
         manual_total = sum(db.manual_counts_by_file().values())
         conf_counts = db.confidence_summary()
+        if reextract_raw:
+            emit("publishing", total_files, total_files, "Verifying and publishing new slice archives")
 
     emit("done", total_files, total_files, "Recalculation complete")
     return {
@@ -755,6 +764,7 @@ def recalculate_project(
         "peptides_count": len(targets),
         "preserved_manual_rows": manual_total,
         "reextracted_raw": reextract_raw,
+        "unanchored_cached_references": unanchored_references,
         "confidence_counts": conf_counts,
     }
 

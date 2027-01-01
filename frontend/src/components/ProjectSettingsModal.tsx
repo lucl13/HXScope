@@ -255,7 +255,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
     };
   };
 
-  const handleSave = async (closeAfter = true) => {
+  const handleSave = async () => {
     setSaving(true);
     setErr(null);
     setNotice(null);
@@ -263,15 +263,9 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
       const payload = buildValidatedSettingsPayload();
       const updated = await updateProjectSettings(payload);
       onSaved(updated);
-      if (closeAfter) {
-        onClose();
-      } else {
-        setNotice('Saved project parameters and sample table.');
-      }
-      return updated;
+      onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
-      return null;
     } finally {
       setSaving(false);
     }
@@ -280,10 +274,15 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   const handleRecalculate = async () => {
     setErr(null);
     setNotice(null);
-    const saved = await handleSave(false);
-    if (!saved) return;
+    setSaving(true);
     try {
+      const settings = buildValidatedSettingsPayload();
+      if (!project.supports_recalculation_settings) {
+        // Older attached servers ignore settings sent with a recalculation.
+        onSaved(await updateProjectSettings(settings));
+      }
       const started = await recalculateProject({
+        settings,
         preserve_manual: preserveManual,
         reextract_raw: reextractRaw,
       });
@@ -291,14 +290,18 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
         const refreshed = await fetchProject();
         onSaved(refreshed);
         const kept = typeof res?.preserved_manual_rows === 'number' ? res.preserved_manual_rows : 0;
-        setNotice(
-          preserveManual
-            ? `Recalculation complete (${kept} manual override(s) preserved).`
-            : 'Recalculation complete (all rows reset to fresh automated fits).',
-        );
+        const message = preserveManual
+          ? `Recalculation complete (${kept} manual override(s) preserved).`
+          : 'Recalculation complete (all rows reset to fresh automated fits).';
+        const count = Number(res?.unanchored_cached_references ?? 0);
+        setNotice(count > 0
+          ? `${message} Reference fits without an input or cached RT: ${count}. Re-extract from the original files to check MS2 evidence.`
+          : message);
       });
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -661,6 +664,11 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                 </span>
               </label>
 
+              {!project.supports_recalculation_settings && (
+                <div className="settings-warn">
+                  This server saves settings separately. Update it to roll back changes if recalculation fails.
+                </div>
+              )}
               {reextractRaw && missingFiles.length > 0 && (
                 <div className="settings-warn" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <AlertTriangle size={14} style={{ flexShrink: 0 }} />
@@ -1123,7 +1131,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
             <button
               type="button"
               className="btn-primary"
-              onClick={() => handleSave(true)}
+              onClick={handleSave}
               disabled={busy}
             >
               <Save size={13} />

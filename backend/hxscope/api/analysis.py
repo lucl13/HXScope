@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from hxscope.api.state import ProjectSession
 from hxscope.core.chemistry import max_exchangeable_amides
-from hxscope.core.deuterated import evaluate_window_override, fd_control_centroid, reference_centroid
+from hxscope.core.deuterated import evaluate_window_override, reference_centroid
 from hxscope.core.fitting import fit_deuterated_envelope, fit_natural_envelope
 from hxscope.core.pfnet_runner import (
     predict_pfnet_uptake_curve,
@@ -30,7 +30,12 @@ from hxscope.core.pfnet_runner import (
     summarize_pfnet_result,
 )
 from hxscope.core.reference import best_references, file_reference_sources
-from hxscope.core.uptake import build_raw_uptake_series, compute_raw_uptake
+from hxscope.core.uptake import (
+    build_raw_uptake_series,
+    compute_raw_uptake,
+    fd_control_centroid,
+    normalize_peptide_uptake as _normalize_display,
+)
 from hxscope.io.hxms_export import HxmsExportOptions, build_hxms_text
 from hxscope.io.vendor_readers import check_ms_path_readable
 from hxscope.pipeline import (
@@ -136,6 +141,7 @@ class ProjectSettingsRequest(BaseModel):
 
 
 class RecalculateProjectRequest(BaseModel):
+    settings: Optional[ProjectSettingsRequest] = None
     preserve_manual: bool = True
     reextract_raw: bool = False
 
@@ -287,31 +293,6 @@ def _find_linked_fd_centroid(
               and f.file_id in meas_by_fid]
     valid = [v for v in values if v is not None]
     return float(np.mean(valid)) if valid else None
-
-
-def _normalize_display(rows, files, target, cfg):
-    """Normalize samples to the peptide mean after group-specific zero correction."""
-    controls = {}
-    values, retention = [], []
-    for m in rows:
-        f = files[m.file_id]
-        if f.role == "fully_deuterated" and fd_control_centroid(m) is not None:
-            controls.setdefault(f.reference_group, []).append(m.uptake_da)
-            values.append(m.uptake_da)
-            if m.uptake_pct is not None:
-                retention.append(m.uptake_pct)
-    means = {k: float(np.mean(v)) for k, v in controls.items()}
-    measured = float(np.mean(values)) if values else None
-    denom = measured or target.max_exchangeable * cfg.d2o_fraction
-    for m in rows:
-        f = files[m.file_id]
-        if f.role == "deuterated" and m.uptake_da is not None:
-            m.uptake_pct = 100 * m.uptake_da / denom if denom > 0 else None
-    return {
-        "fd_by_group": means,
-        "fd_uptake_da": measured,
-        "fd_uptake_pct": float(np.mean(retention)) if retention else None,
-    }
 
 
 def _xic_for_slice(
@@ -837,6 +818,73 @@ def _session(request: Request) -> ProjectSession:
     return session
 
 
+def _apply_project_settings(db: ProjectDB, payload: ProjectSettingsRequest) -> None:
+    if payload.name is not None and payload.name.strip():
+        db.set_meta("name", payload.name.strip())
+    if payload.protein_name is not None:
+        db.set_meta("protein_name", payload.protein_name.strip())
+    if payload.protein_sequence is not None:
+        seq_clean = "".join(payload.protein_sequence.upper().split())
+        db.set_meta("protein_sequence", seq_clean)
+
+    cfg = db.load_config()
+    uptake_params_changed = False
+    if payload.d2o_fraction is not None and 0.01 <= payload.d2o_fraction <= 1.0:
+        if abs(cfg.d2o_fraction - payload.d2o_fraction) > 1e-6:
+            cfg.d2o_fraction = float(payload.d2o_fraction)
+            uptake_params_changed = True
+    if payload.ppm_tolerance is not None and 0.5 <= payload.ppm_tolerance <= 100.0:
+        cfg.ppm_tolerance = float(payload.ppm_tolerance)
+    if payload.default_fit_mode is not None:
+        cfg.default_fit_mode = payload.default_fit_mode
+    if (
+        payload.ref_rt_search_half_width_min is not None
+        and 0.1 <= payload.ref_rt_search_half_width_min <= 15.0
+    ):
+        cfg.ref_rt_search_half_width_min = float(payload.ref_rt_search_half_width_min)
+    if (
+        payload.deut_rt_search_half_width_min is not None
+        and 0.1 <= payload.deut_rt_search_half_width_min <= 15.0
+    ):
+        cfg.deut_rt_search_half_width_min = float(payload.deut_rt_search_half_width_min)
+    nterm_changed = False
+    if payload.nterm_fast_exchange is not None and 0 <= payload.nterm_fast_exchange <= 4:
+        if int(cfg.nterm_fast_exchange) != int(payload.nterm_fast_exchange):
+            cfg.nterm_fast_exchange = int(payload.nterm_fast_exchange)
+            nterm_changed = True
+            uptake_params_changed = True
+    db.save_config(cfg)
+
+    if nterm_changed:
+        for p in db.list_peptides():
+            new_max = max_exchangeable_amides(p.sequence, cfg.nterm_fast_exchange)
+            db.update_peptide_max_exchangeable(p.peptide_id, new_max)
+
+    previous = _uptake_links(db, db.list_files())
+    if payload.files:
+        for item in payload.files:
+            t_sec = (
+                0.0
+                if item.role == "reference"
+                else (-1.0 if item.role == "fully_deuterated" else float(item.timepoint_sec))
+            )
+            db.update_file_metadata(
+                item.file_id,
+                role=item.role,
+                state=item.state.strip() or "default",
+                timepoint_sec=t_sec,
+                replicate=max(1, int(item.replicate)),
+                reference_group=item.reference_group.strip() or "default",
+            )
+
+    files = _sort_files(db.list_files())
+    affected = {fid for fid, links in _uptake_links(db, files).items()
+                if uptake_params_changed or previous.get(fid) != links}
+    if affected:
+        for target in db.list_peptides():
+            _recompute_uptake(db, target, files, cfg, affected)
+
+
 def build_analysis_router() -> APIRouter:
     router = APIRouter(prefix="/api", tags=["analysis"])
 
@@ -906,6 +954,7 @@ def build_analysis_router() -> APIRouter:
             manual_counts = db.manual_counts_by_file()
             return {
                 "loaded": True,
+                "supports_recalculation_settings": True,
                 "name": db.get_meta("name", Path(session.project_dir).stem),
                 "project_dir": str(session.project_dir),
                 "protein_name": db.get_meta("protein_name"),
@@ -1147,70 +1196,7 @@ def build_analysis_router() -> APIRouter:
         session = _session(request)
         session.require_open()
         with session.open_db("Project settings") as db:
-            if payload.name is not None and payload.name.strip():
-                db.set_meta("name", payload.name.strip())
-            if payload.protein_name is not None:
-                db.set_meta("protein_name", payload.protein_name.strip())
-            if payload.protein_sequence is not None:
-                seq_clean = "".join(payload.protein_sequence.upper().split())
-                db.set_meta("protein_sequence", seq_clean)
-
-            cfg = db.load_config()
-            uptake_params_changed = False
-            if payload.d2o_fraction is not None and 0.01 <= payload.d2o_fraction <= 1.0:
-                if abs(cfg.d2o_fraction - payload.d2o_fraction) > 1e-6:
-                    cfg.d2o_fraction = float(payload.d2o_fraction)
-                    uptake_params_changed = True
-            if payload.ppm_tolerance is not None and 0.5 <= payload.ppm_tolerance <= 100.0:
-                cfg.ppm_tolerance = float(payload.ppm_tolerance)
-            if payload.default_fit_mode is not None:
-                cfg.default_fit_mode = payload.default_fit_mode
-            if (
-                payload.ref_rt_search_half_width_min is not None
-                and 0.1 <= payload.ref_rt_search_half_width_min <= 15.0
-            ):
-                cfg.ref_rt_search_half_width_min = float(payload.ref_rt_search_half_width_min)
-            if (
-                payload.deut_rt_search_half_width_min is not None
-                and 0.1 <= payload.deut_rt_search_half_width_min <= 15.0
-            ):
-                cfg.deut_rt_search_half_width_min = float(payload.deut_rt_search_half_width_min)
-            nterm_changed = False
-            if payload.nterm_fast_exchange is not None and 0 <= payload.nterm_fast_exchange <= 4:
-                if int(cfg.nterm_fast_exchange) != int(payload.nterm_fast_exchange):
-                    cfg.nterm_fast_exchange = int(payload.nterm_fast_exchange)
-                    nterm_changed = True
-                    uptake_params_changed = True
-            db.save_config(cfg)
-
-            if nterm_changed:
-                for p in db.list_peptides():
-                    new_max = max_exchangeable_amides(p.sequence, cfg.nterm_fast_exchange)
-                    db.update_peptide_max_exchangeable(p.peptide_id, new_max)
-
-            previous = _uptake_links(db, db.list_files())
-            if payload.files:
-                for item in payload.files:
-                    t_sec = (
-                        0.0
-                        if item.role == "reference"
-                        else (-1.0 if item.role == "fully_deuterated" else float(item.timepoint_sec))
-                    )
-                    db.update_file_metadata(
-                        item.file_id,
-                        role=item.role,
-                        state=item.state.strip() or "default",
-                        timepoint_sec=t_sec,
-                        replicate=max(1, int(item.replicate)),
-                        reference_group=item.reference_group.strip() or "default",
-                    )
-
-            files = _sort_files(db.list_files())
-            affected = {fid for fid, links in _uptake_links(db, files).items()
-                        if uptake_params_changed or previous.get(fid) != links}
-            if affected:
-                for target in db.list_peptides():
-                    _recompute_uptake(db, target, files, cfg, affected)
+            _apply_project_settings(db, payload)
 
         session.invalidate_slice_cache()
         return get_project(request)
@@ -1237,6 +1223,15 @@ def build_analysis_router() -> APIRouter:
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        progress = request.app.state.mcp_server.progress
+        if progress.store is session.slice_store and progress.data.get("state") in {"running", "paused"}:
+            raise HTTPException(409, "Stop the active QC run before recalculating.")
+        settings = payload.settings
+        if settings and settings.ppm_tolerance is not None and not payload.reextract_raw:
+            with session.open_db() as db:
+                if settings.ppm_tolerance != db.load_config().ppm_tolerance:
+                    raise HTTPException(409, "Changing ppm tolerance requires re-extraction from original MS files.")
+
         if payload.reextract_raw:
             with session.open_db() as db:
                 for f in db.list_files():
@@ -1255,12 +1250,13 @@ def build_analysis_router() -> APIRouter:
                 proj_dir,
                 preserve_manual=payload.preserve_manual,
                 reextract_raw=payload.reextract_raw,
+                apply_settings=(lambda db: _apply_project_settings(db, settings)) if settings else None,
                 progress_callback=on_progress,
             )
             session.invalidate_slice_cache()
             return res
 
-        job = request.app.state.jobs.submit(worker)
+        job = request.app.state.jobs.submit(worker, exclusive=True)
         return {"job_id": job.job_id, "status": job.status}
 
     @router.post("/project/files/add")

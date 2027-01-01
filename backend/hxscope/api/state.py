@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from hxscope.storage.project_db import ProjectDB
+from hxscope.storage.reextract import recover_reextraction
 from hxscope.storage.slice_store import SliceStore
 
 
@@ -97,6 +98,7 @@ class ProjectSession:
             claim = None
             if os.environ.get("HXSCOPE_DESKTOP_SESSION") == "1":
                 claim = owner._claim if owner.project_dir == p else stack.enter_context(_claim(p))
+            recover_reextraction(p)
             with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if not {"project_meta", "peptides", "ms_files", "measurements"} <= tables:

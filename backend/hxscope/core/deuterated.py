@@ -13,6 +13,7 @@ from hxscope.core.fitting import (
 )
 from hxscope.core.scoring import assign_confidence, compute_aliasing_ratio, rt_interval_iou
 from hxscope.core.uptake import compute_raw_uptake
+from hxscope.core.uptake import fd_control_centroid as fd_control_centroid
 from hxscope.core.xic import (
     PeptideSlice,
     WindowIntegralCache,
@@ -83,18 +84,13 @@ def analyze_deuterated_peptide(
     rts = slc.scan_rts.astype(np.float64)
     xic = slice_xic_trace(slc)
 
-    ref_centroid: Optional[float] = None
     expected_rt: Optional[float] = None
     ref_width = 0.25
     if ref_result is not None and ref_result.observed_centroid_mz > 0:
-        ref_centroid = ref_result.observed_centroid_mz
         expected_rt = ref_result.apex_rt_min + run_drift_min
         ref_width = max(config.min_rt_width_min, ref_result.rt_end_min - ref_result.rt_start_min)
     elif target.input_rt_min is not None:
         expected_rt = target.input_rt_min + run_drift_min
-        ref_centroid = target.natural_centroid_mz
-    else:
-        ref_centroid = target.natural_centroid_mz
 
     if len(rts) == 0 or float(xic.max()) <= 0.0:
         empty_fit = fit_deuterated_envelope(
@@ -199,14 +195,6 @@ def analyze_deuterated_peptide(
 
     assert best_out is not None
     return best_out
-
-
-def fd_control_centroid(control: MeasurementResult) -> Optional[float]:
-    if (control.confidence == "excluded" or control.uptake_da is None
-            or not np.isfinite(control.uptake_da) or control.uptake_da <= 0):
-        return None
-    mz = control.observed_centroid_mz if control.fit_mode == "centroid" else control.fitted_centroid_mz
-    return mz if mz > 0 and np.isfinite(mz) else None
 
 
 def reference_centroid(target: PeptideTarget, ref: Optional[MeasurementResult]) -> float:

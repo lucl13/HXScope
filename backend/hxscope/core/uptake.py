@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
 
-from hxscope.models import MSFileSpec, MeasurementResult
+from hxscope.models import AnalysisConfig, MSFileSpec, MeasurementResult, PeptideTarget
 
 
 @dataclass
@@ -39,6 +40,43 @@ class RawUptakeTimeSummary:
     sd_da: Optional[float]
     mean_pct: Optional[float]
     sd_pct: Optional[float]
+
+
+def fd_control_centroid(control: MeasurementResult) -> Optional[float]:
+    if (control.confidence == "excluded" or control.uptake_da is None
+            or not np.isfinite(control.uptake_da) or control.uptake_da <= 0):
+        return None
+    mz = control.observed_centroid_mz if control.fit_mode == "centroid" else control.fitted_centroid_mz
+    return mz if mz > 0 and np.isfinite(mz) else None
+
+
+def normalize_peptide_uptake(
+    rows: Collection[MeasurementResult],
+    files: dict[int, MSFileSpec],
+    target: PeptideTarget,
+    cfg: AnalysisConfig,
+) -> dict:
+    """Update sample %D in memory using the mean of all valid FD replicates."""
+    controls = {}
+    values, retention = [], []
+    for m in rows:
+        f = files[m.file_id]
+        if f.role == "fully_deuterated" and fd_control_centroid(m) is not None:
+            controls.setdefault(f.reference_group, []).append(m.uptake_da)
+            values.append(m.uptake_da)
+            if m.uptake_pct is not None:
+                retention.append(m.uptake_pct)
+    means = {k: float(np.mean(v)) for k, v in controls.items()}
+    measured = float(np.mean(values)) if values else None
+    denom = measured or target.max_exchangeable * cfg.d2o_fraction
+    for m in rows:
+        if files[m.file_id].role == "deuterated" and m.uptake_da is not None:
+            m.uptake_pct = 100 * m.uptake_da / denom if denom > 0 else None
+    return {
+        "fd_by_group": means,
+        "fd_uptake_da": measured,
+        "fd_uptake_pct": float(np.mean(retention)) if retention else None,
+    }
 
 
 def compute_raw_uptake(

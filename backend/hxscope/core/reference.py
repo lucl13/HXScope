@@ -123,6 +123,8 @@ def analyze_reference_peptide(
     slc: PeptideSlice,
     ms2_triggers: list[MS2Trigger],
     config: AnalysisConfig,
+    *,
+    cached_anchor: Optional[tuple[float, str]] = None,
 ) -> tuple[MeasurementResult, EnvelopeFitResult]:
     """Find and score the non-deuterated reference peak for one peptide target."""
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
@@ -139,8 +141,15 @@ def analyze_reference_peptide(
         if ms2_rts:
             expected_rt = float(np.median(ms2_rts))
             search_source = "ms2_trigger"
+        elif cached_anchor is not None:
+            expected_rt, search_source = cached_anchor
         else:
             search_source = "full_gradient"
+
+    def status(note: str) -> str:
+        if note == "OK" or search_source == "cached_rt":
+            return f"{note} ({search_source})"
+        return note
 
     if len(rts) == 0 or float(xic.max()) <= 0.0:
         empty_fit = fit_natural_envelope(
@@ -168,7 +177,7 @@ def analyze_reference_peptide(
                 aliasing_ratio=0.0,
                 confidence="low",
                 is_manual=False,
-                status_note="No MS1 signal extracted",
+                status_note=status("No MS1 signal extracted"),
             ),
             empty_fit,
         )
@@ -273,6 +282,6 @@ def analyze_reference_peptide(
         aliasing_ratio=best_alias,
         confidence=conf,
         is_manual=False,
-        status_note=note if note != "OK" else f"OK ({search_source})",
+        status_note=status(note),
     )
     return result, best_fit

@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Literal, Optional
 
 JobStatus = Literal["queued", "running", "completed", "failed"]
+
+
+class ProjectInUseError(RuntimeError):
+    pass
 
 
 @dataclass
@@ -49,15 +54,38 @@ class JobManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, JobState] = {}
+        self._requests = 0
+        self._exclusive: JobState | None = None
+
+    @contextmanager
+    def project_request(self):
+        with self._lock:
+            if self._exclusive and self._exclusive.status == "running":
+                raise ProjectInUseError("Wait for project recalculation to finish.")
+            self._requests += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._requests -= 1
 
     def submit(
         self,
         worker_fn: Callable[[Callable[[str, int, int, str], None]], dict],
         name: str = "HX-MS project",
+        *,
+        exclusive: bool = False,
     ) -> JobState:
         job_id = uuid.uuid4().hex[:12]
         state = JobState(job_id=job_id, name=name, status="running", stage="starting", message="Starting build")
         with self._lock:
+            if self._exclusive and self._exclusive.status == "running":
+                raise ProjectInUseError("Wait for project recalculation to finish.")
+            if exclusive:
+                # The request submitting this job already holds one slot.
+                if self._requests > 1 or any(job.status == "running" for job in self._jobs.values()):
+                    raise ProjectInUseError("Another project operation is active. Try again when it finishes.")
+                self._exclusive = state
             self._jobs[job_id] = state
 
         def on_progress(stage: str, cur: int, tot: int, msg: str) -> None:
@@ -88,7 +116,12 @@ class JobManager:
                     state.updated_at = datetime.now(timezone.utc).isoformat()
 
         thread = threading.Thread(target=run, daemon=True, name=f"openhde-job-{job_id}")
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            with self._lock:
+                state.status = "failed"
+            raise
         return state
 
     def recent(self) -> list[dict]:

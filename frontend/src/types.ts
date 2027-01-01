@@ -129,6 +129,7 @@ export interface PlotColorsConfig {
 
 export interface ProjectSummary {
   loaded: boolean;
+  supports_recalculation_settings?: boolean;
   name?: string;
   project_dir: string | null;
   protein_name?: string | null;

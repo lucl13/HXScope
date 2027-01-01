@@ -20,9 +20,31 @@ from hxscope.api.pfnet import build_pfnet_router
 from hxscope.api.state import BACKEND_ID, ProjectBusyError, ProjectSession
 from hxscope.api.structure import build_structure_router
 from hxscope.core import native
-from hxscope.jobs.runner import JobManager
+from hxscope.jobs.runner import JobManager, ProjectInUseError
 from hxscope.mcp.local import LocalAccess, advertised_server
 from hxscope.storage.slice_store import SliceArchiveError
+
+
+class _ProjectAccess:
+    """Keep readers and edits out of the archive publication window."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "").rstrip("/")
+        if (
+            scope["type"] != "http"
+            or (not path.startswith("/api/") and path != "/mcp")
+            or path in {"/api/health", "/api/jobs", "/api/mcp/live"}
+            or path.startswith("/api/jobs/")
+        ):
+            return await self.app(scope, receive, send)
+        try:
+            with scope["app"].state.jobs.project_request():
+                await self.app(scope, receive, send)
+        except ProjectInUseError as exc:
+            await JSONResponse({"detail": str(exc)}, status_code=409)(scope, receive, send)
 
 
 def _resolve_default_frontend_dist() -> Optional[Path]:
@@ -60,6 +82,7 @@ def create_app(
             app.state.mcp_server.close()
 
     app = FastAPI(title="HXScope API", version=__version__, lifespan=lifespan)
+    app.add_middleware(_ProjectAccess)
     app.add_middleware(LocalAccess)
     app.state.mcp_instance = secrets.token_hex(16)
 

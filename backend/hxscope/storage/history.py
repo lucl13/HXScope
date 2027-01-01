@@ -20,7 +20,7 @@ _KEYS = {
 }
 
 
-def backup(folder: Path):
+def backup(folder: Path, *, prune: bool = True):
     directory = folder / ".hxscope-backups"
     directory.mkdir(mode=0o700, exist_ok=True)
     today = directory / datetime.now(timezone.utc).strftime("review-%Y-%m-%d.sqlite")
@@ -32,7 +32,12 @@ def backup(folder: Path):
             with closing(sqlite3.connect(stage)) as target:
                 source.backup(target)
         os.replace(stage, today)
-    for old in sorted(directory.glob("review-????-??-??.sqlite"))[:-3]:
+    if prune:
+        prune_backups(folder)
+
+
+def prune_backups(folder: Path) -> None:
+    for old in sorted((folder / ".hxscope-backups").glob("review-????-??-??.sqlite"))[:-3]:
         old.unlink(missing_ok=True)
 
 

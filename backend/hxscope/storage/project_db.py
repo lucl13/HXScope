@@ -6,10 +6,12 @@ import csv
 import dataclasses
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional, Sequence
 
+from hxscope.core.uptake import normalize_peptide_uptake
 from hxscope.models import (
     AnalysisConfig,
     ConfidenceLevel,
@@ -17,6 +19,7 @@ from hxscope.models import (
     MeasurementResult,
     PeptideTarget,
 )
+from hxscope.storage.reextract import recover_reextraction
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -148,9 +151,11 @@ class ProjectDB:
 
     def __init__(self, project_dir: str | Path, edit: str = "") -> None:
         self.edit = None
+        self._defer_commits = False
         self.project_dir = Path(project_dir)
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.project_dir / "project.sqlite"
+        recover_reextraction(self.project_dir)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_SQL)
@@ -162,8 +167,19 @@ class ProjectDB:
             self.edit = ReviewEdit(self.conn, self.project_dir, edit)
 
     def _commit(self):
-        if self.edit is None:
+        if self.edit is None and not self._defer_commits:
             self.conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Group repository writes outside the undo stack."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        self._defer_commits = True
+        try:
+            with self.conn:
+                yield
+        finally:
+            self._defer_commits = False
 
     def _ensure_migrations(self) -> None:
         cols = {
@@ -401,10 +417,27 @@ class ProjectDB:
         """Clear project-wide undo stack after disk-level structural changes (.slices mutated)."""
         from hxscope.storage.history import backup, ensure_history
 
-        backup(self.project_dir)
+        backup(self.project_dir, prune=not self._defer_commits)
         ensure_history(self.conn)
         self.conn.execute("DELETE FROM review_edits")
         self._commit()
+
+    def _invalidate_sample_rt(self, file_id: int, role: str) -> None:
+        # A sample's drift-corrected RT is not evidence of an MS2 trigger.
+        if role != "reference" or not self.conn.execute(
+            "SELECT 1 FROM ms_files WHERE file_id = ? AND role != 'reference'", (file_id,)
+        ).fetchone():
+            return
+        self.conn.execute(
+            """
+            UPDATE measurements
+            SET auto_json = json_set(auto_json, '$.expected_rt_min', NULL, '$.rt_delta_min', NULL),
+                active_json = CASE WHEN is_manual THEN active_json
+                    ELSE json_set(active_json, '$.expected_rt_min', NULL, '$.rt_delta_min', NULL) END
+            WHERE file_id = ?
+            """,
+            (file_id,),
+        )
 
     def update_file_metadata(
         self,
@@ -417,6 +450,7 @@ class ProjectDB:
         reference_group: str,
     ) -> bool:
         """Update editable sample metadata in place without triggering cascade deletes."""
+        self._invalidate_sample_rt(file_id, role)
         cur = self.conn.execute(
             """
             UPDATE ms_files
@@ -438,6 +472,7 @@ class ProjectDB:
     # -- MS Files --
 
     def save_file(self, spec: MSFileSpec, run_drift_min: float = 0.0) -> None:
+        self._invalidate_sample_rt(spec.file_id, spec.role)
         self.conn.execute(
             """
             INSERT INTO ms_files(
@@ -659,6 +694,26 @@ class ProjectDB:
         self._commit()
         return file_id, restored
 
+    def reference_anchors(self, file_id: int) -> dict[int, tuple[float, str]]:
+        """Load reference RT evidence independently of active manual windows."""
+        rows = self.conn.execute(
+            """
+            SELECT peptide_id, auto_json
+            FROM measurements JOIN peptides USING (peptide_id) JOIN ms_files USING (file_id)
+            WHERE file_id = ? AND role = 'reference' AND input_rt_min IS NULL
+            """,
+            (file_id,),
+        )
+        anchors = {}
+        for pid, raw in rows:
+            auto = json.loads(raw)
+            rt = auto.get("expected_rt_min")
+            if rt is not None:
+                # Some legacy auto payloads contain a manual fit with an unverified RT source.
+                legacy = auto.get("is_manual") or auto.get("status_note", "").endswith("(cached_rt)")
+                anchors[pid] = rt, "cached_rt" if legacy else "ms2_trigger"
+        return anchors
+
     def get_measurement(
         self, peptide_id: int, file_id: int
     ) -> Optional[MeasurementResult]:
@@ -740,6 +795,9 @@ class ProjectDB:
         meas_by_pid: dict[int, list[MeasurementResult]] = {}
         for m in measurements:
             meas_by_pid.setdefault(m.peptide_id, []).append(m)
+        cfg = self.load_config()
+        for pid, rows in meas_by_pid.items():
+            normalize_peptide_uptake(rows, files, peptides[pid], cfg)
         pep_qc_cache: dict[int, tuple[ConfidenceLevel, bool]] = {
             pid: derive_peptide_qc(p, meas_by_pid.get(pid, []), files)
             for pid, p in peptides.items()

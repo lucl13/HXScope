@@ -325,6 +325,7 @@ export function updateProjectSettings(body: {
 }
 
 export function recalculateProject(body: {
+  settings: Parameters<typeof updateProjectSettings>[0];
   preserve_manual: boolean;
   reextract_raw: boolean;
 }): Promise<{ job_id: string; status: string }> {
