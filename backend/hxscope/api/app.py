@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -82,6 +83,7 @@ def create_app(
             app.state.mcp_server.close()
 
     app = FastAPI(title="HXScope API", version=__version__, lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.add_middleware(_ProjectAccess)
     app.add_middleware(LocalAccess)
     app.state.mcp_instance = secrets.token_hex(16)

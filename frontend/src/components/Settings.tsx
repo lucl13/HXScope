@@ -5,6 +5,7 @@ import { keyCombo, mac, matchKey, original, shortcut, usePreferences } from '../
 import { useDesktopActivity } from './Desktop';
 import { hasActiveProject } from '../api';
 import { HistoryLimitSetting } from './HistoryLimitSetting';
+import { SliceCacheSetting } from './SliceCacheSetting';
 import './settings.css';
 
 const sections = [
@@ -149,6 +150,7 @@ export function SettingsPanel() {
           <p className="pref-hint">Batch QC uses up to this many processes on the local or SSH host,
             limited by available CPUs. The default is 4. Changes apply to the next peptide.</p>
           {hasActiveProject() && <HistoryLimitSetting/>}
+          {hasActiveProject() && <SliceCacheSetting/>}
         </>}
         {section === 'Updates' && <>
           <label className="pref-row">Automatically check for updates

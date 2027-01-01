@@ -151,6 +151,28 @@ export const setHistoryLimit = (max_history: number) =>
     method: 'PUT', body: JSON.stringify({ max_history }),
   });
 
+export type SliceCacheSettings = {
+  slice_cache_mb: number;
+  default_mb: number;
+  min_mb: number;
+  max_mb: number;
+  limit_bytes: number;
+  limit_mb: number;
+  used_bytes: number;
+  base_entries: number;
+  mobility_entries: number;
+  cached_slices: number;
+};
+
+export const fetchSliceCache = () =>
+  jsonFetch<SliceCacheSettings>('/api/project/cache');
+
+export const setSliceCacheLimit = (slice_cache_mb: number) =>
+  jsonFetch<SliceCacheSettings>('/api/project/cache', {
+    method: 'PUT',
+    body: JSON.stringify({ slice_cache_mb }),
+  });
+
 export const hasActiveProject = () => !!projectPath;
 export class NoHistoryError extends Error {}
 export const moveHistory = (direction: 'undo' | 'redo') =>
@@ -230,9 +252,10 @@ export function fetchPeptideDetail(peptideId: number, signal?: AbortSignal): Pro
   return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}`, signal ? { signal } : undefined);
 }
 
-export async function fetchMobilograms(peptideId: number, signal: AbortSignal) {
+export async function fetchMobilograms(peptideId: number, signal: AbortSignal, fileId?: number) {
   await writeQueue;
-  return jsonFetch<Mobilograms>(`/api/peptides/${peptideId}/mobilograms`, { signal });
+  const qs = fileId !== undefined ? `?file_id=${encodeURIComponent(String(fileId))}` : '';
+  return jsonFetch<Mobilograms>(`/api/peptides/${peptideId}/mobilograms${qs}`, { signal });
 }
 
 export function fetchUptakeGrid(): Promise<UptakeGridResponse> {

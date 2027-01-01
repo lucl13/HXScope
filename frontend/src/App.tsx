@@ -1,4 +1,4 @@
-import { MobilityProvider } from './components/Mobilogram';
+import { MobilityProvider, cacheMobilograms, clearMobilogramCache } from './components/Mobilogram';
 import { SpectrumDivider, SpectrumLayout } from './components/SpectrumLayout';
 import { matchKey, shortcut, usePreferences } from './shortcuts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -47,6 +47,7 @@ import {
   setQcWorkers,
   controlQc,
   fetchMcpStatus,
+  fetchMobilograms,
   fetchPeptideDetail,
   fetchProject,
   fetchUptakeGrid,
@@ -345,15 +346,46 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const selection = useRef(activePeptideId);
   selection.current = activePeptideId;
   const reading = useRef<AbortController>();
-  useEffect(() => () => reading.current?.abort(), []);
-  const loadPeptide = useCallback(async (peptideId: number) => {
+  const prefetchCacheRef = useRef<Map<number, { data: PeptideDetailResponse; projectDir: string }>>(new Map());
+  const prefetchInFlightRef = useRef<
+    Map<number, { controller: AbortController; promise: Promise<PeptideDetailResponse | null>; projectDir: string }>
+  >(new Map());
+  const prefetchQueueRef = useRef<number[]>([]);
+  const currentProjectDirRef = useRef<string>(project?.project_dir ?? '');
+
+  const resetPrefetchPipeline = useCallback(() => {
+    prefetchCacheRef.current.clear();
+    clearMobilogramCache();
+    prefetchQueueRef.current = [];
+    for (const entry of prefetchInFlightRef.current.values()) {
+      entry.controller.abort();
+    }
+    prefetchInFlightRef.current.clear();
+  }, []);
+
+  if (currentProjectDirRef.current !== (project?.project_dir ?? '')) {
+    currentProjectDirRef.current = project?.project_dir ?? '';
+    prefetchCacheRef.current.clear();
+    clearMobilogramCache();
+    prefetchQueueRef.current = [];
+    for (const entry of prefetchInFlightRef.current.values()) {
+      entry.controller.abort();
+    }
+    prefetchInFlightRef.current.clear();
+  }
+  useEffect(() => () => {
+    reading.current?.abort();
+    for (const entry of prefetchInFlightRef.current.values()) {
+      entry.controller.abort();
+    }
+    prefetchInFlightRef.current.clear();
+  }, []);
+
+  const loadPeptide = useCallback(async (peptideId: number, force = false) => {
     if (selection.current !== peptideId) return;
     reading.current?.abort();
     const request = reading.current = new AbortController();
-    try {
-      setError(null);
-      const data = await fetchPeptideDetail(peptideId, request.signal);
-      if (request.signal.aborted || selection.current !== peptideId) return;
+    const applyLoaded = (data: PeptideDetailResponse) => {
       setDetail(data);
       const pendingFid = pendingFocus.current?.pid === peptideId ? pendingFocus.current.fid : null;
       pendingFocus.current = null;
@@ -369,16 +401,135 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           return firstDeut ? firstDeut.file.file_id : (data.rows[0]?.file.file_id ?? null);
         });
       }
+    };
+    try {
+      setError(null);
+      if (!force) {
+        const cached = prefetchCacheRef.current.get(peptideId);
+        if (cached && cached.projectDir === currentProjectDirRef.current) {
+          // Promote in LRU while retaining in-flight sliding-window prefetches uninterrupted.
+          prefetchCacheRef.current.delete(peptideId);
+          prefetchCacheRef.current.set(peptideId, cached);
+          applyLoaded(cached.data);
+          return;
+        }
+        const inFlight = prefetchInFlightRef.current.get(peptideId);
+        if (inFlight && inFlight.projectDir === currentProjectDirRef.current) {
+          const joined = await inFlight.promise;
+          if (request.signal.aborted || selection.current !== peptideId) return;
+          if (joined) {
+            applyLoaded(joined);
+            return;
+          }
+        }
+      } else {
+        resetPrefetchPipeline();
+      }
+      const data = await fetchPeptideDetail(peptideId, request.signal);
+      if (request.signal.aborted || selection.current !== peptideId) return;
+      prefetchCacheRef.current.set(peptideId, { data, projectDir: currentProjectDirRef.current });
+      if (prefetchCacheRef.current.size > 48) {
+        const oldest = prefetchCacheRef.current.keys().next().value;
+        if (oldest !== undefined) prefetchCacheRef.current.delete(oldest);
+      }
+      applyLoaded(data);
     } catch (err) {
       if (!request.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     }
-  }, [scrollToFileRow]);
+  }, [scrollToFileRow, resetPrefetchPipeline]);
 
   useEffect(() => {
     if (activePeptideId !== null) {
       loadPeptide(activePeptideId);
     }
   }, [activePeptideId, loadPeptide, project?.project_dir]);
+
+  // Sliding-window prefetch pipeline (+1..+5, -1) that keeps in-window requests alive across rapid J/K jumps.
+  useEffect(() => {
+    if (mainTab !== 'detail' || !detail || activePeptideId === null || detail.peptide.peptide_id !== activePeptideId) {
+      return;
+    }
+    const projDir = currentProjectDirRef.current;
+    const projectHasMobility = Boolean(project?.files?.some((f) => f.has_mobility));
+    const ids = filteredPeptideIds.length > 0
+      ? filteredPeptideIds
+      : (project?.peptides?.map((p) => p.peptide_id) ?? []);
+    const idx = ids.indexOf(activePeptideId);
+    if (idx < 0) return;
+
+    const windowIds = [
+      ids[idx + 1],
+      ids[idx + 2],
+      ids[idx + 3],
+      ids[idx + 4],
+      ids[idx + 5],
+      ids[idx - 1],
+    ].filter((id): id is number => id !== undefined);
+    const windowSet = new Set<number>(windowIds);
+    windowSet.add(activePeptideId);
+
+    // Abort only stale prefetches that have fallen outside the active sliding window.
+    for (const [fid, entry] of Array.from(prefetchInFlightRef.current.entries())) {
+      if (!windowSet.has(fid) || entry.projectDir !== projDir) {
+        entry.controller.abort();
+        prefetchInFlightRef.current.delete(fid);
+      }
+    }
+
+    prefetchQueueRef.current = windowIds.filter(
+      (id) => !prefetchCacheRef.current.has(id) && !prefetchInFlightRef.current.has(id),
+    );
+
+    const pump = () => {
+      while (prefetchInFlightRef.current.size < 2 && prefetchQueueRef.current.length > 0) {
+        const nextId = prefetchQueueRef.current.shift()!;
+        if (
+          currentProjectDirRef.current !== projDir ||
+          prefetchCacheRef.current.has(nextId) ||
+          prefetchInFlightRef.current.has(nextId)
+        ) {
+          continue;
+        }
+        const controller = new AbortController();
+        const promise = (async (): Promise<PeptideDetailResponse | null> => {
+          try {
+            const [prefetched, mob] = await Promise.all([
+              fetchPeptideDetail(nextId, controller.signal),
+              projectHasMobility
+                ? fetchMobilograms(nextId, controller.signal).catch(() => null)
+                : Promise.resolve(null),
+            ]);
+            if (controller.signal.aborted || currentProjectDirRef.current !== projDir) return null;
+            prefetchCacheRef.current.delete(nextId);
+            prefetchCacheRef.current.set(nextId, { data: prefetched, projectDir: projDir });
+            if (mob) {
+              cacheMobilograms(projDir, prefetched, mob);
+            }
+            if (prefetchCacheRef.current.size > 48) {
+              const oldest = prefetchCacheRef.current.keys().next().value;
+              if (oldest !== undefined) prefetchCacheRef.current.delete(oldest);
+            }
+            return prefetched;
+          } catch {
+            return null;
+          } finally {
+            if (prefetchInFlightRef.current.get(nextId)?.controller === controller) {
+              prefetchInFlightRef.current.delete(nextId);
+            }
+            if (currentProjectDirRef.current === projDir) {
+              pump();
+            }
+          }
+        })();
+        prefetchInFlightRef.current.set(nextId, { controller, promise, projectDir: projDir });
+      }
+    };
+
+    const raf = window.requestAnimationFrame(pump);
+    return () => {
+      window.cancelAnimationFrame(raf);
+    };
+  }, [mainTab, detail, activePeptideId, filteredPeptideIds, project?.peptides, project?.files]);
 
   useEffect(() => {
     if ((mainTab === 'grid' || mainTab === 'structure') && project?.loaded) {
@@ -402,11 +553,12 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     setError(null);
     setProject(summary);
     gridDirtyRef.current = true;
-    if (selection.current !== null) void loadPeptide(selection.current);
+    if (selection.current !== null) void loadPeptide(selection.current, true);
     if (mainTab === 'grid' || mainTab === 'structure') void loadUptakeGrid(true);
   }), [project?.project_dir, mainTab, loadPeptide, loadUptakeGrid]);
 
   const applyUpdatedDetail = useCallback((updated: PeptideDetailResponse) => {
+    resetPrefetchPipeline();
     if (updated.peptide.peptide_id === selection.current) setDetail(updated);
     gridDirtyRef.current = true;
     setProject((prev) => {
@@ -559,7 +711,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       const summary = await moveHistory(direction);
       setProject(summary);
       gridDirtyRef.current = true;
-      if (selection.current !== null) await loadPeptide(selection.current);
+      resetPrefetchPipeline();
+      if (selection.current !== null) await loadPeptide(selection.current, true);
       if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
       showToast(direction === 'undo' ? 'Edit undone' : 'Edit restored');
     } catch (e) {
@@ -573,7 +726,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       const summary = await revertHistoryEdit(entry.pid, entry.created, projectDir);
       setProject(summary);
       gridDirtyRef.current = true;
-      if (selection.current !== null) await loadPeptide(selection.current);
+      resetPrefetchPipeline();
+      if (selection.current !== null) await loadPeptide(selection.current, true);
       if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
       showToast(entry.actor === 'agent' ? 'Agent edit reverted' : 'Edit reverted');
     },
@@ -662,6 +816,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           if (!alive) return;
           setProject(proj);
           gridDirtyRef.current = true;
+          resetPrefetchPipeline();
           if (proj.project_dir !== project?.project_dir) {
             setDetail(null);
             setGridData(null);

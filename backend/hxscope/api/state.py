@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -13,7 +14,12 @@ from typing import Optional
 
 from hxscope.storage.project_db import ProjectDB
 from hxscope.storage.reextract import recover_reextraction
-from hxscope.storage.slice_store import SliceStore
+from hxscope.storage.slice_store import (
+    DEFAULT_SLICE_CACHE_MB,
+    MAX_SLICE_CACHE_MB,
+    MIN_SLICE_CACHE_MB,
+    SliceStore,
+)
 
 
 BACKEND_ID = uuid.uuid4().hex
@@ -106,7 +112,20 @@ class ProjectSession:
                 expected = {fid: set() for (fid,) in db.execute("SELECT file_id FROM ms_files")}
                 for fid, pid in db.execute("SELECT file_id, peptide_id FROM measurements"):
                     expected.setdefault(fid, set()).add(pid)
-            store = SliceStore(p)
+                cache_mb = DEFAULT_SLICE_CACHE_MB
+                cols = {r[1] for r in db.execute("PRAGMA table_info(project_meta)").fetchall()}
+                if "value_json" in cols:
+                    row = db.execute(
+                        "SELECT value_json FROM project_meta WHERE key = 'slice_cache_mb'"
+                    ).fetchone()
+                    if row is not None and row[0]:
+                        try:
+                            parsed = json.loads(row[0])
+                            if isinstance(parsed, int) and not isinstance(parsed, bool):
+                                cache_mb = max(MIN_SLICE_CACHE_MB, min(MAX_SLICE_CACHE_MB, parsed))
+                        except (ValueError, TypeError):
+                            pass
+            store = SliceStore(p, max_active_bytes=cache_mb * 1024 * 1024)
             store.validate_files(expected)
             stack.pop_all()
         self._claim = claim
@@ -127,3 +146,9 @@ class ProjectSession:
         if self._slice_store is None:
             return
         self._slice_store.invalidate_file(file_id)
+
+    def set_slice_cache_mb(self, cache_mb: int) -> dict[str, int]:
+        _, store = self.require_open()
+        clamped = max(MIN_SLICE_CACHE_MB, min(MAX_SLICE_CACHE_MB, int(cache_mb)))
+        store.set_active_cache_bytes(clamped * 1024 * 1024)
+        return store.cache_stats()

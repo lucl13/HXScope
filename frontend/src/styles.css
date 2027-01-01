@@ -1905,6 +1905,9 @@ body,
   gap: 4px;
   cursor: pointer;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: 224px 206px;
+  contain: layout style paint;
   transition: border-color 0.13s, box-shadow 0.13s, transform 0.13s;
 }
 .ug-tile:hover {

@@ -28,32 +28,153 @@ function peakRange(bounds: Range, peak: Range | null | undefined, x: number[], y
   return [lo, lo + span];
 }
 
+type RowState = {
+  fid: number;
+  isRef: boolean;
+  start: number;
+  end: number;
+  refMob: [number, number] | null;
+};
+
+type CachedMobilogramEntry = {
+  owner: string;
+  key: string;
+  rowStates: RowState[];
+  data: Mobilograms;
+};
+
+const mobilogramCache = new Map<string, CachedMobilogramEntry>();
+const MAX_MOBILOGRAM_CACHE = 48;
+
+export function buildMobilogramMeta(project: string | null, detail: PeptideDetailResponse | null) {
+  const pid = detail?.peptide.peptide_id;
+  const owner = JSON.stringify([project, pid, detail?.config.ppm_tolerance, detail?.rows.map(r => r.file.path)]);
+  const rowStates: RowState[] =
+    detail?.rows.map((r) => ({
+      fid: r.file.file_id,
+      isRef: r.file.role === 'reference',
+      start: r.measurement.rt_start_min,
+      end: r.measurement.rt_end_min,
+      refMob: r.file.role === 'reference' ? r.measurement.mobility_window ?? null : null,
+    })) ?? [];
+  const key = JSON.stringify(rowStates.map(r => [r.start, r.end, r.refMob]));
+  return { pid, owner, rowStates, key };
+}
+
+export function cacheMobilograms(project: string | null, detail: PeptideDetailResponse, data: Mobilograms) {
+  const { owner, rowStates, key } = buildMobilogramMeta(project, detail);
+  mobilogramCache.delete(owner);
+  mobilogramCache.set(owner, { owner, key, rowStates, data });
+  if (mobilogramCache.size > MAX_MOBILOGRAM_CACHE) {
+    const oldest = mobilogramCache.keys().next().value;
+    if (oldest !== undefined) mobilogramCache.delete(oldest);
+  }
+}
+
+export function clearMobilogramCache() {
+  mobilogramCache.clear();
+}
+
+function mergePartialMobilograms(base: Mobilograms, delta: Mobilograms): Mobilograms {
+  const axes = [...base.axes];
+  const traces = { ...base.traces };
+  const findOrAddAxis = (axis: number[]) => {
+    const idx = axes.findIndex(
+      (a) => a.length === axis.length && (a.length === 0 || (a[0] === axis[0] && a[a.length - 1] === axis[axis.length - 1])),
+    );
+    if (idx >= 0) return idx;
+    axes.push(axis);
+    return axes.length - 1;
+  };
+  for (const [fidStr, tr] of Object.entries(delta.traces)) {
+    const fid = Number(fidStr);
+    const srcAxis = delta.axes[tr.axis];
+    if (!srcAxis) continue;
+    traces[fid] = { ...tr, axis: findOrAddAxis(srcAxis) };
+  }
+  return { axes, traces };
+}
+
 export function MobilityProvider({ children, detail, project, dragging }: {
   children: React.ReactNode;
   detail: PeptideDetailResponse | null;
   project: string | null;
   dragging: boolean;
 }) {
-  const pid = detail?.peptide.peptide_id;
-  const owner = JSON.stringify([project, pid, detail?.config.ppm_tolerance, detail?.rows.map(r => r.file.path)]);
-  const key = JSON.stringify(detail?.rows.map(r => [
-    r.measurement.rt_start_min, r.measurement.rt_end_min,
-    r.file.role === 'reference' ? r.measurement.mobility_window : null,
-  ]));
-  const [loaded, setLoaded] = useState<{ owner: string; key: string; data: Mobilograms | null }>();
+  const { pid, owner, rowStates, key } = useMemo(
+    () => buildMobilogramMeta(project, detail),
+    [project, detail],
+  );
+  const [loaded, setLoaded] = useState<{
+    owner: string;
+    key: string;
+    rowStates: RowState[];
+    data: Mobilograms | null;
+  }>();
+  const cachedEntry = mobilogramCache.get(owner);
+  const activeEntry = loaded?.owner === owner ? loaded : cachedEntry;
+
   useEffect(() => {
     if (!project || !pid || dragging) return;
+    const baseEntry = loaded?.owner === owner ? loaded : mobilogramCache.get(owner);
+    let singleFileId: number | undefined;
+    if (baseEntry && baseEntry.data && baseEntry.rowStates.length === rowStates.length) {
+      const changed: RowState[] = [];
+      for (let i = 0; i < rowStates.length; i++) {
+        const cur = rowStates[i];
+        const prev = baseEntry.rowStates[i];
+        if (
+          cur.fid !== prev.fid ||
+          cur.start !== prev.start ||
+          cur.end !== prev.end ||
+          JSON.stringify(cur.refMob) !== JSON.stringify(prev.refMob)
+        ) {
+          changed.push(cur);
+        }
+      }
+      if (changed.length === 0) {
+        if (loaded?.owner !== owner || loaded.key !== key) {
+          setLoaded({ owner, key, rowStates, data: baseEntry.data });
+        }
+        return;
+      }
+      if (changed.length === 1 && !changed[0].isRef) {
+        singleFileId = changed[0].fid;
+      }
+    }
+    const isPeptideSwitch = !baseEntry;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      fetchMobilograms(pid, controller.signal)
-        .then(data => { if (!controller.signal.aborted) setLoaded({ owner, key, data }); })
-        .catch(() => { if (!controller.signal.aborted) setLoaded({ owner, key, data: null }); });
-    }, 80);
+    const runFetch = () => {
+      fetchMobilograms(pid, controller.signal, singleFileId)
+        .then(data => {
+          if (controller.signal.aborted) return;
+          setLoaded((prev) => {
+            const prevData = prev?.owner === owner ? prev.data : baseEntry?.data;
+            const merged =
+              singleFileId !== undefined && prevData
+                ? mergePartialMobilograms(prevData, data)
+                : data;
+            mobilogramCache.delete(owner);
+            mobilogramCache.set(owner, { owner, key, rowStates, data: merged });
+            if (mobilogramCache.size > MAX_MOBILOGRAM_CACHE) {
+              const oldest = mobilogramCache.keys().next().value;
+              if (oldest !== undefined) mobilogramCache.delete(oldest);
+            }
+            return { owner, key, rowStates, data: merged };
+          });
+        })
+        .catch(() => { if (!controller.signal.aborted) setLoaded({ owner, key, rowStates, data: null }); });
+    };
+    if (isPeptideSwitch) {
+      runFetch();
+      return () => { controller.abort(); };
+    }
+    const timer = window.setTimeout(runFetch, 80);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [project, owner, key, pid, dragging]);
 
-  const data = loaded?.owner === owner ? loaded.data : undefined;
-  const pending = loaded?.key !== key;
+  const data = activeEntry ? activeEntry.data : undefined;
+  const pending = activeEntry?.key !== key;
   const bounds = useMemo<Range>(() => {
     const axes = data?.axes.filter(a => a.length > 1);
     return axes?.length
@@ -94,7 +215,7 @@ export function Mobilogram({ row, theme, onFocus, onChange }: Props) {
   return <div className="tp-plot-col" style={updating ? { opacity: 0.45, pointerEvents: 'none' } : undefined}>
     {xic ? (
       <XicCanvas
-        key={row.measurement.peptide_id}
+        resetKey={row.measurement.peptide_id}
         xic={xic} theme={theme}
         rtRange={view.bounds} rtStart={lo} rtEnd={hi} refApexRt={null}
         mobility={{

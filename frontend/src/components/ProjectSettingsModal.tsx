@@ -25,6 +25,7 @@ import {
 } from '../api';
 import { ServerFileBrowser } from './ServerFileBrowser';
 import { HistoryLimitSetting } from './HistoryLimitSetting';
+import { SliceCacheSetting } from './SliceCacheSetting';
 import type { FileRole, FitMode, ProjectSummary, WizardMSFileItem } from '../types';
 
 interface ProjectSettingsModalProps {
@@ -512,11 +513,16 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           <button type="button" className={`settings-tab-btn${activeTab === 'history' ? ' active' : ''}`}
             onClick={() => setActiveTab('history')} disabled={busy}>
             <History size={12} />
-            <span>History</span>
+            <span>History &amp; Cache</span>
           </button>
         </div>
 
-        {activeTab === 'history' && <HistoryLimitSetting/>}
+        {activeTab === 'history' && (
+          <div>
+            <HistoryLimitSetting />
+            <SliceCacheSetting />
+          </div>
+        )}
 
         {/* TAB 1: Project-Level Parameters & Recalculate */}
         {activeTab === 'params' && (

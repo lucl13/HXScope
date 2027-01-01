@@ -66,7 +66,12 @@ from hxscope.models import (
     PeptideTarget,
 )
 from hxscope.storage.project_db import ProjectDB, derive_peptide_qc
-from hxscope.storage.slice_store import SliceStore
+from hxscope.storage.slice_store import (
+    DEFAULT_SLICE_CACHE_MB,
+    MAX_SLICE_CACHE_MB,
+    MIN_SLICE_CACHE_MB,
+    SliceStore,
+)
 
 
 class OpenProjectRequest(BaseModel):
@@ -133,6 +138,10 @@ class SampleMetadataUpdate(BaseModel):
 
 class HistoryLimitRequest(BaseModel):
     max_history: int = Field(strict=True, ge=1, le=2**53 - 1)
+
+
+class SliceCacheRequest(BaseModel):
+    slice_cache_mb: int = Field(strict=True, ge=MIN_SLICE_CACHE_MB, le=MAX_SLICE_CACHE_MB)
 
 
 class ProjectSettingsRequest(BaseModel):
@@ -304,6 +313,45 @@ def _find_linked_fd_centroid(
     return float(np.mean(valid)) if valid else None
 
 
+_MAX_DISPLAY_XIC_POINTS = 900
+
+
+def _compact_xic(
+    rts: np.ndarray, y: np.ndarray, max_points: int = _MAX_DISPLAY_XIC_POINTS
+) -> tuple[list[float], list[float]]:
+    n = len(rts)
+    if n <= max_points:
+        return (
+            [round(float(x), 4) for x in rts],
+            [round(float(v), 1) for v in y],
+        )
+    # Peak-preserving min/max decimation: keeps endpoints plus the min and max of each bucket.
+    buckets = max(1, (max_points - 2) // 2)
+    edges = np.linspace(1, n - 1, buckets + 1, dtype=int)
+    indices = [0]
+    for b in range(buckets):
+        lo, hi = int(edges[b]), int(edges[b + 1])
+        if hi <= lo:
+            continue
+        seg = y[lo:hi]
+        i_min = lo + int(np.argmin(seg))
+        i_max = lo + int(np.argmax(seg))
+        if i_min < i_max:
+            indices.append(i_min)
+            indices.append(i_max)
+        elif i_max < i_min:
+            indices.append(i_max)
+            indices.append(i_min)
+        else:
+            indices.append(i_min)
+    indices.append(n - 1)
+    idx = np.asarray(indices, dtype=int)
+    return (
+        [round(float(x), 4) for x in rts[idx]],
+        [round(float(v), 1) for v in y[idx]],
+    )
+
+
 def _xic_for_slice(
     target: PeptideTarget, slc: Optional[PeptideSlice], is_reference: bool
 ) -> tuple[list[float], list[float]]:
@@ -315,7 +363,7 @@ def _xic_for_slice(
         y = slice_xic_trace(slc, channel_indices=top_ch)
     else:
         y = slice_xic_trace(slc)
-    return [float(x) for x in slc.scan_rts], [float(v) for v in y]
+    return _compact_xic(slc.scan_rts, y)
 
 
 def _resolve_target_coords(
@@ -463,10 +511,16 @@ def _envelope_payload(
     }
 
 
-def _apply_mobility(run, target, slc, cfg, window):
+def _apply_mobility(
+    run, target, slc, cfg, window, *, rt_window: Optional[tuple[float, float]] = None
+):
     if not (0 < window[0] < window[1] and np.isfinite(window[1])):
         raise HTTPException(422, "Invalid inverse mobility window.")
     try:
+        if rt_window is not None and getattr(mobility.gated_slice, "__module__", "") == mobility.__name__:
+            return mobility.gated_slice(
+                run.path, target, slc, cfg.ppm_tolerance, window, rt_window=rt_window
+            )
         return mobility.gated_slice(run.path, target, slc, cfg.ppm_tolerance, window)
     except (ValueError, OSError, RuntimeError, ImportError) as exc:
         raise HTTPException(422, f"Cannot apply mobility window. {exc}") from exc
@@ -488,11 +542,9 @@ def _build_peptide_detail(
     meas_by_fid = {m.file_id: m for m in measurements}
     refs = _linked_references(db, files, meas_by_fid)
     present_files = [f for f in files if f.file_id in meas_by_fid]
-    slices = slice_store.read_peptide_across_files(peptide_id, [f.file_id for f in present_files])
-
-    for m in measurements:
-        if m.mobility_window is not None:
-            slices[m.file_id] = slice_store.selected_slice(m, slices.get(m.file_id))
+    slices = slice_store.read_peptide_selected_slices(
+        peptide_id, [meas_by_fid[f.file_id] for f in present_files]
+    )
 
     # Pre-compute reference XIC traces and normalized t0 envelopes by file_id
     peptide_qc, peptide_qc_manual = derive_peptide_qc(target, measurements, files_by_id)
@@ -1028,6 +1080,45 @@ def build_analysis_router() -> APIRouter:
             db.set_meta("max_history", payload.max_history)
         return {"max_history": payload.max_history}
 
+    @router.get("/project/cache")
+    def get_slice_cache(request: Request) -> dict:
+        session = _session(request)
+        try:
+            _, slice_store = session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with session.open_db() as db:
+            stored = db.get_meta("slice_cache_mb", DEFAULT_SLICE_CACHE_MB)
+        if not isinstance(stored, int) or isinstance(stored, bool):
+            stored = DEFAULT_SLICE_CACHE_MB
+        stored = max(MIN_SLICE_CACHE_MB, min(MAX_SLICE_CACHE_MB, stored))
+        stats = slice_store.cache_stats()
+        return {
+            "slice_cache_mb": stored,
+            "default_mb": DEFAULT_SLICE_CACHE_MB,
+            "min_mb": MIN_SLICE_CACHE_MB,
+            "max_mb": MAX_SLICE_CACHE_MB,
+            **stats,
+        }
+
+    @router.put("/project/cache")
+    def set_slice_cache(payload: SliceCacheRequest, request: Request) -> dict:
+        session = _session(request)
+        try:
+            session.require_open()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with session.open_db() as db:
+            db.set_meta("slice_cache_mb", payload.slice_cache_mb)
+        stats = session.set_slice_cache_mb(payload.slice_cache_mb)
+        return {
+            "slice_cache_mb": payload.slice_cache_mb,
+            "default_mb": DEFAULT_SLICE_CACHE_MB,
+            "min_mb": MIN_SLICE_CACHE_MB,
+            "max_mb": MAX_SLICE_CACHE_MB,
+            **stats,
+        }
+
     @router.post("/project/history/revert")
     def revert_history_entry(payload: RevertHistoryRequest, request: Request) -> dict:
         from hxscope.storage.history import revert_peptide
@@ -1478,7 +1569,11 @@ def build_analysis_router() -> APIRouter:
             return _build_peptide_detail(db, slice_store, peptide_id)
 
     @router.get("/peptides/{peptide_id}/mobilograms")
-    def get_mobilograms(peptide_id: int, request: Request) -> dict:
+    def get_mobilograms(
+        peptide_id: int,
+        request: Request,
+        file_id: Optional[int] = Query(None),
+    ) -> dict:
         with _session(request).open_db() as db:
             target = db.get_peptide(peptide_id)
             if target is None:
@@ -1489,9 +1584,18 @@ def build_analysis_router() -> APIRouter:
             rows = db.get_peptide_measurements(peptide_id)
             refs = _linked_references(db, list(runs.values()), {m.file_id: m for m in rows})
 
+        partial = False
+        rows_to_process = sorted(rows, key=lambda m: runs[m.file_id].role != "reference")
+        if file_id is not None and file_id in runs and runs[file_id].role != "reference":
+            selected_rows = [r for r in rows_to_process if r.file_id == file_id]
+            if selected_rows:
+                rows_to_process = selected_rows
+                partial = True
+
         axes: list[list[float]] = []
         traces = {}
-        for row in sorted(rows, key=lambda m: runs[m.file_id].role != "reference"):
+        ref_suggested_cache: dict[int, Optional[list[float]]] = {}
+        for row in rows_to_process:
             run = runs[row.file_id]
             window = mobility.Window.for_row(target, run, row, ppm)
             try:
@@ -1508,6 +1612,18 @@ def build_analysis_router() -> APIRouter:
             ref_window = None
             if ref:
                 ref_window = ref.mobility_window or traces.get(ref.file_id, {}).get("suggested")
+                if ref_window is None and partial:
+                    if ref.file_id not in ref_suggested_cache:
+                        ref_run = runs[ref.file_id]
+                        ref_w = mobility.Window.for_row(target, ref_run, ref, ppm)
+                        try:
+                            ref_prof = mobility.read_profile(project, ref_run.path, ref_w)
+                        except (ImportError, RuntimeError, ValueError, OSError, AttributeError):
+                            ref_prof = None
+                        ref_suggested_cache[ref.file_id] = (
+                            mobility.pick_mobility_window(ref_prof, None) if ref_prof else None
+                        )
+                    ref_window = ref_suggested_cache[ref.file_id]
             anchor = sum(ref_window) / 2 if ref_window else None
             traces[run.file_id] = {
                 "axis": axes.index(axis),
@@ -1516,7 +1632,7 @@ def build_analysis_router() -> APIRouter:
                 "start": window.start,
                 "end": window.end,
             }
-        return {"axes": axes, "traces": traces}
+        return {"axes": axes, "traces": traces, **({"partial": True} if partial else {})}
 
     @router.post("/peptides/{peptide_id}/files/{file_id}/extend-rt")
     def extend_file_rt_cache(
@@ -1758,7 +1874,10 @@ def build_analysis_router() -> APIRouter:
                 else:
                     digest = None
             if window is not None and not digest:
-                slc = _apply_mobility(file_spec, target, slc, cfg, window)
+                preview_rt = (
+                    (payload.rt_start_min, payload.rt_end_min) if not payload.commit else None
+                )
+                slc = _apply_mobility(file_spec, target, slc, cfg, window, rt_window=preview_rt)
                 if payload.commit:
                     digest = slice_store.save_mobility_slice(slc)
 

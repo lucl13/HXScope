@@ -437,6 +437,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
   const [hideRej, setHideRej] = useState<boolean>(false);
   const [colorByState, setColorByState] = useState<boolean>(true);
   const [exporting, setExporting] = useState<boolean>(false);
+  const [renderedCount, setRenderedCount] = useState<number>(48);
 
   const states = useMemo(
     () =>
@@ -475,6 +476,22 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
     return result;
   }, [gridData, visiblePeptideIds, hideRej]);
 
+  useEffect(() => {
+    const initial = Math.min(orderedTiles.length, 48);
+    setRenderedCount((prev) => {
+      if (orderedTiles.length <= 60) return orderedTiles.length;
+      return prev >= orderedTiles.length ? orderedTiles.length : Math.max(initial, Math.min(prev, orderedTiles.length));
+    });
+  }, [orderedTiles]);
+
+  useEffect(() => {
+    if (renderedCount >= orderedTiles.length) return;
+    const raf = window.requestAnimationFrame(() => {
+      setRenderedCount((prev) => Math.min(orderedTiles.length, prev + 60));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [renderedCount, orderedTiles.length]);
+
   const lastFocus = useRef<string>();
   useEffect(() => {
     if (!focusId || lastFocus.current === focusId || !gridData) return;
@@ -482,11 +499,16 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
       setHideRej(false);
       return;
     }
+    const idx = orderedTiles.findIndex(p => p.peptide_id === activePeptideId);
+    if (idx >= renderedCount) {
+      setRenderedCount(Math.min(orderedTiles.length, idx + cols * 2));
+      return;
+    }
     const tile = scrollRef?.current?.querySelector('.ug-tile.active');
     if (!tile) return;
     lastFocus.current = focusId;
     requestAnimationFrame(() => requestAnimationFrame(() => tile.scrollIntoView({ block: 'center' })));
-  }, [focusId, gridData, orderedTiles, activePeptideId, hideRej, scrollRef]);
+  }, [focusId, gridData, orderedTiles, activePeptideId, hideRej, scrollRef, renderedCount, cols]);
 
   const handleExportPng = () => {
     if (!gridData || orderedTiles.length === 0) return;
@@ -870,7 +892,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
             className="ug-grid"
             style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
           >
-            {orderedTiles.map((pep) => (
+            {orderedTiles.slice(0, renderedCount).map((pep) => (
               <MiniUptakeTile
                 key={pep.peptide_id}
                 peptide={pep}

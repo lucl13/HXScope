@@ -89,8 +89,9 @@ def test_windows_rejects_archive_changes_during_decode(tmp_path, monkeypatch, va
     assert not store._index_cache
 
 
-def test_only_active_peptide_is_retained_and_read_only(tmp_path):
+def test_lru_cache_retains_across_peptides_and_is_read_only(tmp_path):
     store = _archives(tmp_path)
+    assert store.active_cache_bytes == slice_store.DEFAULT_SLICE_CACHE_MB * 1024 * 1024
     first = store.read_peptide_across_files(1, [1, 2, 3])
     for fid, item in first.items():
         assert store.read_slice(fid, 1) is item
@@ -98,49 +99,82 @@ def test_only_active_peptide_is_retained_and_read_only(tmp_path):
             if isinstance(array, np.ndarray):
                 assert not array.flags.writeable
     other = store.read_slice(1, 2)
-    assert other is not store.read_slice(1, 2)
+    assert other is store.read_slice(1, 2)
     assert store.read_slice(1, 1) is first[1]
     second = store.read_peptide_across_files(2, [1, 2])
-    assert store.read_slice(1, 1) is not first[1]
+    assert store.read_slice(1, 1) is first[1]
     assert store.read_slice(1, 2) is second[1]
     store.invalidate_file()
     assert store.read_slice(1, 2) is not second[1]
 
 
-def test_integrals_survive_navigation_but_not_archive_changes(tmp_path):
+def test_integrals_survive_eviction_but_not_archive_changes(tmp_path):
     store = _archives(tmp_path)
     first = store.read_peptide_across_files(1, [1])[1]
     original = store.integral_cache(first, 1, 2)
     weak = ref(first)
     del first
-    store.read_peptide_across_files(2, [1])
+    store.set_active_cache_bytes(0)
     assert weak() is None
+    store.set_active_cache_bytes(None)
     again = store.read_peptide_across_files(1, [1])[1]
     assert store.integral_cache(again, 1, 2) is original
     assert store.integral_cache(replace(again), 1, 2) is not original
-    store.read_peptide_across_files(2, [1])
+    store.set_active_cache_bytes(0)
     changed = _make_slice([1, 2], file_id=1)
     changed.channel_intensities *= 4
     SliceStore(tmp_path).write_file_slices(1, {1: changed})
+    store.set_active_cache_bytes(None)
     fresh = store.read_peptide_across_files(1, [1])[1]
     np.testing.assert_array_equal(store.integral_cache(fresh, 1, 2)[0], original[0] * 4)
     store.invalidate_file()
     assert store.integral_cache(again, 1, 2) is not original
 
 
-def test_decoded_budget_and_oversized_slice_bypass(tmp_path, monkeypatch):
+def test_decoded_budget_lru_eviction_and_oversized_slice_bypass(tmp_path, monkeypatch):
     store = _archives(tmp_path)
     sample = store.read_slice(1, 1)
     size = sum(a.nbytes for a in vars(sample).values() if isinstance(a, np.ndarray))
+    store.invalidate_file()
     monkeypatch.setattr(slice_store, "_ACTIVE_BYTES", size)
     items = store.read_peptide_across_files(1, [1, 2, 3])
     assert store._active_bytes == size
-    assert sum(store.read_slice(fid, 1) is item for fid, item in items.items()) == 1
+    assert len(store._active) == 1
+    retained_fid, retained_pid = next(iter(store._active))
+    assert retained_pid == 1
+    assert store.read_slice(retained_fid, 1) is items[retained_fid]
     store.invalidate_file()
     monkeypatch.setattr(slice_store, "_ACTIVE_BYTES", size - 1)
     first = store.read_peptide_across_files(1, [1])[1]
     assert store.read_slice(1, 1) is not first
     assert store._active_bytes == 0
+
+
+def test_dynamic_cache_limit_evicts_and_persists_via_api(tmp_path):
+    from fastapi.testclient import TestClient
+    from hxscope.api.app import create_app
+    from hxscope.demo import create_demo_project
+
+    proj = tmp_path / "demo.hdxproj"
+    create_demo_project(proj)
+    app = create_app(project_dir=proj)
+    with TestClient(app) as client:
+        resp = client.get("/api/project/cache")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["slice_cache_mb"] == 2048
+        assert data["limit_mb"] == 2048
+
+        bad = client.put("/api/project/cache", json={"slice_cache_mb": 16})
+        assert bad.status_code == 422
+
+        upd = client.put("/api/project/cache", json={"slice_cache_mb": 512})
+        assert upd.status_code == 200
+        assert upd.json()["slice_cache_mb"] == 512
+        assert app.state.session.slice_store.active_cache_bytes == 512 * 1024 * 1024
+
+    reopened = ProjectSession(proj)
+    assert reopened.slice_store.active_cache_bytes == 512 * 1024 * 1024
 
 
 @pytest.mark.parametrize("external", [False, True])

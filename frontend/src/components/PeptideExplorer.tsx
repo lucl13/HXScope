@@ -47,6 +47,85 @@ interface PeptideExplorerProps {
   onFilteredIdsChange?: (ids: number[]) => void;
 }
 
+interface PeptideRowProps {
+  peptide: PeptideSummaryItem;
+  isActive: boolean;
+  activeFileId: number | null;
+  rowHeight?: number;
+  labels: ReturnType<typeof mcpLabels>;
+  onSelectPeptide: (peptideId: number) => void;
+  onSelectSpectrum: (peptideId: number, fileId: number) => void;
+}
+
+const PeptideExplorerRow: React.FC<PeptideRowProps> = React.memo(
+  ({ peptide: p, isActive, activeFileId, rowHeight, labels, onSelectPeptide, onSelectSpectrum }) => {
+    const sequence = p.sequence.length > 15
+      ? `${p.sequence.slice(0, 6)}...${p.sequence.slice(-6)}` : p.sequence;
+    const rangeText =
+      p.start != null && p.end != null
+        ? `${p.start}–${p.end}`
+        : `max ${p.max_exchangeable} D`;
+    return (
+      <div
+        style={rowHeight !== undefined ? { height: rowHeight } : undefined}
+        data-peptide-id={p.peptide_id}
+        className={`pep-item${isActive ? ' active' : ''}${
+          p.peptide_qc === 'excluded' ? ' rejected' : ''
+        }`}
+        onClick={() => onSelectPeptide(p.peptide_id)}
+      >
+        <div className="pep-r1">
+          <span className="pep-seq" title={p.sequence}>
+            {p.reviewed && (
+              <span className="pep-rev-check" title="Reviewed">
+                <Check size={11} strokeWidth={2.8} />
+              </span>
+            )}
+            {p.sequence}
+          </span>
+          <span className="pep-tags">
+            <span
+              className={`pep-qc-pill st-${p.peptide_qc}`}
+              title={`Peptide QC: ${p.peptide_qc.toUpperCase()} (${
+                p.peptide_qc_manual ? 'Manual' : 'Auto'
+              })`}
+            >
+              {PEP_QC_SHORT[p.peptide_qc]}
+            </span>
+            <span className="z-tag">+{p.charge}</span>
+          </span>
+        </div>
+        <div className="pep-r2">
+          <span className="range-txt">{rangeText}</span>
+          <span className="tp-strip">
+            {p.statuses.map((st) => {
+              const selected = isActive && st.file_id === activeFileId;
+              const info = [labels.fileLabel(st.file_id), st.confidence.toUpperCase(),
+                `R² ${st.r2.toFixed(3)}`, st.uptake_da == null ? null : `${st.uptake_da.toFixed(2)} D`,
+                st.is_manual ? 'Manual' : null].filter(Boolean).join(' · ');
+              return (
+                <button
+                  key={st.file_id}
+                  type="button"
+                  className={`tp-jump tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
+                  title={info}
+                  aria-label={`Show ${rangeText} ${sequence} (+${p.charge}) · ${info}`}
+                  aria-current={selected ? 'true' : undefined}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={event => {
+                    event.stopPropagation();
+                    onSelectSpectrum(p.peptide_id, st.file_id);
+                  }}
+                />
+              );
+            })}
+          </span>
+        </div>
+      </div>
+    );
+  },
+);
+
 export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
   peptides,
   files = [],
@@ -541,70 +620,18 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
           </div>
         ) : (
           visible.map((p) => {
-            const sequence = p.sequence.length > 15
-              ? `${p.sequence.slice(0, 6)}...${p.sequence.slice(-6)}` : p.sequence;
-            const rangeText =
-              p.start != null && p.end != null
-                ? `${p.start}–${p.end}`
-                : `max ${p.max_exchangeable} D`;
+            const isActive = p.peptide_id === activePeptideId;
             return (
-              <div
+              <PeptideExplorerRow
                 key={p.peptide_id}
-                style={virtual ? { height: rowHeight - 2 } : undefined}
-                data-peptide-id={p.peptide_id}
-                className={`pep-item${p.peptide_id === activePeptideId ? ' active' : ''}${
-                  p.peptide_qc === 'excluded' ? ' rejected' : ''
-                }`}
-                onClick={() => onSelectPeptide(p.peptide_id)}
-              >
-                <div className="pep-r1">
-                  <span className="pep-seq" title={p.sequence}>
-                    {p.reviewed && (
-                      <span className="pep-rev-check" title="Reviewed">
-                        <Check size={11} strokeWidth={2.8} />
-                      </span>
-                    )}
-                    {p.sequence}
-                  </span>
-                  <span className="pep-tags">
-                    <span
-                      className={`pep-qc-pill st-${p.peptide_qc}`}
-                      title={`Peptide QC: ${p.peptide_qc.toUpperCase()} (${
-                        p.peptide_qc_manual ? 'Manual' : 'Auto'
-                      })`}
-                    >
-                      {PEP_QC_SHORT[p.peptide_qc]}
-                    </span>
-                    <span className="z-tag">+{p.charge}</span>
-                  </span>
-                </div>
-                <div className="pep-r2">
-                  <span className="range-txt">{rangeText}</span>
-                  <span className="tp-strip">
-                    {p.statuses.map((st) => {
-                      const selected = p.peptide_id === activePeptideId && st.file_id === activeFileId;
-                      const info = [labels.fileLabel(st.file_id), st.confidence.toUpperCase(),
-                        `R² ${st.r2.toFixed(3)}`, st.uptake_da == null ? null : `${st.uptake_da.toFixed(2)} D`,
-                        st.is_manual ? 'Manual' : null].filter(Boolean).join(' · ');
-                      return (
-                        <button
-                          key={st.file_id}
-                          type="button"
-                          className={`tp-jump tp-dot bg-${st.confidence}${st.is_manual ? ' locked' : ''}`}
-                          title={info}
-                          aria-label={`Show ${rangeText} ${sequence} (+${p.charge}) · ${info}`}
-                          aria-current={selected ? 'true' : undefined}
-                          tabIndex={selected ? 0 : -1}
-                          onClick={event => {
-                            event.stopPropagation();
-                            onSelectSpectrum(p.peptide_id, st.file_id);
-                          }}
-                        />
-                      );
-                    })}
-                  </span>
-                </div>
-              </div>
+                peptide={p}
+                isActive={isActive}
+                activeFileId={isActive ? activeFileId : null}
+                rowHeight={virtual ? rowHeight - 2 : undefined}
+                labels={labels}
+                onSelectPeptide={onSelectPeptide}
+                onSelectSpectrum={onSelectSpectrum}
+              />
             );
           })
         )}

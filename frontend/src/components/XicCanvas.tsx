@@ -1,9 +1,11 @@
 import { CompactUnit } from './SpectrumLayout';
 import React, { useEffect, useRef, useState } from 'react';
+import { getCanvasPalette } from '../canvasPalette';
 import type { XicTrace } from '../types';
 
 interface XicCanvasProps {
   xic: XicTrace;
+  resetKey?: number | string;
   mobility?: {
     label: string; active: boolean; focus: [number, number]; auto?: () => void; clear: () => void;
   };
@@ -35,6 +37,7 @@ function formatSci(v: number): string {
 
 export const XicCanvas: React.FC<XicCanvasProps> = ({
   xic,
+  resetKey,
   mobility,
   rtRange,
   rtStart,
@@ -57,19 +60,53 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const defaultRange = mobility?.focus ?? rtRange;
-  const [viewRange, setViewRange] = useState<[number, number]>(defaultRange);
-  const [yZoom, setYZoom] = useState<number>(1.0);
+  const resetSig = `${resetKey ?? ''}|${rtRange[0]}|${rtRange[1]}`;
+  const [zoomState, setZoomState] = useState<{
+    sig: string;
+    range: [number, number];
+    yZoom: number;
+  }>(() => ({ sig: resetSig, range: defaultRange, yZoom: 1.0 }));
+  const viewRange: [number, number] = zoomState.sig === resetSig ? zoomState.range : defaultRange;
+  const yZoom = zoomState.sig === resetSig ? zoomState.yZoom : 1.0;
+  const setViewRange = (next: [number, number]) =>
+    setZoomState((prev) => ({
+      sig: resetSig,
+      range: next,
+      yZoom: prev.sig === resetSig ? prev.yZoom : 1.0,
+    }));
+  const setYZoom = (next: number | ((prev: number) => number)) =>
+    setZoomState((prev) => {
+      const curY = prev.sig === resetSig ? prev.yZoom : 1.0;
+      const curR = prev.sig === resetSig ? prev.range : defaultRange;
+      return {
+        sig: resetSig,
+        range: curR,
+        yZoom: typeof next === 'function' ? next(curY) : next,
+      };
+    });
   const [hoverInfo, setHoverInfo] = useState<{ x: number; rt: number; inten: number } | null>(null);
   const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
   const [hoverTarget, setHoverTarget] = useState<'left' | 'right' | 'window' | null>(null);
   const [activeDrag, setActiveDrag] = useState<'left' | 'right' | 'window' | 'brush' | null>(null);
   const [edgeHint, setEdgeHint] = useState<'left' | 'right' | null>(null);
+  const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [sizeTick, setSizeTick] = useState(0);
 
-  // Sync local zoom range whenever peptide/shared rtRange changes
   useEffect(() => {
-    setViewRange(defaultRange);
-    setYZoom(1.0);
-  }, [rtRange[0], rtRange[1]]);
+    const host = hostRef.current;
+    if (!host) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect ?? host.getBoundingClientRect();
+      const nw = Math.floor(rect.width);
+      const nh = Math.floor(rect.height);
+      if (nw !== sizeRef.current.w || nh !== sizeRef.current.h) {
+        sizeRef.current = { w: nw, h: nh };
+        setSizeTick((t) => t + 1);
+      }
+    });
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, []);
 
   // Keep wheel zoom local, but reveal a restored selection after reset or undo.
   useEffect(() => {
@@ -194,29 +231,27 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const canvas = canvasRef.current;
     if (!host || !canvas) return;
 
-    const draw = () => {
+    let rawW = sizeRef.current.w;
+    let rawH = sizeRef.current.h;
+    if (rawW <= 0 || rawH <= 0) {
       const rect = host.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(120, Math.floor(rect.width));
-      const h = Math.max(compact ? 64 : 90, Math.floor(rect.height));
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
+      rawW = Math.floor(rect.width);
+      rawH = Math.floor(rect.height);
+      sizeRef.current = { w: rawW, h: rawH };
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(120, rawW);
+    const h = Math.max(compact ? 64 : 90, rawH);
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
 
-      const style = getComputedStyle(document.documentElement);
-      const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
-      const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
-      const border = style.getPropertyValue('--border').trim() || '#3c424e';
-      const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
-      const green = style.getPropertyValue('--green').trim() || '#a1c181';
-      const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.28)';
-      const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.03)';
-      const bandFill = style.getPropertyValue('--accent-band').trim() || 'rgba(116, 173, 232, 0.08)';
+    const { fg, muted, border, accent, green, orange, fillTop, fillBot, bandFill } = getCanvasPalette(theme);
 
       const pad = compact ? { l: 14, r: 8, t: 9, b: 6 } : { l: 48, r: 14, t: 12, b: 24 };
       const pw = w - pad.l - pad.r;
@@ -445,7 +480,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
 
       if (savedWindow) {
         ctx.save();
-        ctx.strokeStyle = style.getPropertyValue('--orange').trim();
+        ctx.strokeStyle = orange;
         ctx.lineWidth = 2;
         ctx.setLineDash([5, 4]);
         for (const rt of savedWindow) {
@@ -488,13 +523,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       ctx.fillText(formatSci(maxSample * 0.5), pad.l - 6, yOf(maxSample * 0.5) + 3);
       ctx.fillText('0', pad.l - 6, pad.t + ph + 3);
       ctx.globalAlpha = 1;
-    };
-
-    draw();
-    const ro = new ResizeObserver(draw);
-    ro.observe(host);
-    return () => ro.disconnect();
-  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme, compact, hasWindow, mobility]);
+  }, [xic, viewRange[0], viewRange[1], yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme, compact, hasWindow, mobility, sizeTick]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {

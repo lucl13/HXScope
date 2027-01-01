@@ -9,6 +9,7 @@ import os
 import struct
 import tempfile
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -28,7 +29,10 @@ _SLICE_HDR = struct.Struct("<7i")
 _SLICE_V2_PREFIX = b"S2"
 _SLICE_HDR_V2 = struct.Struct("<9i")
 _FOOTER_STRUCT = struct.Struct("<QQ")
-_ACTIVE_BYTES = 64 * 1024 * 1024
+DEFAULT_SLICE_CACHE_MB = 2048
+MIN_SLICE_CACHE_MB = 64
+MAX_SLICE_CACHE_MB = 32768
+_ACTIVE_BYTES = DEFAULT_SLICE_CACHE_MB * 1024 * 1024
 _WINDOWS = os.name == "nt"
 _Index = dict[int, tuple[int, int]]
 _Revision = tuple[int, int, int, int, int]
@@ -201,16 +205,65 @@ def _unpack_slice(blob: bytes) -> PeptideSlice:
 class SliceStore:
     """Manages per-file compressed slice archives inside `<project>.hdxproj/slices/`."""
 
-    def __init__(self, project_dir: str | Path) -> None:
+    def __init__(self, project_dir: str | Path, *, max_active_bytes: int | None = None) -> None:
         self.slices_dir = Path(project_dir) / "slices"
         self._index_cache: dict[int, _Index] = {}
         self._revisions: dict[int, _Revision] = {}
-        self._active_peptide: int | None = None
-        self._active: dict[int, PeptideSlice] = {}
+        self._max_active_bytes: int | None = max_active_bytes
+        self._active: OrderedDict[tuple[int, int], tuple[PeptideSlice, _Revision, int]] = OrderedDict()
+        self._mobility_cache: OrderedDict[str, tuple[PeptideSlice, int]] = OrderedDict()
         self._active_bytes = 0
+        self._file_generations: dict[int, int] = {}
         self.integral_cache = WindowIntegralCache()
         self._cache_lock = Lock()
         self._batch_lock = Lock()
+
+    @property
+    def active_cache_bytes(self) -> int:
+        return _ACTIVE_BYTES if self._max_active_bytes is None else self._max_active_bytes
+
+    @staticmethod
+    def _slice_nbytes(slc: PeptideSlice) -> int:
+        return sum(a.nbytes for a in vars(slc).values() if isinstance(a, np.ndarray))
+
+    @staticmethod
+    def _freeze_slice(slc: PeptideSlice) -> int:
+        arrays = [a for a in vars(slc).values() if isinstance(a, np.ndarray)]
+        size = sum(a.nbytes for a in arrays)
+        for array in arrays:
+            array.setflags(write=False)
+        return size
+
+    def _evict_to_budget(self, limit: int) -> None:
+        while self._active_bytes > limit:
+            if self._active:
+                _, (_, _, size) = self._active.popitem(last=False)
+                self._active_bytes -= size
+            elif self._mobility_cache:
+                _, (_, size) = self._mobility_cache.popitem(last=False)
+                self._active_bytes -= size
+            else:
+                self._active_bytes = 0
+                break
+
+    def set_active_cache_bytes(self, limit_bytes: int | None) -> int:
+        with self._cache_lock:
+            self._max_active_bytes = limit_bytes
+            limit = self.active_cache_bytes
+            self._evict_to_budget(limit)
+            return limit
+
+    def cache_stats(self) -> dict[str, int]:
+        with self._cache_lock:
+            limit = self.active_cache_bytes
+            return {
+                "limit_bytes": limit,
+                "limit_mb": max(1, round(limit / (1024 * 1024))),
+                "used_bytes": self._active_bytes,
+                "base_entries": len(self._active),
+                "mobility_entries": len(self._mobility_cache),
+                "cached_slices": len(self._active) + len(self._mobility_cache),
+            }
 
     def save_mobility_slice(self, slc: PeptideSlice) -> str:
         """Immutable selections keep undo independent of the current raw files."""
@@ -220,7 +273,7 @@ class SliceStore:
         directory.mkdir(exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
             tmp.write(blob)
-        Path(tmp.name).replace(directory / digest)
+        Path(temp_name := tmp.name).replace(directory / digest)
         return digest
 
     def selected_slice(self, m: MeasurementResult, base: PeptideSlice | None) -> PeptideSlice | None:
@@ -229,12 +282,22 @@ class SliceStore:
         digest = m.mobility_slice or ""
         if not re.fullmatch("[0-9a-f]{64}", digest):
             raise SliceArchiveError("Missing mobility selection.")
+        with self._cache_lock:
+            cached = self._mobility_cache.get(digest)
+            if cached is not None:
+                self._mobility_cache.move_to_end(digest)
+                selected = cached[0]
+                if (selected.file_id, selected.peptide_id) != (m.file_id, m.peptide_id):
+                    raise SliceArchiveError("Mobility selection belongs to another measurement.")
+                return selected
         blob = (self.slices_dir.parent / "mobility" / digest).read_bytes()
         if hashlib.sha256(blob).hexdigest() != digest:
             raise SliceArchiveError("Damaged mobility selection.")
         selected = _unpack_slice(blob)
         if (selected.file_id, selected.peptide_id) != (m.file_id, m.peptide_id):
             raise SliceArchiveError("Mobility selection belongs to another measurement.")
+        with self._cache_lock:
+            self._retain_mobility(digest, selected)
         return selected
 
     def _file_path(self, file_id: int) -> Path:
@@ -303,34 +366,63 @@ class SliceStore:
         return out_path
 
     def _clear_active(self, *, keep_integrals: bool = False) -> None:
-        self._active = {}
+        self._active.clear()
+        self._mobility_cache.clear()
         self._active_bytes = 0
         if not keep_integrals:
             self.integral_cache.clear()
 
-    def _retain(self, slc: PeptideSlice) -> None:
-        if slc.peptide_id != self._active_peptide or slc.file_id in self._active:
+    def _clear_file_entries(self, file_id: int) -> None:
+        for key in [k for k in self._active if k[0] == file_id]:
+            _, _, size = self._active.pop(key)
+            self._active_bytes -= size
+        for digest in [d for d, (slc, _) in self._mobility_cache.items() if slc.file_id == file_id]:
+            _, size = self._mobility_cache.pop(digest)
+            self._active_bytes -= size
+        if not self._active and not self._mobility_cache:
+            self._active_bytes = 0
+
+    def _retain(self, slc: PeptideSlice, revision: _Revision) -> None:
+        key = (slc.file_id, slc.peptide_id)
+        limit = self.active_cache_bytes
+        existing = self._active.pop(key, None)
+        if existing is not None:
+            self._active_bytes -= existing[2]
+        size = self._freeze_slice(slc)
+        if size > limit:
             return
-        arrays = [a for a in vars(slc).values() if isinstance(a, np.ndarray)]
-        size = sum(a.nbytes for a in arrays)
-        if self._active_bytes + size > _ACTIVE_BYTES:
+        self._evict_to_budget(limit - size)
+        slc._archive_revision = revision
+        self._active[key] = (slc, revision, size)
+        self._active_bytes += size
+
+    def _retain_mobility(self, digest: str, slc: PeptideSlice) -> None:
+        limit = self.active_cache_bytes
+        existing = self._mobility_cache.pop(digest, None)
+        if existing is not None:
+            self._active_bytes -= existing[1]
+        size = self._freeze_slice(slc)
+        if size > limit:
             return
-        for array in arrays:
-            array.setflags(write=False)
-        slc._archive_revision = self._revisions[slc.file_id]
-        self._active[slc.file_id] = slc
+        self._evict_to_budget(limit - size)
+        self._mobility_cache[digest] = (slc, size)
         self._active_bytes += size
 
     def invalidate_file(self, file_id: int | None = None) -> None:
         """Discard decoded data and force a fresh index read for changed archives."""
         with self._cache_lock:
-            self._clear_active()
             if file_id is None:
+                self._clear_active()
                 self._index_cache.clear()
                 self._revisions.clear()
+                for fid in list(self._file_generations):
+                    self._file_generations[fid] += 1
             else:
+                self._clear_file_entries(file_id)
+                self.integral_cache.clear()
                 self._index_cache.pop(file_id, None)
                 self._revisions.pop(file_id, None)
+                self._file_generations[file_id] = self._file_generations.get(file_id, 0) + 1
 
     def delete_file_slices(self, file_id: int) -> None:
         """Remove the binary slice archive for *file_id* and drop its index cache."""
@@ -420,14 +512,20 @@ class SliceStore:
     def read_slice(self, file_id: int, peptide_id: int) -> Optional[PeptideSlice]:
         """O(1) seek-and-read of a single (file_id, peptide_id) slice."""
         path = self._file_path(file_id)
+        key = (file_id, peptide_id)
         try:
             with self._cache_lock:
-                active = self._active
-                cached = active.get(file_id) if self._active_peptide == peptide_id else None
+                entry = self._active.get(key)
                 version = self._revisions.get(file_id)
                 previous = self._index_cache.get(file_id)
-            if cached is not None and _revision(path.stat()) == version:
-                return cached
+                generation = self._file_generations.get(file_id, 0)
+            if entry is not None:
+                cached_slc, cached_rev, _ = entry
+                if _revision(path.stat()) == cached_rev:
+                    with self._cache_lock:
+                        if key in self._active and self._active[key][1] == cached_rev:
+                            self._active.move_to_end(key)
+                    return cached_slc
             with path.open("rb") as fh:
                 revision = _open_revision(path, fh)
                 index = previous if previous is not None and version == revision else self._read_index(fh)
@@ -440,15 +538,19 @@ class SliceStore:
             if _revision(path.stat()) != revision:
                 raise ValueError("Archive changed during read.")
             with self._cache_lock:
-                # Late reads must not repopulate a replaced archive or a different selection.
-                if active is not self._active or self._index_cache.get(file_id) is not previous:
+                # Late reads must not repopulate a replaced archive after invalidation.
+                if (
+                    self._file_generations.get(file_id, 0) != generation
+                    or self._index_cache.get(file_id) is not previous
+                ):
                     return slc
                 if version is not None and version != revision:
-                    self._clear_active()
+                    self._clear_file_entries(file_id)
+                    self.integral_cache.clear()
                 self._index_cache[file_id] = index
                 self._revisions[file_id] = revision
                 if slc is not None:
-                    self._retain(slc)
+                    self._retain(slc, revision)
             return slc
         except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
             raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
@@ -458,9 +560,22 @@ class SliceStore:
     ) -> dict[int, PeptideSlice]:
         """Load one peptide's pre-extracted slices across all requested MS files."""
         with self._batch_lock:
-            with self._cache_lock:
-                if self._active_peptide != peptide_id:
-                    self._clear_active(keep_integrals=True)
-                    self._active_peptide = peptide_id
             slices = _map_files(lambda fid: self.read_slice(fid, peptide_id), file_ids)
+            return {fid: slc for fid, slc in zip(file_ids, slices) if slc is not None}
+
+    def read_peptide_selected_slices(
+        self, peptide_id: int, measurements: list[MeasurementResult]
+    ) -> dict[int, PeptideSlice]:
+        """Load active slices in parallel, bypassing base archives when a mobility slice is active."""
+        by_fid = {m.file_id: m for m in measurements}
+        file_ids = list(by_fid)
+
+        def _load_one(fid: int) -> Optional[PeptideSlice]:
+            m = by_fid[fid]
+            if m.mobility_window is not None:
+                return self.selected_slice(m, None)
+            return self.read_slice(fid, peptide_id)
+
+        with self._batch_lock:
+            slices = _map_files(_load_one, file_ids)
             return {fid: slc for fid, slc in zip(file_ids, slices) if slc is not None}

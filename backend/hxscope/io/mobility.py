@@ -77,14 +77,17 @@ def extract_profiles(path: str, windows: list[Window]) -> list[dict]:
         bands.append((centers - radius, centers + radius))
     profiles = [dict() for _ in windows]
     scans = 0
+    max_end = float(ends.max()) if len(ends) else -math.inf
     for frame in reader.frames():
         if frame.msms_type:
             continue
+        scans = max(scans, frame.num_scans)
         rt = float(np.float32(frame.time / 60))
+        if rt > max_end:
+            break
         active = np.flatnonzero((starts <= rt) & (rt <= ends))
         if not active.size:
             continue
-        scans = max(scans, frame.num_scans)
         decoded = reader.decode_spectrum(frame)
         order = np.argsort(decoded.mz)
         mz = decoded.mz[order]
@@ -176,7 +179,7 @@ def read_profile(project: Path, path: str, window: Window) -> dict | None:
 _frame_lock = Lock()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=16)
 def _raw_frames(path: str, revision: tuple, start: float, end: float, low: float, high: float):
     import opentimstdf
 
@@ -186,50 +189,61 @@ def _raw_frames(path: str, revision: tuple, start: float, end: float, low: float
         if frame.msms_type:
             continue
         rt = float(np.float32(frame.time / 60))
-        if rt < start or rt > end:
+        if rt < start:
             continue
+        if rt > end:
+            break
         spectrum = reader.decode_spectrum(frame)
-        keep = (spectrum.mz >= low) & (spectrum.mz <= high)
-        frames.append((frame.id, rt, spectrum.mz[keep], spectrum.intensity[keep],
-                       spectrum.inv_mobility[keep]))
+        keep = (spectrum.mz >= low) & (spectrum.mz <= high) & (spectrum.intensity > 0)
+        mz = spectrum.mz[keep]
+        intensity = spectrum.intensity[keep]
+        im = spectrum.inv_mobility[keep]
+        if len(mz) > 1:
+            order = np.argsort(mz)
+            mz, intensity, im = mz[order], intensity[order], im[order]
+        frames.append((frame.id, rt, mz, intensity, im))
     if source_revision(path) != revision:
         raise ValueError("The TIMS file changed during extraction.")
     return frames
 
 
 def gated_slice(
-    path: str, target: PeptideTarget, base: PeptideSlice, ppm: float, window: list[float]
+    path: str,
+    target: PeptideTarget,
+    base: PeptideSlice,
+    ppm: float,
+    window: list[float],
+    *,
+    rt_window: tuple[float, float] | None = None,
 ) -> PeptideSlice:
     """Filter native peaks before combining equal m/z values or building profiles."""
-    from hxscope.core.xic import extract_slices_single_pass
-    from hxscope.io.ms_reader import ScanRecord
-    from hxscope.io.vendor_readers import _merge_duplicate_mz
-
     revision = source_revision(path)
     if revision is None or not len(base.scan_rts):
         raise ValueError("An accessible TIMS ON file is required for mobility selection.")
-    start, end = float(base.scan_rts[0]), float(base.scan_rts[-1])
+    expected_rts = base.scan_rts
+    if rt_window is not None:
+        w_lo, w_hi = min(rt_window), max(rt_window)
+        idx = np.flatnonzero((base.scan_rts >= w_lo) & (base.scan_rts <= w_hi))
+        if len(idx) > 0:
+            expected_rts = base.scan_rts[idx]
+    start, end = float(expected_rts[0]), float(expected_rts[-1])
     masses = base.isotope_mzs
     with _frame_lock:
         frames = _raw_frames(
             path, revision, start, end, float(masses[0] - 1.5 / target.charge),
             float(masses[-1] + 2 / target.charge),
         )
-    if not np.array_equal([frame[1] for frame in frames], base.scan_rts):
+    if not np.array_equal([frame[1] for frame in frames], expected_rts):
         raise ValueError("TIMS frame times differ from the original slice.")
 
-    def selected():
-        for fid, rt, mz, intensity, im in frames:
-            keep = (im >= window[0]) & (im <= window[1])
-            x, y = _merge_duplicate_mz(mz[keep], intensity[keep])
-            yield ScanRecord(fid, 1, rt, x, y, is_centroided=base.is_centroided)
-
-    pid = target.peptide_id
-    slices, _, _ = extract_slices_single_pass(
-        path, base.file_id, [target], ppm, rt_windows={pid: (start, end)},
-        cached_isotope_mzs={pid: masses}, scans=selected(),
+    lo_im, hi_im = float(window[0]), float(window[1])
+    rows = []
+    for _, _, mz, intensity, im in frames:
+        keep = (im >= lo_im) & (im <= hi_im)
+        rows.append((mz[keep], intensity[keep]))
+    return _assemble_slice(
+        target, base.file_id, expected_rts.copy(), masses.copy(), base.is_centroided, rows, ppm
     )
-    return slices[pid]
 
 
 def _assemble_slice(target, fid, times, centers, centroid, rows, ppm):

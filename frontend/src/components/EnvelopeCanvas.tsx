@@ -1,5 +1,6 @@
 import { CompactUnit } from './SpectrumLayout';
 import React, { useEffect, useRef, useState } from 'react';
+import { getCanvasPalette } from '../canvasPalette';
 import type { EnvelopeData, PlotColorsConfig } from '../types';
 
 interface EnvelopeCanvasProps {
@@ -34,15 +35,50 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   const compact = React.useContext(CompactUnit) !== null;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [viewRange, setViewRange] = useState<[number, number]>(mzRange);
-  const [yZoom, setYZoom] = useState<number>(1.0);
+  const resetSig = `${mzRange[0]}|${mzRange[1]}`;
+  const [zoomState, setZoomState] = useState<{
+    sig: string;
+    range: [number, number];
+    yZoom: number;
+  }>(() => ({ sig: resetSig, range: mzRange, yZoom: 1.0 }));
+  const viewRange: [number, number] = zoomState.sig === resetSig ? zoomState.range : mzRange;
+  const yZoom = zoomState.sig === resetSig ? zoomState.yZoom : 1.0;
+  const setViewRange = (next: [number, number]) =>
+    setZoomState((prev) => ({
+      sig: resetSig,
+      range: next,
+      yZoom: prev.sig === resetSig ? prev.yZoom : 1.0,
+    }));
+  const setYZoom = (next: number | ((prev: number) => number)) =>
+    setZoomState((prev) => {
+      const curY = prev.sig === resetSig ? prev.yZoom : 1.0;
+      const curR = prev.sig === resetSig ? prev.range : mzRange;
+      return {
+        sig: resetSig,
+        range: curR,
+        yZoom: typeof next === 'function' ? next(curY) : next,
+      };
+    });
   const [hoverCh, setHoverCh] = useState<number | null>(null);
   const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
+  const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [sizeTick, setSizeTick] = useState(0);
 
   useEffect(() => {
-    setViewRange(mzRange);
-    setYZoom(1.0);
-  }, [mzRange[0], mzRange[1]]);
+    const host = hostRef.current;
+    if (!host) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect ?? host.getBoundingClientRect();
+      const nw = Math.floor(rect.width);
+      const nh = Math.floor(rect.height);
+      if (nw !== sizeRef.current.w || nh !== sizeRef.current.h) {
+        sizeRef.current = { w: nw, h: nh };
+        setSizeTick((t) => t + 1);
+      }
+    });
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, []);
 
   const isXZoomed =
     Math.abs(viewRange[0] - mzRange[0]) > 0.05 || Math.abs(viewRange[1] - mzRange[1]) > 0.05;
@@ -124,32 +160,38 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
     const canvas = canvasRef.current;
     if (!host || !canvas) return;
 
-    const draw = () => {
+    let rawW = sizeRef.current.w;
+    let rawH = sizeRef.current.h;
+    if (rawW <= 0 || rawH <= 0) {
       const rect = host.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(120, Math.floor(rect.width));
-      const h = Math.max(compact ? 64 : 90, Math.floor(rect.height));
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
+      rawW = Math.floor(rect.width);
+      rawH = Math.floor(rect.height);
+      sizeRef.current = { w: rawW, h: rawH };
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(120, rawW);
+    const h = Math.max(compact ? 64 : 90, rawH);
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
 
-      const style = getComputedStyle(document.documentElement);
-      const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
-      const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
-      const border = style.getPropertyValue('--border').trim() || '#3c424e';
-      const accent = plotColors?.fit || style.getPropertyValue('--accent').trim() || '#74ade8';
-      const orange = style.getPropertyValue('--orange').trim() || '#d19a66';
-      const red = style.getPropertyValue('--red').trim() || '#d07277';
-      const redSoft = style.getPropertyValue('--red-soft').trim() || 'rgba(208, 114, 119, 0.16)';
-      const purple = plotColors?.pfnet || style.getPropertyValue('--purple').trim() || '#c678dd';
-      const surface = style.getPropertyValue('--surface').trim() || '#2f343e';
-      const fillTop = style.getPropertyValue('--accent-fill-top').trim() || 'rgba(116, 173, 232, 0.24)';
-      const fillBot = style.getPropertyValue('--accent-fill-bot').trim() || 'rgba(116, 173, 232, 0.02)';
+    const palette = getCanvasPalette(theme);
+    const fg = palette.fg;
+    const muted = palette.muted;
+    const border = palette.border;
+    const accent = plotColors?.fit || palette.accent;
+    const orange = palette.orange;
+    const red = palette.red;
+    const redSoft = palette.redSoft;
+    const purple = plotColors?.pfnet || palette.purple;
+    const surface = palette.surface;
+    const fillTop = palette.envFillTop;
+    const fillBot = palette.envFillBot;
 
       const pad = compact ? { l: 14, r: 8, t: 9, b: 6 } : { l: 48, r: 14, t: 12, b: 24 };
       const pw = w - pad.l - pad.r;
@@ -499,13 +541,7 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
       ctx.fillText(formatSci(maxVal), pad.l - 6, yOf(maxVal) + 3);
       ctx.fillText(formatSci(maxVal * 0.5), pad.l - 6, yOf(maxVal * 0.5) + 3);
       ctx.fillText('0', pad.l - 6, pad.t + ph + 3);
-    };
-
-    draw();
-    const ro = new ResizeObserver(draw);
-    ro.observe(host);
-    return () => ro.disconnect();
-  }, [envelope, viewRange, yZoom, refCentroidMz, showPfnet, plotColors, hoverCh, hoverYAxis, isYZoomed, theme, compact]);
+  }, [envelope, viewRange[0], viewRange[1], yZoom, refCentroidMz, showPfnet, plotColors, hoverCh, hoverYAxis, isYZoomed, theme, compact, sizeTick]);
 
   const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;

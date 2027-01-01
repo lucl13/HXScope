@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { getCanvasPalette } from '../canvasPalette';
 import {
   buildStateColorMap,
   getCanonicalStates,
@@ -52,37 +53,62 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   const hitPointsRef = useRef<HitPoint[]>([]);
   const [hoveredFileId, setHoveredFileId] = useState<number | null>(null);
 
+  const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [sizeTick, setSizeTick] = useState(0);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect ?? host.getBoundingClientRect();
+      const nw = Math.floor(rect.width);
+      const nh = Math.floor(rect.height);
+      if (nw !== sizeRef.current.w || nh !== sizeRef.current.h) {
+        sizeRef.current = { w: nw, h: nh };
+        setSizeTick((t) => t + 1);
+      }
+    });
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, []);
+
   useEffect(() => {
     const host = hostRef.current;
     const canvas = canvasRef.current;
     if (!host || !canvas) return;
 
-    const draw = () => {
+    let rawW = sizeRef.current.w;
+    let rawH = sizeRef.current.h;
+    if (rawW <= 0 || rawH <= 0) {
       const rect = host.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(200, Math.floor(rect.width));
-      const h = Math.max(120, Math.floor(rect.height));
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
+      rawW = Math.floor(rect.width);
+      rawH = Math.floor(rect.height);
+      sizeRef.current = { w: rawW, h: rawH };
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(200, rawW);
+    const h = Math.max(120, rawH);
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
 
-      const style = getComputedStyle(document.documentElement);
-      const fg = style.getPropertyValue('--fg').trim() || '#dce0e5';
-      const muted = style.getPropertyValue('--fg-muted').trim() || '#878a98';
-      const border = style.getPropertyValue('--border').trim() || '#3c424e';
-      const surface2 = style.getPropertyValue('--surface-2').trim() || '#282c33';
-      const orange = style.getPropertyValue('--orange').trim() || '#d19a66';
-      const orangeGlow = style.getPropertyValue('--orange-glow').trim() || 'rgba(209, 154, 102, 0.22)';
-      const accent = style.getPropertyValue('--accent').trim() || '#74ade8';
-      const green = style.getPropertyValue('--green').trim() || '#a1c181';
-      const purple = plotColors?.pfnet || style.getPropertyValue('--purple').trim() || '#c678dd';
-      const fdLineStroke = plotColors?.fd_line || 'rgba(139, 148, 158, 0.7)';
-      const fdLineLabelCol = plotColors?.fd_line || muted;
+    const palette = getCanvasPalette(theme);
+    const fg = palette.fg;
+    const muted = palette.muted;
+    const border = palette.border;
+    const surface2 = palette.surface2;
+    const orange = palette.orange;
+    const orangeGlow = palette.orangeGlow;
+    const accent = palette.accent;
+    const green = palette.green;
+    const purple = plotColors?.pfnet || palette.purple;
+    const fdLineStroke = plotColors?.fd_line || 'rgba(139, 148, 158, 0.7)';
+    const fdLineLabelCol = plotColors?.fd_line || muted;
 
       const pad = { l: 54, r: 24, t: 18, b: 32 };
       const compact = h < 160;
@@ -405,12 +431,6 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
         ctx.fillText(line2, bx + 9, by + 30);
         ctx.restore();
       }
-    };
-
-    draw();
-    const ro = new ResizeObserver(draw);
-    ro.observe(host);
-    return () => ro.disconnect();
   }, [
     points,
     projectStates,
@@ -426,6 +446,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     unit,
     scale,
     theme,
+    sizeTick,
   ]);
 
   const findNearestHit = (evt: React.MouseEvent<HTMLCanvasElement>): HitPoint | null => {
