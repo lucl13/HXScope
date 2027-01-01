@@ -4,6 +4,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 from weakref import ref
 
 import numpy as np
@@ -46,6 +47,46 @@ def test_validation_and_reads_keep_order_and_validate_all_blocks(tmp_path, monke
     with pytest.raises(SliceArchiveError, match="file_0002"):
         fresh.validate_files(expected)
     assert fresh._index_cache == {}
+
+
+def test_windows_archive_versions_use_consistent_timestamps(tmp_path, monkeypatch):
+    store = _archives(tmp_path, [1])
+    monkeypatch.setattr(slice_store, "_WINDOWS", True)
+    fstat = slice_store.os.fstat
+
+    def handle_stat(fd):
+        st = fstat(fd)
+        return SimpleNamespace(
+            st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns + 100,
+        )
+
+    monkeypatch.setattr(slice_store.os, "fstat", handle_stat)
+    store.validate(1, {1})
+    item = store.read_peptide_across_files(1, [1])[1]
+    assert item._archive_revision == store.archive_revision(1)
+    assert store.read_slice(1, 1) is item
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_windows_rejects_archive_changes_during_decode(tmp_path, monkeypatch, validate):
+    store = _archives(tmp_path, [1])
+    monkeypatch.setattr(slice_store, "_WINDOWS", True)
+    decode = store._decode
+
+    def mutate(*args):
+        item = decode(*args)
+        with store._file_path(1).open("ab") as fh:
+            fh.write(b"x")
+        return item
+
+    monkeypatch.setattr(store, "_decode", mutate)
+    with pytest.raises(SliceArchiveError, match="Archive changed during"):
+        if validate:
+            store.validate(1, {1})
+        else:
+            store.read_slice(1, 1)
+    assert not store._index_cache
 
 
 def test_only_active_peptide_is_retained_and_read_only(tmp_path):

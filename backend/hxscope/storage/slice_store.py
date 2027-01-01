@@ -26,6 +26,7 @@ _SLICE_V2_PREFIX = b"S2"
 _SLICE_HDR_V2 = struct.Struct("<9i")
 _FOOTER_STRUCT = struct.Struct("<QQ")
 _ACTIVE_BYTES = 64 * 1024 * 1024
+_WINDOWS = os.name == "nt"
 _Index = dict[int, tuple[int, int]]
 _Revision = tuple[int, int, int, int, int]
 _T = TypeVar("_T")
@@ -33,6 +34,17 @@ _T = TypeVar("_T")
 
 def _revision(st: os.stat_result) -> _Revision:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _open_revision(path: Path, fh: BinaryIO) -> _Revision:
+    opened = os.fstat(fh.fileno())
+    if not _WINDOWS:
+        return _revision(opened)
+    # Windows stat and fstat can report different timestamps for the same file.
+    current = path.stat()
+    if not os.path.samestat(opened, current):
+        raise ValueError("Archive changed during open.")
+    return _revision(current)
 
 
 def _map_files(fn: Callable[[int], _T], file_ids: list[int]) -> list[_T]:
@@ -363,7 +375,7 @@ class SliceStore:
             raise SliceArchiveError(f"Missing HX-MS slice archive: {path}")
         try:
             with path.open("rb") as fh:
-                revision = _revision(os.fstat(fh.fileno()))
+                revision = _open_revision(path, fh)
                 index = self._read_index(fh)
                 missing = required.difference(index)
                 if missing:
@@ -389,7 +401,7 @@ class SliceStore:
             if cached is not None and _revision(path.stat()) == version:
                 return cached
             with path.open("rb") as fh:
-                revision = _revision(os.fstat(fh.fileno()))
+                revision = _open_revision(path, fh)
                 index = previous if previous is not None and version == revision else self._read_index(fh)
                 loc = index.get(peptide_id)
                 slc = None
