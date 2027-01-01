@@ -9,7 +9,7 @@ from weakref import ref
 import numpy as np
 
 from hxscope.api.state import ProjectSession
-from hxscope.core import xic
+from hxscope.core import deuterated, xic
 from hxscope.core.peak_picking import PROFILE_GRID_PPM
 from hxscope.demo import create_demo_project
 from hxscope.mcp import qc
@@ -98,7 +98,8 @@ def test_qc_reuses_scans_without_skipping_candidate_logic(tmp_path, monkeypatch)
         qc.Window(rt_start_min=22, rt_end_min=23),
     ])
     with monkeypatch.context() as uncached:
-        uncached.setattr(qc, "WindowIntegralCache", lambda: None)
+        uncached.setattr(session.slice_store, "integral_cache", None)
+        uncached.setattr(qc, "WindowSeries", lambda *_: None)
         expected = qc.evaluate(session, batch, qc.Progress())
 
     integrate = Mock(wraps=xic.sum_slice_in_rt_window)
@@ -109,3 +110,65 @@ def test_qc_reuses_scans_without_skipping_candidate_logic(tmp_path, monkeypatch)
         assert qc.evaluate(session, batch, progress) == expected
         assert integrate.call_count == 2 * iteration
         assert progress.data["evaluated"] == (1 + len(batch.windows)) * iteration
+
+
+def test_row_tools_share_only_active_integrals_and_refresh_after_edits(tmp_path, monkeypatch):
+    project = tmp_path / "demo.hdxproj"
+    create_demo_project(project)
+    session = ProjectSession(project)
+    with session.open_db() as db:
+        pid = db.list_peptides()[0].peptide_id
+        fid = next(f.file_id for f in db.list_files() if f.role == "deuterated")
+        row = db.get_measurement(pid, fid)
+    store = session.slice_store
+    store.read_peptide_across_files(pid, [fid])
+    integrate = Mock(wraps=xic.sum_slice_in_rt_window)
+    monkeypatch.setattr(xic, "sum_slice_in_rt_window", integrate)
+    args = dict(peptide_id=pid, file_id=fid)
+    progress = qc.Progress()
+    diagnosis = qc.evaluate(session, qc.Diagnose(**args), progress)
+    assert integrate.call_count == 1
+    search = qc.evaluate(session, qc.Optimize(**args), progress)
+    assert dict(search, candidates=[]) == diagnosis
+    count = integrate.call_count
+    assert qc.evaluate(session, qc.Optimize(**args), progress) == search
+    assert integrate.call_count == count
+    with session.open_db() as db:
+        db.apply_manual_override(replace(row, masked_channels=[0], is_manual=True))
+    updated = qc.evaluate(session, qc.Diagnose(**args), progress)
+    assert updated["version"] != diagnosis["version"] and updated["manual"]
+    assert updated["baseline"]["masked_channels"] == [0]
+    assert integrate.call_count == count
+    store.invalidate_file(fid)
+    assert qc.evaluate(session, qc.Diagnose(**args), progress) == updated
+    assert integrate.call_count == count + 1
+
+
+def test_window_series_matches_independent_fits_with_distinct_bounds_and_masks(tmp_path, monkeypatch):
+    project = tmp_path / "demo.hdxproj"
+    create_demo_project(project)
+    session = ProjectSession(project)
+    with session.open_db() as db:
+        target = db.list_peptides()[0]
+        cfg = db.load_config()
+    slc = _slice()
+    series = deuterated.WindowSeries(target, slc)
+    cases = [
+        (1.01, 1.17, "unimodal", []),
+        (1.02, 1.18, "unimodal", []),
+        (1.02, 1.18, "centroid", []),
+        (1.02, 1.18, "unimodal", [0]),
+        (1.02, 1.03, "unimodal", []),
+        (1.04, 1.05, "unimodal", []),
+    ]
+
+    def evaluate(case, **kwargs):
+        return deuterated.evaluate_window_override(target, slc, *case, None, 1.1, cfg, **kwargs)
+
+    expected = [evaluate(case) for case in cases]
+    fit = Mock(wraps=deuterated.fit_deuterated_envelope)
+    monkeypatch.setattr(deuterated, "fit_deuterated_envelope", fit)
+    actual = [evaluate(case, series=series) for case in cases]
+    assert actual == expected
+    assert fit.call_count == 4
+    assert actual[-1][0].apex_rt_min != actual[-2][0].apex_rt_min

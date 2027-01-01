@@ -294,6 +294,15 @@ class ProjectDB:
             reviewed=bool(r["reviewed"]),
         )
 
+    def other_charge_peptides(self, target: PeptideTarget) -> list[tuple[int, int]]:
+        rows = self.conn.execute(
+            """SELECT peptide_id, charge FROM peptides
+               WHERE sequence = ? AND start_pos IS ? AND end_pos IS ? AND charge != ?
+               ORDER BY peptide_id""",
+            (target.sequence, target.start, target.end, target.charge),
+        )
+        return [(int(pid), int(charge)) for pid, charge in rows]
+
     def set_peptide_qc(
         self, peptide_id: int, qc_status: Optional[ConfidenceLevel]
     ) -> bool:

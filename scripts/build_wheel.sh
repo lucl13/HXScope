@@ -165,6 +165,7 @@ PY
       python3 -c 'import json, sys
 tools = json.load(sys.stdin)["result"]["tools"]
 assert any(t["name"] == "find_qc_outliers" and t["annotations"]["readOnlyHint"] for t in tools)
+assert any(t["name"] == "scan_peptide_qc" and t["annotations"]["readOnlyHint"] for t in tools)
 print(f"Authenticated MCP discovery passed ({len(tools)} tools)")'
   )
 fi

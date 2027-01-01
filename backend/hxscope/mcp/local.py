@@ -226,4 +226,5 @@ def desktop_mcp(app):
                 yield
             finally:
                 server.should_exit = True
+                app.state.mcp_server.close()
                 thread.join(timeout=3)

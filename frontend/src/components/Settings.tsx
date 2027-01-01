@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CloudDownload, FlaskConical, Keyboard, Monitor, RotateCcw, Server, X } from 'lucide-react';
-import { applyPreferences, commandIds, commands, fields, fits, type Command, type Numeric, type Patch, type Preferences } from '../../../electron/preferences';
+import { applyPreferences, commandIds, commands, fields, fits, integerField, type Command, type Numeric, type Patch, type Preferences } from '../../../electron/preferences';
 import { keyCombo, mac, matchKey, original, shortcut, usePreferences } from '../shortcuts';
 import { useDesktopActivity } from './Desktop';
 import './settings.css';
@@ -107,7 +107,7 @@ export function SettingsPanel() {
     const [label, , min, max] = fields[id];
     return <label className="pref-row" key={id}>{label}
       <input className="modal-input" type="number" min={min} max={max}
-        step={id === 'ntermFastExchange' || id === 'sshTimeout' ? 1 : 'any'}
+        step={integerField(id) ? 1 : 'any'}
         key={prefs[id]} defaultValue={prefs[id]} required
         onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
         onBlur={e => {
@@ -137,11 +137,16 @@ export function SettingsPanel() {
           <button className="btn-ghost" aria-label="Close Settings" onClick={() => setSection(undefined)}><X size={18}/></button>
         </header>
         {error && <div className="pref-error" role="alert">{error}</div>}
-        {section === 'General' && <label className="pref-row">Color theme
-          <select className="modal-input" value={prefs.theme} onChange={e => save({ theme: e.target.value as Preferences['theme'] })}>
-            <option value="dark">One Dark</option><option value="light">One Light</option>
-          </select>
-        </label>}
+        {section === 'General' && <>
+          <label className="pref-row">Color theme
+            <select className="modal-input" value={prefs.theme} onChange={e => save({ theme: e.target.value as Preferences['theme'] })}>
+              <option value="dark">One Dark</option><option value="light">One Light</option>
+            </select>
+          </label>
+          {number('qcWorkers')}
+          <p className="pref-hint">Batch QC uses up to this many processes on the local or SSH host,
+            limited by available CPUs. The default is 4. Changes apply to the next peptide.</p>
+        </>}
         {section === 'Updates' && <>
           <label className="pref-row">Automatically check for updates
             <input type="checkbox" checked={prefs.autoCheck} onChange={e => save({ autoCheck: e.target.checked })}/>

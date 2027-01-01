@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Optional
@@ -39,6 +39,8 @@ class PeptideSlice:
     # Optional 2D local profile grids [T, K, P] for sum-first multi-Gaussian peak deconvolution
     profile_grids: Optional[np.ndarray] = None  # float32[T, K, P]
     is_centroided: bool = True
+    # Only assigned to immutable slices owned by a SliceStore. Copies start unbound.
+    _archive_revision: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
@@ -652,11 +654,13 @@ class WindowIntegralCache:
     ) -> tuple[np.ndarray, np.ndarray, int]:
         chemistry = (target.max_exchangeable, tuple(target.natural_envelope)) if target else None
         scans = np.packbits(_window_scans(slc.scan_rts, rt_start, rt_end)).tobytes()
-        key = (id(slc), is_reference, chemistry, scans)
+        revision = slc._archive_revision
+        identity = (slc.file_id, slc.peptide_id, revision) if revision is not None else id(slc)
+        key = (identity, is_reference, chemistry, scans)
         with self._lock:
             entries = self._entries
             hit = entries.get(key)
-            if hit is not None and hit[0]() is slc:
+            if hit is not None and (revision is not None or hit[0]() is slc):
                 entries.move_to_end(key)
                 return hit[1]
 

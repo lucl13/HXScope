@@ -465,6 +465,7 @@ export interface QcProgress {
   stage: string;
   label: string;
   evaluated: number;
+  reused?: number;
   project_dir: string;
 }
 
@@ -478,6 +479,7 @@ export interface AiEdit {
 }
 
 export interface McpLive {
+  qc_workers?: number;
   qc?: QcProgress | null;
   active_sessions: number;
   instance: string;

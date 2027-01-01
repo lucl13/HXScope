@@ -43,8 +43,11 @@ export const fields = {
   refRtWindow: ['Reference RT half-width (min)', 1.5, 0.01],
   deutRtWindow: ['Deuterated RT half-width (min)', 0.75, 0.01],
   sshTimeout: ['Connection timeout (s)', 15, 1, 40],
+  qcWorkers: ['QC worker processes', 4, 1, 32],
 } as const;
 export type Numeric = keyof typeof fields;
+export const integerField = (id: Numeric) =>
+  id === 'ntermFastExchange' || id === 'sshTimeout' || id === 'qcWorkers';
 export const fits = { unimodal: 'Unimodal (EX2)', nnls: 'NNLS', bimodal: 'Bimodal (EX1)', centroid: 'Direct centroid' };
 
 export type Preferences = Record<Numeric, number> & {
@@ -77,7 +80,7 @@ export function applyPreferences(current: Preferences, patch: Patch, mac: boolea
     const [label, , min, max] = fields[id];
     const value = next[id];
     if (!Number.isFinite(value) || value < min || (max !== undefined && value > max) ||
-        ((id === 'ntermFastExchange' || id === 'sshTimeout') && !Number.isInteger(value))) {
+        (integerField(id) && !Number.isInteger(value))) {
       throw new Error('Invalid value for ' + label + '.');
     }
   }

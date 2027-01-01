@@ -23,6 +23,7 @@
 .pref-row { min-height: 56px; border-bottom: 1px solid var(--border-subtle); }
 .pref-row .modal-input { width: 168px; }
 .pref-row input[type=number] { width: 100px; }
+.pref-hint { color: var(--fg-secondary); font-size: 12px; line-height: 1.5; margin: 9px 0; }
 .pref-row input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); }
 .pref-error { color: var(--red); padding: 8px 0; }
 .key-list { overflow: auto; margin-top: 10px; }

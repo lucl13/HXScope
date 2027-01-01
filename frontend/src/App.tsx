@@ -39,6 +39,7 @@ import {
   trackProject,
   fetchJobStatus,
   fetchMcpLive,
+  setQcWorkers,
   controlQc,
   fetchMcpStatus,
   fetchPeptideDetail,
@@ -128,7 +129,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [filter, setFilter] = useState<FilterMode>('all');
   const [uptakeUnit, setUptakeUnit] = useState<'da' | 'pct'>('da');
   const [timeScale, setTimeScale] = useState<'log' | 'linear'>('log');
-  const { theme: preferredTheme, keys } = usePreferences();
+  const { theme: preferredTheme, keys, qcWorkers } = usePreferences();
   const [browserTheme, setTheme] = useState<'light' | 'dark'>('dark');
   const theme = window.hxscope ? preferredTheme : browserTheme;
   const [stateFilter, setStateFilter] = useState<string>('all');
@@ -162,6 +163,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [historyModalVisible, setHistoryModalVisible] = useState(false);
   const [mcpStatus, setMcpStatus] = useState<McpStatusResponse | null>(null);
   const lastMcpLive = useRef<McpLive>();
+  const workerSync = useRef<{ key: string; retryAt: number }>();
   const [mcpLive, setMcpLive] = useState<McpLive>();
   const [followMcp, setFollowMcp] = useState(true);
   const [mcpFocus, setMcpFocus] = useState<McpLive['focus']>(null);
@@ -580,6 +582,21 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         const status = full ? await fetchMcpStatus() : null;
         const st = status ?? await fetchMcpLive();
         if (!alive) return;
+        // A restored SSH tunnel can point to a newly started backend.
+        const syncKey = st.instance + '/' + qcWorkers;
+        if (desktopSession.id && (workerSync.current?.key !== syncKey || Date.now() >= workerSync.current.retryAt)) {
+          const firstAttempt = workerSync.current?.key !== syncKey;
+          workerSync.current = { key: syncKey, retryAt: Infinity };
+          if (st.qc_workers === undefined) {
+            if (qcWorkers !== 4) showToast('Update the HXScope backend to set QC worker processes.');
+          } else if (st.qc_workers !== qcWorkers) {
+            void setQcWorkers(qcWorkers).catch(() => {
+              if (workerSync.current?.key !== syncKey) return;
+              workerSync.current.retryAt = Date.now() + 5000;
+              if (alive && firstAttempt) showToast('Could not apply QC worker settings. Retrying…');
+            });
+          }
+        }
         if (status) {
           setMcpStatus(status);
           nextStatus = Date.now() + 2500;
@@ -620,7 +637,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       alive = false;
       window.clearInterval(timer);
     };
-  }, [websiteDemo, mcpModalVisible, followMcp, mainTab, project?.project_dir, loadPeptide, loadUptakeGrid, showToast]);
+  }, [websiteDemo, mcpModalVisible, followMcp, mainTab, project?.project_dir, loadPeptide, loadUptakeGrid, showToast, qcWorkers]);
 
   useEffect(() => {
     if (!mcpFocus || !followMcp || mcpFocus.project_dir !== project?.project_dir) return;
@@ -1630,7 +1647,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           <progress value={mcpLive.qc.current} max={mcpLive.qc.total} />
           <span>{mcpLive.qc.current} / {mcpLive.qc.total}</span>
           <span className="qc-target">{runLabels.summary(mcpLive.qc.label)}</span>
-          <span>{mcpLive.qc.stage} · {mcpLive.qc.evaluated} fits</span>
+          <span>{mcpLive.qc.stage} · {mcpLive.qc.evaluated} fits{mcpLive.qc.reused ? ` · ${mcpLive.qc.reused} reused` : ''}</span>
           <button className="btn-ghost" onClick={() => void controlQc(mcpLive.qc?.state === 'running' ? 'pause' : 'resume')
             .catch(e => showToast(String(e)))}>{mcpLive.qc.state === 'running' ? 'Pause' : 'Resume'}</button>
           <button className="btn-ghost" onClick={() => void controlQc('stop').catch(e => showToast(String(e)))}>Stop</button>

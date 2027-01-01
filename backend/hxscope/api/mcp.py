@@ -11,7 +11,7 @@ from hxscope.storage.history import journal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from hxscope.mcp.client import AsgiBackendClient
@@ -27,6 +27,7 @@ from hxscope.mcp.installer import (
     resolve_bundled_skill_dir,
 )
 from hxscope.mcp.local import token_path
+from hxscope.mcp.scan_pool import MAX_WORKERS
 from hxscope.mcp.server import HxscopeMCPServer
 
 
@@ -38,6 +39,10 @@ class RevertAI(BaseModel):
 
 class ToggleMcpRequest(BaseModel):
     enabled: bool
+
+
+class ScanWorkers(BaseModel):
+    workers: int = Field(strict=True, ge=1, le=MAX_WORKERS)
 
 
 class ClientActionRequest(BaseModel):
@@ -129,6 +134,7 @@ def build_mcp_router() -> APIRouter:
         focus = live_focus(request)
         return {
             "enabled": enabled,
+            "qc_workers": server.scan_pool.limit,
             "qc": server.progress.data.copy() if server.progress.store is request.app.state.session.slice_store
                   and server.progress.data else None,
             "active_sessions": server.active_sessions() if enabled else 0,
@@ -136,6 +142,12 @@ def build_mcp_router() -> APIRouter:
             "instance": request.app.state.mcp_instance,
             "revision": server.revision,
         }
+
+    @router.post("/api/mcp/scan-workers")
+    def set_scan_workers(payload: ScanWorkers, request: Request):
+        pool = request.app.state.mcp_server.scan_pool
+        pool.limit = payload.workers
+        return {"workers": pool.limit, "effective": min(pool.limit, pool.capacity)}
 
     @router.post("/api/mcp/qc/{action}")
     def control_qc(action: Literal["pause", "resume", "stop"], request: Request):

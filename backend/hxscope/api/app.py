@@ -49,11 +49,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         url = os.getenv("HXSCOPE_SERVE_URL")
-        if url:
-            with advertised_server(app, url):
+        try:
+            if url:
+                with advertised_server(app, url):
+                    yield
+            else:
                 yield
-        else:
-            yield
+        finally:
+            app.state.mcp_server.close()
 
     app = FastAPI(title="HXScope API", version=__version__, lifespan=lifespan)
     app.add_middleware(LocalAccess)

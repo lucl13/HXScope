@@ -702,6 +702,10 @@ export const fetchMcpPreview = (eventId: string) =>
   );
 
 export const fetchMcpLive = () => jsonFetch<McpLive>('/api/mcp/live');
+export const setQcWorkers = (workers: number) =>
+  jsonFetch<{ workers: number; effective: number }>('/api/mcp/scan-workers', {
+    method: 'POST', body: JSON.stringify({ workers }),
+  });
 
 export function fetchMcpStatus(): Promise<McpStatusResponse> {
   return jsonFetch<McpStatusResponse>('/api/mcp/status');

@@ -310,11 +310,12 @@ def test_http_security_sessions_and_annotations(tmp_path):
     assert client.get("/api/mcp/live").json()["active_sessions"] == 0
     tools = _rpc(client, "tools/list").json()["result"]["tools"]
     hints = {t["name"]: t["annotations"] for t in tools}
-    assert len(hints) == 23
+    assert len(hints) == 24
     assert {n for n, h in hints.items() if h["readOnlyHint"]} == {
         "list_peptides",
         "get_project_summary",
         "get_peptide_detail",
+        "scan_peptide_qc",
         "preview_window_override",
         "render_peptide_spectra",
         "find_qc_outliers",
@@ -530,10 +531,14 @@ def test_numeric_batch_and_progress(tmp_path):
         v = _value(client, "preview_window_override", **row, **w, version=batch["version"])["preview"]
         assert c["r2"] == pytest.approx(v["r2"], abs=.0001)
         assert c["uptake_da"] == pytest.approx(v["uptake_da"])
-    assert _value(client, "optimize_rt_window", **row)["candidates"]
-    assert "isolated_channels" in _value(client, "diagnose_interference", **row)["baseline"]
+    before_search = client.get("/api/mcp/live").json()["qc"]["evaluated"]
+    search = _value(client, "optimize_rt_window", **row)
+    assert search["candidates"]
+    assert "isolated_channels" in search["baseline"]
+    assert dict(search, candidates=[]) == dict(batch, candidates=[])
     live = client.get("/api/mcp/live").json()
-    assert live["qc"]["current"] == 1 and live["qc"]["evaluated"] >= 7
+    assert live["qc"]["current"] == 1
+    assert live["qc"]["evaluated"] - before_search == 1 + len(search["candidates"])
     assert live["revision"] == 0
     for action in ("pause", "resume", "stop"):
         assert client.post("/api/mcp/qc/" + action).is_success
@@ -645,3 +650,184 @@ def test_unified_history_human_and_agent_and_content_type(tmp_path: Path) -> Non
         json={"peptide_id": 1, "created": human_entry["created"], "project_dir": str(root)},
     )
     assert r_dup.status_code == 409
+
+
+def test_peptide_scan_matches_individual_tools_and_live_progress(tmp_path):
+    project = tmp_path / "batch.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    with TestClient(app) as client:
+        detail = _value(client, "get_peptide_detail", peptide_id=1)
+        ids = [r["file_id"] for r in detail["rows"]]
+        expected = [_value(client, "optimize_rt_window", peptide_id=1, file_id=f) for f in ids]
+        for row in expected:
+            diagnosis = _value(client, "diagnose_interference", peptide_id=1, file_id=row["file_id"])
+            assert diagnosis == dict(row, candidates=[])
+        _value(client, "qc_session", action="start", total=len(ids))
+        scan = _value(client, "scan_peptide_qc", peptide_id=1)
+        assert scan["detail"] == detail
+        assert scan["results"] == expected
+        assert all(r["version"] == scan["version"] for r in expected)
+        live = client.get("/api/mcp/live").json()
+        assert live["revision"] == 0
+        assert live["qc"]["current"] == len(ids)
+        assert live["qc"]["evaluated"] == sum(1 + len(r["candidates"]) for r in expected)
+        assert live["focus"]["file_id"] == ids[-1]
+        assert live["focus"]["tab"] == "detail"
+        assert _value(client, "get_peptide_detail", peptide_id=1) == detail
+        short = _value(client, "scan_peptide_qc", peptide_id=1, file_ids=ids[:2][::-1],
+                       top_n=1, follow=False, include_detail=False)
+        assert short["detail"] is None
+        assert short["results"] == [
+            dict(r, candidate_count=len(r["candidates"]), candidates=r["candidates"][:1])
+            for r in expected[:2][::-1]
+        ]
+        assert client.get("/api/mcp/live").json()["focus"] == live["focus"]
+        _value(client, "qc_session", action="finish")
+        assert app.state.mcp_server.scan_pool._pool is None
+
+
+def test_peptide_scan_rejects_invalid_or_stale_inputs(tmp_path, monkeypatch):
+    project = tmp_path / "snapshot.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    with TestClient(app) as client:
+        detail = _value(client, "get_peptide_detail", peptide_id=1)
+        row = next(r for r in detail["rows"] if r["role"] == "deuterated")
+        fid = row["file_id"]
+        for args in (dict(file_ids=[]), dict(file_ids=[fid, fid]), dict(file_ids=[-99]),
+                     dict(max_candidates=1), dict(top_n=-1), dict(commit=True)):
+            assert _tool(client, "scan_peptide_qc", peptide_id=1, **args)["isError"]
+
+        args = dict(peptide_id=1, file_ids=[fid], include_detail=False)
+        scan = _value(client, "scan_peptide_qc", **args)
+        assert client.get("/api/mcp/live").json()["focus"] is None
+        params = dict(peptide_id=1, file_id=fid, rt_start_min=row["rt_start_min"],
+                      rt_end_min=row["rt_end_min"], version=scan["version"])
+        trial = _value(client, "preview_window_override", **params)
+        pool = app.state.mcp_server.scan_pool
+        run = pool.run
+
+        def change_during_scan(*a):
+            results = run(*a)
+            assert client.post(f"/api/peptides/1/files/{fid}/confidence",
+                               json={"confidence": "excluded"}).is_success
+            return results
+
+        monkeypatch.setattr(pool, "run", change_during_scan)
+        rejected = _tool(client, "scan_peptide_qc", max_candidates=8, **args)
+        assert rejected["isError"] and "changed" in rejected["content"][0]["text"]
+        assert _tool(client, "preview_window_override", **params)["isError"]
+        assert _tool(client, "commit_window_override", peptide_id=1, file_id=fid,
+                     preview_id=trial["preview_id"])["isError"]
+        monkeypatch.setattr(pool, "run", run)
+        _value(client, "qc_session", action="start", total=1)
+        assert client.post("/api/mcp/qc/stop").is_success
+        assert _tool(client, "scan_peptide_qc", **args)["isError"]
+
+
+def test_peptide_scan_detects_replaced_archive(tmp_path, monkeypatch):
+    project = tmp_path / "replaced.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    with TestClient(app) as client:
+        row = _value(client, "get_peptide_detail", peptide_id=1)["rows"][0]
+        fid = row["file_id"]
+        archive = app.state.session.slice_store._file_path(fid)
+        pool = app.state.mcp_server.scan_pool
+        run = pool.run
+
+        def replace_during_scan(*args):
+            results = run(*args)
+            replacement = tmp_path / "replacement.slices"
+            replacement.write_bytes(archive.read_bytes())
+            replacement.replace(archive)
+            return results
+
+        monkeypatch.setattr(pool, "run", replace_during_scan)
+        result = _tool(client, "scan_peptide_qc", peptide_id=1, file_ids=[fid], include_detail=False)
+        assert result["isError"] and "changed" in result["content"][0]["text"]
+
+
+def test_qc_worker_setting_and_score_reuse(tmp_path, monkeypatch):
+    project = tmp_path / "reuse.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    with TestClient(app) as client:
+        pool = app.state.mcp_server.scan_pool
+        monkeypatch.setattr(pool, "capacity", 2)
+        url = "/api/mcp/scan-workers"
+        assert client.get("/api/mcp/live").json()["qc_workers"] == 4
+        for invalid in (0, -1, 33, 1.5, True, "2"):
+            assert client.post(url, json={"workers": invalid}).status_code == 422
+        assert client.post(url, json={"workers": 8}).json() == {"workers": 8, "effective": 2}
+        assert client.get("/api/mcp/live").json()["qc_workers"] == 8
+        args = dict(peptide_id=1, max_candidates=5)
+        tool = "scan_peptide_qc"
+        first = _value(client, tool, **args)
+        assert pool._workers == 2 and pool._pool is not None
+        _value(client, "qc_session", action="start", total=len(first["results"]))
+        assert client.post("/api/mcp/qc/pause").is_success
+        assert client.post(url, json={"workers": 1}).json()["effective"] == 1
+        assert client.post("/api/mcp/qc/resume").is_success
+        with monkeypatch.context() as hit:
+            hit.setattr(pool, "run", lambda *args: pytest.fail("Unexpected recomputation"))
+            short = _value(client, tool, top_n=0, include_detail=False, follow=False, **args)
+            assert short["detail"] is None and not any(r["candidates"] for r in short["results"])
+            assert _value(client, tool, **args) == first
+        live = client.get("/api/mcp/live").json()
+        assert live["qc"]["evaluated"] == 0
+        assert live["qc"]["current"] == len(first["results"])
+        assert live["qc"]["reused"] == 2 * sum(len(r["candidates"]) + 1 for r in first["results"])
+        assert live["focus"]["file_id"] == first["results"][-1]["file_id"]
+        smaller = _value(client, tool, peptide_id=1, max_candidates=2)
+        assert all(len(r["candidates"]) <= 1 for r in smaller["results"])
+        assert pool._pool is None and pool._workers == 1
+        _value(client, "qc_session", action="finish")
+        session = app.state.session
+        with session.open_db() as db:
+            m = db.get_peptide_measurements(1)[0]
+            m.masked_channels = [0]
+            db.apply_manual_override(m)
+        updated = _value(client, tool, **args)
+        assert first["version"] != updated["version"]
+        assert updated["results"] == [
+            _value(client, "optimize_rt_window", file_id=r["file_id"], **args)
+            for r in first["results"]
+        ]
+
+
+def test_scan_hit_checks_archive_and_project_identity(tmp_path, monkeypatch):
+    project = tmp_path / "archive.hdxproj"
+    create_demo_project(project)
+    app = create_app(project_dir=project)
+    with TestClient(app) as client:
+        client.post("/api/mcp/scan-workers", json={"workers": 1})
+        server = app.state.mcp_server
+        session = app.state.session
+        args = dict(peptide_id=1)
+        first = _value(client, "scan_peptide_qc", **args)
+        store = session.slice_store
+        file = store._file_path(first["results"][0]["file_id"])
+        detail = server._tool_get_peptide_detail
+
+        def replace_on_hit(params):
+            result = detail(params)
+            replacement = tmp_path / "new.slices"
+            replacement.write_bytes(file.read_bytes())
+            replacement.replace(file)
+            return result
+
+        with monkeypatch.context() as hit:
+            hit.setattr(server, "_tool_get_peptide_detail", replace_on_hit)
+            hit.setattr(server.scan_pool, "run", lambda *args: pytest.fail("Expected hit"))
+            rejected = _tool(client, "scan_peptide_qc", **args)
+            assert rejected["isError"] and "changed" in rejected["content"][0]["text"]
+        from unittest.mock import Mock
+        compute = Mock(wraps=server.scan_pool.run)
+        monkeypatch.setattr(server.scan_pool, "run", compute)
+        assert _value(client, "scan_peptide_qc", **args) == first
+        assert compute.call_count == 1
+        session.open(project)
+        assert _value(client, "scan_peptide_qc", **args) == first
+        assert compute.call_count == 2

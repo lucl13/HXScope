@@ -2,7 +2,9 @@
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -62,6 +64,27 @@ def test_only_active_peptide_is_retained_and_read_only(tmp_path):
     assert store.read_slice(1, 2) is second[1]
     store.invalidate_file()
     assert store.read_slice(1, 2) is not second[1]
+
+
+def test_integrals_survive_navigation_but_not_archive_changes(tmp_path):
+    store = _archives(tmp_path)
+    first = store.read_peptide_across_files(1, [1])[1]
+    original = store.integral_cache(first, 1, 2)
+    weak = ref(first)
+    del first
+    store.read_peptide_across_files(2, [1])
+    assert weak() is None
+    again = store.read_peptide_across_files(1, [1])[1]
+    assert store.integral_cache(again, 1, 2) is original
+    assert store.integral_cache(replace(again), 1, 2) is not original
+    store.read_peptide_across_files(2, [1])
+    changed = _make_slice([1, 2], file_id=1)
+    changed.channel_intensities *= 4
+    SliceStore(tmp_path).write_file_slices(1, {1: changed})
+    fresh = store.read_peptide_across_files(1, [1])[1]
+    np.testing.assert_array_equal(store.integral_cache(fresh, 1, 2)[0], original[0] * 4)
+    store.invalidate_file()
+    assert store.integral_cache(again, 1, 2) is not original
 
 
 def test_decoded_budget_and_oversized_slice_bypass(tmp_path, monkeypatch):

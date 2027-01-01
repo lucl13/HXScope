@@ -195,7 +195,7 @@ export const McpModal: React.FC<McpModalProps> = ({
         {status?.qc && (
           <div className="mcp-section">
             <div className="mcp-sec-title">AI QC · {status.qc.state}</div>
-            <span>{status.qc.current} / {status.qc.total} rows · {status.qc.evaluated} fits · {runLabels.summary(status.qc.label)}</span>
+            <span>{status.qc.current} / {status.qc.total} rows · {status.qc.evaluated} fits{status.qc.reused ? ` · ${status.qc.reused} reused` : ''} · {runLabels.summary(status.qc.label)}</span>
           </div>
         )}
 

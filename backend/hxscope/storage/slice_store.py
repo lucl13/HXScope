@@ -200,6 +200,14 @@ class SliceStore:
     def _file_path(self, file_id: int) -> Path:
         return self.slices_dir / f"file_{file_id:04d}.slices"
 
+    def archive_revision(self, file_id: int) -> _Revision:
+        """Return the live archive identity, independent of cached indexes."""
+        path = self._file_path(file_id)
+        try:
+            return _revision(path.stat())
+        except OSError as exc:
+            raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
+
     def write_file_slices(self, file_id: int, slices: dict[int, PeptideSlice]) -> Path:
         """Atomically write all peptide slices for one MS file into an indexed binary archive."""
         return self._write_archive(file_id, slices, preserve_existing=False)
@@ -254,10 +262,11 @@ class SliceStore:
         self.invalidate_file(file_id)
         return out_path
 
-    def _clear_active(self) -> None:
+    def _clear_active(self, *, keep_integrals: bool = False) -> None:
         self._active = {}
         self._active_bytes = 0
-        self.integral_cache.clear()
+        if not keep_integrals:
+            self.integral_cache.clear()
 
     def _retain(self, slc: PeptideSlice) -> None:
         if slc.peptide_id != self._active_peptide or slc.file_id in self._active:
@@ -268,6 +277,7 @@ class SliceStore:
             return
         for array in arrays:
             array.setflags(write=False)
+        slc._archive_revision = self._revisions[slc.file_id]
         self._active[slc.file_id] = slc
         self._active_bytes += size
 
@@ -410,7 +420,7 @@ class SliceStore:
         with self._batch_lock:
             with self._cache_lock:
                 if self._active_peptide != peptide_id:
-                    self._clear_active()
+                    self._clear_active(keep_integrals=True)
                     self._active_peptide = peptide_id
             slices = _map_files(lambda fid: self.read_slice(fid, peptide_id), file_ids)
             return {fid: slc for fid, slc in zip(file_ids, slices) if slc is not None}

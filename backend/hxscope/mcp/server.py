@@ -9,11 +9,15 @@ import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from typing import Any, Callable, Optional
 
+from pydantic import Field
+
 from hxscope import __version__
 from hxscope.mcp import workflow, qc
+from hxscope.mcp.scan_pool import ScanPool
 from hxscope.storage.history import version, ai_edit
 from hxscope.mcp.client import AsgiBackendClient
 from hxscope.mcp.render import (
@@ -44,13 +48,13 @@ You are an expert HX-MS (hydrogen-deuterium exchange mass spectrometry) data cur
 Identify peptides in reports by range and sequence (16–25 FSNPEEAKKF). Use the sequence alone when positions are missing. Keep numeric peptide IDs internal.
 Follow this disciplined quality-control workflow:
 1. **Triage**: Call `get_project_summary`, `find_qc_outliers` and `list_peptides(filter="needs_review")` to find peptides with low/medium confidence, unreviewed status, or high PFNet envelope error (AE).
-2. Use numeric QC by default. Call get_peptide_detail with xic_file_ids for suspect files and controls. Compare XIC arrays, isotope residuals, SNR, R2, cosine, uptake and PFNet AE across related rows. Render PNGs only on explicit user request.
+2. Use scan_peptide_qc once per peptide for detail, interference diagnostics and ranked RT windows. For row-by-row QC, fetch get_peptide_detail once per peptide and call optimize_rt_window once per row. Both paths include baseline diagnostics. Skip diagnose_interference for the same version. Request xic_file_ids for additional traces. Compare XIC arrays, isotope residuals, SNR, R2, cosine, uptake and PFNet AE across related rows. Render PNGs only on explicit user request.
 3. **Diagnose physical failure modes**:
    - **RT window drift / wrong peak**: Compare sample XIC against the linked 0s Ref XIC and `expected_rt_min`. Check whether shifting `[rt_start_min, rt_end_min]` cleanly isolates the true eluting peak.
    - **Single-channel co-eluting interference**: Look for an isolated spike in one isotope channel (channel `k`) breaking an otherwise smooth unimodal envelope. Mask only the contaminated channel index (`masked_channels`).
    - **Bimodal EX1 kinetics**: Two distinct isotopic populations separated by multiple m/z bins. Switch `fit_mode="bimodal"` instead of masking the second population.
    - **Unrecoverable noise / missing signal / severe overlap**: Mark `confidence="excluded"` rather than forcing a poor fit.
-4. Dry-run with preview_window_override before committing. Compare metrics, channels and uptake with controls. Keep trials silent. For live QC, focus_ui(peptide_id, file_id) once when starting each row. Continue immediately without delays. Use preview_id only on explicit request for an unsaved preview.
+4. Dry-run with preview_window_override and the current scan version before committing. Refresh the scan after any edit. Compare metrics, channels and uptake with controls. During a live qc_session, scan_peptide_qc handles focus for each row. Use focus_ui only for separate row inspections or an explicitly requested unsaved preview.
 5. **Commit cleanly & preserve human sign-off**: Call `commit_window_override` or `set_row_confidence` (and `sync_rt_window` / `sync_masked_channels` when the same fix applies across a reference group). Every edit is recorded in HXScope's Undo stack. Do NOT call `set_peptide_reviewed(reviewed=true)` unless the user explicitly requested automatic review sign-off.
 """
 
@@ -102,6 +106,21 @@ def _compact_row_summary(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+class PeptideScan(workflow.Arguments):
+    """Read peptide detail and score RT windows with interference diagnostics for every selected row.
+
+    Returns detail and ordered results matching optimize_rt_window. Use each result's version
+    for preview. Automatically follows rows during live QC. No measurements are changed.
+    """
+
+    peptide_id: int
+    file_ids: list[int] | None = Field(default=None, min_length=1, description="Distinct runs in desired order. Omit for all measured runs.")
+    max_candidates: int = Field(default=12, ge=2, le=48, description="Same search budget as optimize_rt_window, including baseline.")
+    top_n: int | None = Field(default=None, ge=0, le=47, description="Limit returned alternatives per row after scoring. Omit for all.")
+    include_detail: bool = Field(default=True, description="Include the same numeric summary as get_peptide_detail.")
+    follow: bool = Field(default=True, description="Focus rows during an active qc_session. Disable for unattended scans.")
+
+
 @dataclass
 class McpActivityEntry:
     timestamp: float
@@ -129,6 +148,8 @@ class HxscopeMCPServer:
         self._label_store = None
         self._labels: dict[int, str] = {}
         self.progress = qc.Progress()
+        self.scan_pool = ScanPool()
+        self._scan_cache = qc.ScanCache()
         self.focus = None
         self._trials = deque(maxlen=32)
         self.sessions: dict[str, float] = {}
@@ -492,7 +513,7 @@ class HxscopeMCPServer:
             },
         ]
 
-        for name, model in {**workflow.TOOLS, **qc.TOOLS}.items():
+        for name, model in {**workflow.TOOLS, **qc.TOOLS, "scan_peptide_qc": PeptideScan}.items():
             schema = model.model_json_schema()
             tools.append({"name": name, "description": schema.pop("description"), "inputSchema": schema})
         for tool in tools:
@@ -744,6 +765,84 @@ class HxscopeMCPServer:
             "rows": rows,
         }
 
+    def _scan_peptide(self, params: PeptideScan) -> dict:
+        from hxscope.api.analysis import _build_file_labels, _sort_files
+
+        session = self._client.session
+        project, store = session.require_open()
+        pid = params.peptide_id
+        self.progress.check(store, "Loading peptide")
+
+        def check_session():
+            self.progress.check(store)
+            if session is not self._client.session or session.slice_store is not store:
+                raise ValueError("Project changed during scan. Inspect the active project again.")
+
+        # Watch external commits without holding a read transaction across worker execution.
+        with session.open_db() as db:
+            def generation():
+                return db.conn.execute("PRAGMA data_version").fetchone()[0]
+
+            start = generation()
+            files = _sort_files(db.list_files())
+            labels = _build_file_labels(files)
+            measured = {m.file_id for m in db.get_peptide_measurements(pid)}
+            ids = params.file_ids or [f.file_id for f in files if f.file_id in measured]
+            if not ids or not measured.issuperset(ids):
+                raise ValueError("Unknown peptide or measurement.")
+            tracked = measured if params.include_detail else ids
+            revisions = {fid: store.archive_revision(fid) for fid in tracked}
+            jobs = qc.prepare_scan(session, pid, ids, params.max_candidates)
+            check_session()
+            key = self._scan_cache.key(store, jobs, revisions)
+            results = self._scan_cache.get(key)
+            cached = results is not None
+            peptide = self._activity_label(pid)
+
+            def on_row(job):
+                check_session()
+                fid = job.params.file_id
+                label = labels[fid]
+                if not label.startswith(job.file.state + " · "):
+                    label = f"{job.file.state} {label}".strip()
+                stage = "Reusing scores" if cached else "Optimizing RT"
+                self.progress.check(store, stage, (pid, fid), f"{peptide} · {label}")
+                if params.follow and self.progress.data.get("state") == "running":
+                    self.focus = dict(peptide_id=pid, file_id=fid, tab="detail",
+                                      id=secrets.token_hex(12), project_dir=str(project))
+
+            if cached:
+                for job, result in zip(jobs, results):
+                    on_row(job)
+                    result["other_charges_da"] = job.charges
+                    self.progress.check(store, reused=1 + len(result["candidates"]))
+                detail = self._tool_get_peptide_detail({"peptide_id": pid}) if params.include_detail else None
+            else:
+                # Build fresh detail while workers score the same decoded slices.
+                with ThreadPoolExecutor(max_workers=1) as reader:
+                    pending = (reader.submit(self._tool_get_peptide_detail, {"peptide_id": pid})
+                               if params.include_detail else None)
+                    results = self.scan_pool.run(jobs, self.progress, store, on_row)
+                    detail = pending.result() if pending else None
+            check_session()
+            if (generation() != start or
+                    any(store.archive_revision(fid) != rev for fid, rev in revisions.items())):
+                raise ValueError("Project data changed during scan. Scan the peptide again.")
+
+        if not cached:
+            self._scan_cache.put(key, results)
+        if params.top_n is not None:
+            for row in results:
+                row["candidate_count"] = len(row["candidates"])
+                row["candidates"] = row["candidates"][:params.top_n]
+        return {"peptide_id": pid, "version": jobs[0].token, "detail": detail, "results": results}
+
+    def close(self) -> None:
+        with self.progress.cv:
+            if self.progress.data.get("state") in {"running", "paused"}:
+                self.progress.control("stop")
+        self.scan_pool.close()
+
     def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         with self._tool_lock:
             return self._call_tool(name, arguments or {})
@@ -821,6 +920,10 @@ class HxscopeMCPServer:
             }
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+        if name == "scan_peptide_qc":
+            result = self._scan_peptide(PeptideScan.model_validate(args))
+            text = json.dumps(result, separators=(",", ":"))
+            return [{"type": "text", "text": text}], f"Scanned {len(result['results'])} rows"
         if name in qc.TOOLS:
             params = qc.TOOLS[name].model_validate(args)
             session = self._client.session
@@ -830,6 +933,7 @@ class HxscopeMCPServer:
                     self.progress.data["project_dir"] = str(session.project_dir)
                 elif params.action == "finish":
                     result = self.progress.control("finish")
+                    self.scan_pool.close()
                 else:
                     result = self.progress.data.copy()
                 label = "QC " + params.action
@@ -1290,9 +1394,11 @@ class HxscopeMCPServer:
                     "instructions": (
                         "HXScope MCP server for HX-MS spectral quality control. "
                         "Report peptides by range and sequence (16–25 FSNPEEAKKF). Keep peptide IDs internal. "
-                        "Use find_qc_outliers and get_peptide_detail with optional xic_file_ids. "
-                        "Use numeric QC by default. Render images only on explicit user request. Use "
-                        "focus_ui without preview_id at the start of each live QC row. Never pause for display. "
+                        "Use scan_peptide_qc once per peptide for detail, diagnostics and ranked windows. "
+                        "It handles live row focus during qc_session. Use get_peptide_detail for extra XICs. "
+                        "For row-by-row QC use optimize_rt_window once per row. Read baseline diagnostics "
+                        "from the result and skip diagnose_interference for the same version. "
+                        "Render images only on explicit user request. Never pause for display. "
                         "Use preview_window_override before commit_window_override, and avoid "
                         "marking peptides reviewed unless explicitly requested."
                     ),

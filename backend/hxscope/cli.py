@@ -325,7 +325,10 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
     app = create_app(project_dir=proj_dir)
     server = HxscopeMCPServer(AsgiBackendClient(app))
-    return server.serve_stdio()
+    try:
+        return server.serve_stdio()
+    finally:
+        server.close()
 
 
 def _cmd_install_skill(args: argparse.Namespace) -> int:

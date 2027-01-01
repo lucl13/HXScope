@@ -17,6 +17,8 @@ peptide IDs internal, including in saved edit reasons.
 
 1. Confirm the loaded project with `get_project_summary`. Use `list_peptides`
    and `find_qc_outliers` to prioritize flags when choosing targets.
+   For full coverage use `list_peptides(filter="all", limit=200)` and
+   advance `offset` by `returned` until reaching `total_matching`.
    A flag warrants inspection — only save a change when numeric evidence
    confirms a real physical improvement.
 2. **Edit mode vs. read-only mode**:
@@ -27,15 +29,29 @@ peptide IDs internal, including in saved edit reasons.
      audit, dry-run, or report without making changes.
    - Always protect `reviewed` peptides and `is_manual` human-curated rows
      (`allow_manual=false`) unless explicitly authorized to overwrite them.
-3. Fetch `get_peptide_detail` once per peptide. Include `xic_file_ids`
-   for numerical traces when needed. Record manual locks, review state,
-   excluded files, reference groups and original metrics.
-4. For live review call `qc_session(action="start", total=N)` with the count
-   of eligible files. Call `focus_ui(peptide_id, file_id)` at the start of each
-   row, including unchanged rows. Keep normal cards interactive. No sleeps,
-   viewer acknowledgements, trial playback or per-candidate navigation.
+3. For live review, start `qc_session(action="start", total=N)` before
+   scanning. Set N to the number of rows to scan. Keep normal cards
+   interactive. Avoid sleeps, viewer acknowledgements, trial playback
+   and per-candidate navigation.
    Reserve `focus_ui(..., preview_id=...)` for an explicit unsaved comparison.
-5. Respect Pause and Stop. Never restart a stopped run automatically.
+4. Choose one path per row and data version.
+   - **Peptide scan (default).** Call `scan_peptide_qc` once per peptide.
+     It returns stored detail and ordered `results`, and follows each row
+     automatically in a live session. Pass `follow=false` when unattended.
+     Omit `file_ids` for every measured run or pass distinct runs in the
+     desired order. For triage, `top_n` limits alternatives after scoring
+     and `include_detail=false` omits detail. Retrieve full evidence before saving.
+   - **Row-by-row QC or older servers.** Call `get_peptide_detail` once per
+     peptide. Use `focus_ui` at the start of each live row. Call
+     `optimize_rt_window` once per row.
+   - **Current window only.** Use `diagnose_interference` alone if no
+     search is needed and no current baseline is available.
+5. Read interference diagnostics from `baseline` and compare the ranked
+   `candidates`. Skip `diagnose_interference` when evaluating windows on
+   the same version. Use `get_peptide_detail` with `xic_file_ids` for extra
+   traces. Record manual locks, review state, excluded files, reference
+   groups and original metrics.
+6. Respect Pause and Stop. Never restart a stopped run automatically.
    Check `qc_session(action="status")` after interruptions. On completion or
    failure, finish a running session via `qc_session(action="finish")`.
    For unattended runs omit navigation and avoid changing reviewed or manual
@@ -47,11 +63,10 @@ peptide IDs internal, including in saved edit reasons.
    order. Inspect both members of a discordant pair. Compare reference shape,
    apex position, scan coverage and natural envelope. A clipped XIC cannot
    establish a true apex. Weak controls warrant explicit uncertainty.
-2. Use `diagnose_interference` for residual spikes, possible secondary
-   populations, drift, FD spread and charge comparisons. Use
-   `optimize_rt_window` for peak cores and nearby alternatives.
-   `batch_evaluate_windows` accepts up to 64 explicit candidates for a single
-   file. Reuse the returned baseline, evaluated with the current engine.
+2. Use the baseline for residual spikes and possible secondary populations.
+   Check drift, FD spread and charge comparisons in the same response.
+   `batch_evaluate_windows` accepts up to 64 explicit candidates for a
+   single file and includes the same baseline diagnostics.
 3. Compare against BOTH the stored fit and the same-window baseline. Separate
    recalculation effects from RT movement. Inspect absolute and relative gains,
    R², cosine, SNR, aliasing, retained signal, scan count and reference agreement.
@@ -89,7 +104,8 @@ peptide IDs internal, including in saved edit reasons.
   If data changed, reread and reassess. Use `allow_manual=true` only when
   explicitly authorized to replace protected manual/reviewed edits. Avoid
   broad sync unless all affected rows have been checked.
-- Read back affected rows after each write, especially controls. If the
+- Each write invalidates the peptide scan version. Refresh affected rows
+  before another preview, especially after editing controls. If the
   result regresses, undo that complete AI edit with `undo_or_reset` and
   `action="undo_last_override"` and verify restoration. Stop on conflicts.
 - Report counts, actual before/after changes, remaining uncertainty and

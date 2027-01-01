@@ -838,7 +838,9 @@ test('desktop preferences preserve platform defaults and reject conflicting bind
     const prefs = defaults(mac);
     assert.equal(prefs.keys.settings, mac ? 'Command+,' : 'Control+,');
     assert.equal(prefs.keys.recent, 'Control+R');
-    const updated = applyPreferences(prefs, { keys: { grid: 'B' }, ppmTolerance: 17, autoCheck: false }, mac);
+    assert.equal(prefs.qcWorkers, 4);
+    const updated = applyPreferences(prefs, { keys: { grid: 'B' }, ppmTolerance: 17, autoCheck: false, qcWorkers: 8 }, mac);
+    assert.equal(updated.qcWorkers, 8);
     assert.equal(updated.keys.grid, 'B');
     assert.equal(updated.keys.review, 'V');
     assert.equal(prefs.ppmTolerance, 10);
@@ -847,6 +849,7 @@ test('desktop preferences preserve platform defaults and reject conflicting bind
       { keys: { grid: 'J' } }, { keys: { recent: 'B' } }, { keys: { grid: 'Bad+Key' } },
       { d2oFraction: 1.1 }, { ntermFastExchange: 1.2 }, { refRtWindow: 0 },
       { ppmTolerance: null }, { fit: 'missing' }, { sshTimeout: -1 }, { autoCheck: 'false' },
+      { qcWorkers: 0 }, { qcWorkers: 1.5 }, { qcWorkers: 33 },
     ]) assert.throws(() => applyPreferences(prefs, patch, mac));
   }
 });

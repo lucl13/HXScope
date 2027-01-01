@@ -219,6 +219,18 @@ def reference_centroid(target: PeptideTarget, ref: Optional[MeasurementResult]) 
     return ref.observed_centroid_mz
 
 
+class WindowSeries:
+    """Shared inputs for a single row's candidate search."""
+
+    def __init__(self, target: PeptideTarget, slc: PeptideSlice):
+        self.target = target
+        self.slc = slc
+        self.rts = slc.scan_rts.astype(np.float64)
+        self.xic = slice_xic_trace(slc)
+        self.baseline_noise = estimate_xic_baseline_and_noise(self.xic)
+        self.fits: dict[tuple, EnvelopeFitResult] = {}
+
+
 def evaluate_window_override(
     target: PeptideTarget,
     slc: PeptideSlice,
@@ -234,6 +246,7 @@ def evaluate_window_override(
     is_manual: bool = True,
     *,
     integral_cache: Optional[WindowIntegralCache] = None,
+    series: Optional[WindowSeries] = None,
 ) -> tuple[MeasurementResult, EnvelopeFitResult]:
     """Evaluate one RT window. None selects automatic masking, while [] keeps all channels."""
     lo = min(rt_start_min, rt_end_min)
@@ -248,23 +261,33 @@ def evaluate_window_override(
         masked_channels = detect_isolated_interference_channels(
             ch_sum, p0, target.max_exchangeable, is_reference=is_reference
         )
-    if is_reference:
-        fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0, masked_channels=masked_channels)
-    else:
-        fit = fit_deuterated_envelope(
-            ch_sum,
-            slc.isotope_mzs,
-            p0,
-            target.max_exchangeable,
-            fit_mode=fit_mode,
-            masked_channels=masked_channels,
-        )
+    fit = None
+    if series is not None:
+        if series.slc is not slc or series.target is not target:
+            raise ValueError("Window series belongs to a different row")
+        # The spectrum determines the fit. RT metrics still use the original bounds.
+        key = (is_reference, fit_mode, tuple(masked_channels), ch_sum.tobytes())
+        fit = series.fits.get(key)
+    if fit is None:
+        if is_reference:
+            fit = fit_natural_envelope(ch_sum, slc.isotope_mzs, p0, masked_channels=masked_channels)
+        else:
+            fit = fit_deuterated_envelope(
+                ch_sum,
+                slc.isotope_mzs,
+                p0,
+                target.max_exchangeable,
+                fit_mode=fit_mode,
+                masked_channels=masked_channels,
+            )
+        if series is not None:
+            series.fits[key] = fit
 
-    rts = slc.scan_rts.astype(np.float64)
-    xic = slice_xic_trace(slc)
+    rts = series.rts if series is not None else slc.scan_rts.astype(np.float64)
+    xic = series.xic if series is not None else slice_xic_trace(slc)
     if len(rts) > 0:
         in_win = (rts >= lo) & (rts <= hi)
-        baseline, noise = estimate_xic_baseline_and_noise(xic)
+        baseline, noise = series.baseline_noise if series is not None else estimate_xic_baseline_and_noise(xic)
         if np.any(in_win):
             sub_idx = np.where(in_win)[0]
             apex_local = int(sub_idx[int(np.argmax(xic[sub_idx]))])
