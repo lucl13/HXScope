@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   FilePlus2,
   FolderOpen,
+  History,
   Plus,
   RefreshCw,
   Replace,
@@ -23,6 +24,7 @@ import {
   updateProjectSettings,
 } from '../api';
 import { ServerFileBrowser } from './ServerFileBrowser';
+import { HistoryLimitSetting } from './HistoryLimitSetting';
 import type { FileRole, FitMode, ProjectSummary, WizardMSFileItem } from '../types';
 
 interface ProjectSettingsModalProps {
@@ -31,7 +33,7 @@ interface ProjectSettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = 'params' | 'runs' | 'peptides';
+type SettingsTab = 'params' | 'runs' | 'peptides' | 'history';
 
 interface EditableSampleRow {
   file_id: number;
@@ -507,7 +509,14 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
             <FilePlus2 size={12} />
             <span>Add Peptides ({project.peptides?.length ?? 0})</span>
           </button>
+          <button type="button" className={`settings-tab-btn${activeTab === 'history' ? ' active' : ''}`}
+            onClick={() => setActiveTab('history')} disabled={busy}>
+            <History size={12} />
+            <span>History</span>
+          </button>
         </div>
+
+        {activeTab === 'history' && <HistoryLimitSetting/>}
 
         {/* TAB 1: Project-Level Parameters & Recalculate */}
         {activeTab === 'params' && (

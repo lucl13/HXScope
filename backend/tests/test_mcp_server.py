@@ -629,6 +629,11 @@ def test_unified_history_human_and_agent_and_content_type(tmp_path: Path) -> Non
     assert human_entry["can_revert"] is True
     assert "peptide 1" not in human_entry["label"]
     assert human_entry["details"]
+    for actor, entry in (("agent", agent_entry), ("human", human_entry)):
+        page = client.get(f"/api/project/history?limit=1&actor={actor}").json()
+        assert page["entries"] == [entry]
+        assert page["counts"] == {"all": 2, "agent": 1, "human": 1}
+        assert page["undo"] and not page["redo"]
 
     # 4. Revert the human edit specifically while leaving the agent edit intact
     r_rev = client.post(
@@ -644,6 +649,8 @@ def test_unified_history_human_and_agent_and_content_type(tmp_path: Path) -> Non
     reverted_human = next(e for e in hist_after if e["created"] == human_entry["created"])
     assert reverted_human["reverted"] is True
     assert reverted_human["can_revert"] is False
+    older = client.get("/api/project/history?limit=1&actor=human&offset=1").json()
+    assert older["entries"] == [reverted_human]
     # Double revert rejected with 409
     r_dup = client.post(
         "/api/project/history/revert",

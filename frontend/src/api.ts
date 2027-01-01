@@ -109,7 +109,48 @@ export type ReviewLog = {
   entries: ReviewHistoryEntry[];
   backups: string[];
 };
-export const projectHistory = () => jsonFetch<ReviewLog>('/api/project/history');
+export type HistoryQuery = { actor: 'all' | ReviewHistoryActor; offset: number };
+export const historyPageSize = 100;
+type HistoryStatus = { undo: boolean; redo: boolean; max_history?: number };
+export type HistoryPage = ReviewLog & {
+  counts: Record<HistoryQuery['actor'], number>;
+  offset: number;
+};
+export type HistoryState = HistoryStatus & { log?: HistoryPage };
+
+export async function projectHistory(query?: HistoryQuery): Promise<HistoryState> {
+  const params = query
+    ? `limit=${historyPageSize}&offset=${query.offset}&actor=${query.actor}`
+    : 'summary=true';
+  const data = await jsonFetch<HistoryStatus | (HistoryStatus & HistoryPage) | ReviewLog>(
+    '/api/project/history?' + params,
+  );
+  if ('undo' in data) {
+    const { undo, redo, max_history } = data;
+    return { undo, redo, max_history, log: query && 'entries' in data ? data : undefined };
+  }
+  // Older SSH servers ignore the query and send the full history.
+  const { entries } = data;
+  const state: HistoryState = {
+    undo: entries.some(e => e.applied === 1),
+    redo: entries.some(e => e.applied === 0),
+  };
+  if (query) {
+    const agent = entries.filter(e => e.actor === 'agent').length;
+    const counts = { all: entries.length, agent, human: entries.length - agent };
+    const filtered = entries.filter(e => query.actor === 'all' || e.actor === query.actor);
+    const offset = query.offset < filtered.length ? query.offset : 0;
+    state.log = { ...data, counts, offset, entries: filtered.slice(offset, offset + historyPageSize) };
+  }
+  return state;
+}
+
+export const setHistoryLimit = (max_history: number) =>
+  jsonFetch<{ max_history: number }>('/api/project/history/limit', {
+    method: 'PUT', body: JSON.stringify({ max_history }),
+  });
+
+export const hasActiveProject = () => !!projectPath;
 export class NoHistoryError extends Error {}
 export const moveHistory = (direction: 'undo' | 'redo') =>
   jsonFetch<ProjectSummary>('/api/project/history/' + direction, { method: 'POST' });

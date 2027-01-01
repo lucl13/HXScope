@@ -3,6 +3,8 @@ import { CloudDownload, FlaskConical, Keyboard, Monitor, RotateCcw, Server, X } 
 import { applyPreferences, commandIds, commands, fields, fits, integerField, type Command, type Numeric, type Patch, type Preferences } from '../../../electron/preferences';
 import { keyCombo, mac, matchKey, original, shortcut, usePreferences } from '../shortcuts';
 import { useDesktopActivity } from './Desktop';
+import { hasActiveProject } from '../api';
+import { HistoryLimitSetting } from './HistoryLimitSetting';
 import './settings.css';
 
 const sections = [
@@ -146,6 +148,7 @@ export function SettingsPanel() {
           {number('qcWorkers')}
           <p className="pref-hint">Batch QC uses up to this many processes on the local or SSH host,
             limited by available CPUs. The default is 4. Changes apply to the next peptide.</p>
+          {hasActiveProject() && <HistoryLimitSetting/>}
         </>}
         {section === 'Updates' && <>
           <label className="pref-row">Automatically check for updates

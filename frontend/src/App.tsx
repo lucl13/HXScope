@@ -39,6 +39,7 @@ import {
   moveHistory,
   revertHistoryEdit,
   type ReviewHistoryEntry,
+  type HistoryQuery,
   trackProject,
   fetchJobStatus,
   fetchMcpLive,
@@ -197,7 +198,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
   const [pfnetModalVisible, setPfnetModalVisible] = useState(false);
   const runLabels = useMemo(() => mcpLabels(project?.files), [project?.files]);
   const [mcpModalVisible, setMcpModalVisible] = useState(false);
-  const [historyModalVisible, setHistoryModalVisible] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState<HistoryQuery>();
   const [mcpStatus, setMcpStatus] = useState<McpStatusResponse | null>(null);
   const lastMcpLive = useRef<McpLive>();
   const workerSync = useRef<{ key: string; retryAt: number }>();
@@ -540,11 +541,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [applyUpdatedDetail],
   );
 
-  const review = useHistoryState(project?.project_dir, mcpLive?.revision, websiteDemo);
+  const review = useHistoryState(project?.project_dir, mcpLive?.revision, websiteDemo, historyQuery);
   const openHistoryModal = useCallback(() => {
-    setHistoryModalVisible(true);
-    void review.refresh();
-  }, [review.refresh]);
+    setHistoryQuery({ actor: 'all', offset: 0 });
+  }, []);
 
   useEffect(() => {
     const onOpenHistory = () => openHistoryModal();
@@ -560,12 +560,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       gridDirtyRef.current = true;
       if (selection.current !== null) await loadPeptide(selection.current);
       if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
-      void review.refresh();
       showToast(direction === 'undo' ? 'Edit undone' : 'Edit restored');
     } catch (e) {
       if (!(e instanceof NoHistoryError)) setError(String(e));
     }
-  }, [loadPeptide, loadUptakeGrid, mainTab, review.undo, review.redo, review.refresh]);
+  }, [loadPeptide, loadUptakeGrid, mainTab, review.undo, review.redo]);
 
   const handleRevertHistoryEntry = useCallback(
     async (entry: ReviewHistoryEntry, projectDir: string) => {
@@ -575,10 +574,9 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       gridDirtyRef.current = true;
       if (selection.current !== null) await loadPeptide(selection.current);
       if (mainTab === 'grid' || mainTab === 'structure') await loadUptakeGrid(true);
-      void review.refresh();
       showToast(entry.actor === 'agent' ? 'Agent edit reverted' : 'Edit reverted');
     },
-    [loadPeptide, loadUptakeGrid, mainTab, review.refresh],
+    [loadPeptide, loadUptakeGrid, mainTab],
   );
 
   const handleUndo = useCallback(() => {
@@ -650,7 +648,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         }
         const prev = lastMcpLive.current;
         lastMcpLive.current = st;
-        if (prev?.enabled !== st.enabled || prev?.active_sessions !== st.active_sessions ||
+        if (prev?.revision !== st.revision || prev?.instance !== st.instance ||
+            prev?.enabled !== st.enabled || prev?.active_sessions !== st.active_sessions ||
             JSON.stringify(prev?.qc) !== JSON.stringify(st.qc)) setMcpLive(st);
         if (!followMcp || !st.focus || st.focus.id !== prev?.focus?.id) {
           setRtPreview(null);
@@ -2916,9 +2915,11 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           </div>
         </div>
       )}
-      {!websiteDemo && (
+      {!websiteDemo && historyQuery && (
         <HistoryModal
-          visible={historyModalVisible}
+          query={historyQuery}
+          onQuery={setHistoryQuery}
+          pending={review.pending}
           log={review.log}
           error={review.error}
           undo={review.undo}
@@ -2930,7 +2931,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           onRevertEntry={handleRevertHistoryEntry}
           onJump={(pid, fid, projectDir) => {
             if (projectDir !== project?.project_dir) return;
-            setHistoryModalVisible(false);
+            setHistoryQuery(undefined);
             setRtPreview(null);
             setMainTab('detail');
             if (!filteredPeptideIds.includes(pid)) {
@@ -2947,7 +2948,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
               scrollToFileRow(fid);
             } else pendingFocus.current = { pid, fid };
           }}
-          onClose={() => setHistoryModalVisible(false)}
+          onClose={() => setHistoryQuery(undefined)}
         />
       )}
       {!websiteDemo && (

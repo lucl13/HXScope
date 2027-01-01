@@ -102,16 +102,53 @@ def _changes_peptide_scope(conn, changes, cols_cache: dict[str, list[str]]) -> t
     return None, False
 
 
-def project_history(conn) -> list[dict]:
-    """Return unified chronological edit history combining human and AI agent edits."""
+def history_limit(conn) -> int:
+    row = conn.execute("SELECT value_json FROM project_meta WHERE key='max_history'").fetchone()
+    return int(row[0]) if row else 100
+
+
+def history_status(conn) -> dict:
     ensure_history(conn)
+    undo, redo = conn.execute("""
+        SELECT EXISTS(SELECT 1 FROM review_edits WHERE applied=1),
+               EXISTS(SELECT 1 FROM review_edits WHERE applied=0)
+    """).fetchone()
+    return {"undo": bool(undo), "redo": bool(redo), "max_history": history_limit(conn)}
+
+
+def history_page(conn, actor="all", limit=None, offset=0) -> dict:
+    ensure_history(conn)
+    has_ai = conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_journal'").fetchone()
+    source = "review_edits e"
+    agent = "coalesce(e.label, '') GLOB 'AI · *'"
+    fields = "NULL AS pid, NULL AS reason, NULL AS details"
+    if has_ai:
+        source += " LEFT JOIN ai_journal a ON a.created=e.created"
+        agent = f"(a.created IS NOT NULL OR {agent})"
+        fields = "a.pid, a.reason, a.details"
+    result = {}
+    if limit is not None:
+        total, agents = conn.execute(
+            f"SELECT count(*), coalesce(sum({agent}), 0) FROM {source}"
+        ).fetchone()
+        counts = {"all": total, "agent": agents, "human": total - agents}
+        offset = min(offset, max(0, counts[actor] - 1) // limit * limit)
+        result.update(counts=counts, offset=offset)
+    condition = {"all": "1", "agent": agent, "human": f"NOT ({agent})"}[actor]
     rows = conn.execute(
-        "SELECT id, label, created, changes, applied FROM review_edits ORDER BY id DESC"
-    ).fetchall()
-    ai_map: dict[str, dict] = {}
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_journal'").fetchone():
-        for r in conn.execute("SELECT created, pid, label, reason, details FROM ai_journal"):
-            ai_map[r["created"]] = dict(r)
+        f"""SELECT e.id, e.label, e.created, e.changes, e.applied, {agent} AS is_agent, {fields}
+            FROM {source} WHERE {condition} ORDER BY e.id DESC LIMIT ? OFFSET ?""",
+        (limit if limit is not None else -1, offset),
+    )
+    result["entries"] = _history_entries(conn, rows)
+    return result
+
+
+def project_history(conn) -> list[dict]:
+    return history_page(conn)["entries"]
+
+
+def _history_entries(conn, rows) -> list[dict]:
     reverted_originals: set[str] = set()
     revert_created: set[str] = set()
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='review_reverts'").fetchone():
@@ -132,13 +169,11 @@ def project_history(conn) -> list[dict]:
     for row in rows:
         created = row["created"]
         raw_label = str(row["label"] or "")
-        ai_row = ai_map.get(created)
-        is_agent = ai_row is not None or raw_label.startswith("AI · ")
-        actor = "agent" if is_agent else "human"
+        actor = "agent" if row["is_agent"] else "human"
         changes = json.loads(row["changes"]) if row["changes"] else []
         inferred_pid, revertible_scope = _changes_peptide_scope(conn, changes, cols_cache)
-        pid = int(ai_row["pid"]) if ai_row is not None and ai_row.get("pid") is not None else inferred_pid
-        details = json.loads(ai_row["details"]) if ai_row is not None else _audit_rows(conn, changes)
+        pid = int(row["pid"]) if row["pid"] is not None else inferred_pid
+        details = json.loads(row["details"]) if row["details"] else _audit_rows(conn, changes)
         display_label = raw_label[5:] if raw_label.startswith("AI · ") else raw_label
         display_label = re.sub(
             r"\bpeptide (\d+)\b",
@@ -160,7 +195,7 @@ def project_history(conn) -> list[dict]:
                 "applied": applied,
                 "actor": actor,
                 "pid": pid,
-                "reason": ai_row["reason"] if ai_row is not None else None,
+                "reason": row["reason"],
                 "details": details,
                 "reverted": reverted,
                 "is_revert": is_revert,
@@ -220,6 +255,7 @@ class ReviewEdit:
         self.reverted = None
         backup(directory)
         ensure_history(conn)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_review_applied ON review_edits(applied)")
         conn.execute("BEGIN IMMEDIATE")
         self.ai = ai_edit.get()
         if self.ai:
@@ -261,7 +297,11 @@ class ReviewEdit:
                 self.conn.execute("INSERT INTO ai_journal VALUES(?,?,?,?,?)", (
                     created, self.ai["pid"], self.label, self.ai["reason"],
                     json.dumps(_audit_rows(self.conn, self.changes))))
-            self.conn.execute("DELETE FROM review_edits WHERE id <= (SELECT max(id)-100 FROM review_edits)")
+            # Prune only on a new edit so changing the limit never splits the redo chain.
+            self.conn.execute(
+                "DELETE FROM review_edits WHERE id <= (SELECT id FROM review_edits "
+                "ORDER BY id DESC LIMIT 1 OFFSET ?)", (history_limit(self.conn),)
+            )
         self.conn.commit()
 
 
@@ -320,9 +360,10 @@ def revert_peptide(conn, pid, created=None, *, ai_only=False):
             raise ValueError("Edit has already been reverted.")
     elif last is None:
         raise ValueError("No measurement edit available.")
-    for row in conn.execute("SELECT created,changes FROM review_edits WHERE applied=1 ORDER BY id DESC"):
-        if created and row["created"] != created:
-            continue
+    sql = "SELECT created,changes FROM review_edits WHERE applied=1"
+    if created:
+        sql += " AND created=?"
+    for row in conn.execute(sql + " ORDER BY id DESC", (created,) if created else ()):
         changes = json.loads(row["changes"])
         if not created and not any(t == "override_history" and not old and new
                                    and json.loads(new)[0] == last for t, old, new in changes):

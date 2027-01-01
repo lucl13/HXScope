@@ -1,9 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { ArrowUpRight, Bot, History, Redo2, RotateCcw, Undo2, User, X } from 'lucide-react';
-import type { ReviewHistoryDetail, ReviewHistoryEntry, ReviewLog } from '../api';
+import { historyPageSize, type HistoryPage, type HistoryQuery, type ReviewHistoryDetail, type ReviewHistoryEntry } from '../api';
 import type { mcpLabels } from '../mcpLabels';
-
-type ActorFilter = 'all' | 'human' | 'agent';
 
 const ACTION_ALIASES: Array<[RegExp, string]> = [
   [/\bcommit window override\b/gi, 'RT/Fit'],
@@ -112,8 +110,10 @@ function summarizeRow(row: ReviewHistoryDetail): RowSummary | null {
 }
 
 interface HistoryModalProps {
-  visible: boolean;
-  log?: ReviewLog;
+  query: HistoryQuery;
+  onQuery: (query: HistoryQuery) => void;
+  pending: boolean;
+  log?: HistoryPage;
   error?: string;
   undo: boolean;
   redo: boolean;
@@ -127,7 +127,9 @@ interface HistoryModalProps {
 }
 
 export const HistoryModal: React.FC<HistoryModalProps> = ({
-  visible,
+  query,
+  onQuery,
+  pending,
   log,
   error,
   undo,
@@ -140,28 +142,20 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   onJump,
   onClose,
 }) => {
-  const [actorFilter, setActorFilter] = useState<ActorFilter>('all');
+  const actorFilter = query.actor;
   const [busyId, setBusyId] = useState<number | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const entries = log?.entries ?? [];
-  const counts = useMemo(() => {
-    let human = 0;
-    let agent = 0;
-    for (const e of entries) {
-      if (e.actor === 'agent') agent += 1;
-      else human += 1;
-    }
-    return { all: entries.length, human, agent };
-  }, [entries]);
-
-  const filtered = useMemo(
-    () => (actorFilter === 'all' ? entries : entries.filter((e) => e.actor === actorFilter)),
-    [entries, actorFilter],
-  );
-
-  if (!visible) return null;
+  const counts = log?.counts ?? { all: 0, human: 0, agent: 0 };
+  const total = counts[actorFilter];
+  const offset = log?.offset ?? 0;
+  const navigate = (actor: HistoryQuery['actor'], offset = 0) => {
+    setExpandedId(null);
+    setActionError(null);
+    onQuery({ actor, offset });
+  };
 
   const activeProjectDir = log?.project_dir || projectDir || '';
 
@@ -210,7 +204,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
               role="tab"
               aria-selected={actorFilter === 'all'}
               className={`history-filter-btn${actorFilter === 'all' ? ' active' : ''}`}
-              onClick={() => setActorFilter('all')}
+              onClick={() => navigate('all')}
             >
               All ({counts.all})
             </button>
@@ -219,7 +213,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
               role="tab"
               aria-selected={actorFilter === 'human'}
               className={`history-filter-btn${actorFilter === 'human' ? ' active' : ''}`}
-              onClick={() => setActorFilter('human')}
+              onClick={() => navigate('human')}
             >
               <User size={11} />
               <span>Human ({counts.human})</span>
@@ -229,7 +223,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
               role="tab"
               aria-selected={actorFilter === 'agent'}
               className={`history-filter-btn${actorFilter === 'agent' ? ' active' : ''}`}
-              onClick={() => setActorFilter('agent')}
+              onClick={() => navigate('agent')}
             >
               <Bot size={11} />
               <span>Agent ({counts.agent})</span>
@@ -266,8 +260,10 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
           </div>
         </div>
 
-        <div className="history-list">
-          {!filtered.length ? (
+        <div className="history-list" key={actorFilter + offset} aria-busy={pending}>
+          {!log ? (
+            <div className="history-empty">{error ? 'History unavailable.' : 'Loading history…'}</div>
+          ) : !entries.length ? (
             <div className="history-empty">
               {actorFilter === 'all'
                 ? 'No edits recorded yet.'
@@ -276,7 +272,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                 : 'No human edits recorded yet.'}
             </div>
           ) : (
-            filtered.map((entry) => {
+            entries.map((entry) => {
               const isAgent = entry.actor === 'agent';
               const isUndone = entry.applied === 0;
               const isReverted = !isUndone && entry.reverted;
@@ -331,7 +327,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                         <button
                           type="button"
                           className="btn-ghost history-icon-btn"
-                          disabled={qcActive || busyId === entry.id}
+                          disabled={pending || qcActive || busyId !== null}
                           onClick={() => void handleRevert(entry)}
                           title="Undo this edit"
                         >
@@ -400,6 +396,15 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
           )}
         </div>
 
+        {total > historyPageSize && (
+          <div className="history-toolbar">
+            <button className="btn-ghost" disabled={pending || !offset}
+              onClick={() => navigate(actorFilter, offset - historyPageSize)}>Newer</button>
+            <span>{offset + 1}–{offset + entries.length} of {total}</span>
+            <button className="btn-ghost" disabled={pending || offset + entries.length >= total}
+              onClick={() => navigate(actorFilter, offset + historyPageSize)}>Older</button>
+          </div>
+        )}
         {log && log.backups.length > 0 && (
           <details className="history-backups">
             <summary>Backups ({log.backups.length})</summary>

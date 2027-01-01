@@ -14,7 +14,7 @@ from typing import Literal, Optional
 from urllib.parse import unquote
 
 import numpy as np
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
@@ -125,6 +125,10 @@ class SampleMetadataUpdate(BaseModel):
     timepoint_sec: float
     replicate: int = 1
     reference_group: str = "default"
+
+
+class HistoryLimitRequest(BaseModel):
+    max_history: int = Field(strict=True, ge=1, le=2**53 - 1)
 
 
 class ProjectSettingsRequest(BaseModel):
@@ -979,17 +983,30 @@ def build_analysis_router() -> APIRouter:
             }
 
     @router.get("/project/history")
-    def history(request: Request) -> dict:
-        from hxscope.storage.history import project_history
+    def history(
+        request: Request, summary: bool = False, actor: Literal["all", "human", "agent"] = "all",
+        limit: Optional[int] = Query(None, ge=1, le=100), offset: int = Query(0, ge=0),
+    ) -> dict:
+        from hxscope.storage.history import history_page, history_status
         session = _session(request)
         with session.open_db() as db:
+            db.conn.execute("BEGIN")
+            if summary:
+                return history_status(db.conn)
             return {
                 "project_dir": str(db.project_dir),
-                "entries": project_history(db.conn),
+                **(history_status(db.conn) if limit is not None else {}),
+                **history_page(db.conn, actor, limit, offset),
                 "backups": sorted(
                     str(p) for p in (db.project_dir / ".hxscope-backups").glob("review-*.sqlite")
                 ),
             }
+
+    @router.put("/project/history/limit")
+    def set_history_limit(payload: HistoryLimitRequest, request: Request) -> dict:
+        with _session(request).open_db() as db:
+            db.set_meta("max_history", payload.max_history)
+        return {"max_history": payload.max_history}
 
     @router.post("/project/history/revert")
     def revert_history_entry(payload: RevertHistoryRequest, request: Request) -> dict:

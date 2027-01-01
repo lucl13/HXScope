@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { shortcut, usePreferences } from '../shortcuts';
 import { History, Redo2, X } from 'lucide-react';
-import { listTasks, type Task, desktopSession, projectHistory, type ReviewLog } from '../api';
+import { listTasks, type Task, desktopSession, projectHistory, type HistoryQuery, type HistoryState } from '../api';
 import { ConnectionButton } from './Desktop';
 import { targetKey } from '../../../electron/target';
 import type { ProjectSummary } from '../types';
@@ -28,34 +28,29 @@ export function useView(path: string | null | undefined, peptide: number | null,
   }, [path, peptide, grid]);
 }
 
-export function useHistoryState(path?: string | null, mcpRevision?: number, disabled = false) {
-  const [log, setLog] = useState<ReviewLog>();
+export function useHistoryState(path?: string | null, mcpRevision?: number, disabled = false, query?: HistoryQuery) {
+  const [history, setHistory] = useState<HistoryState & { query?: HistoryQuery }>();
   const [error, setError] = useState('');
   const [status, setStatus] = useState('Saved');
   const [pending, setPending] = useState(true);
   const revisionRef = useRef(0);
 
   const refresh = useCallback(async () => {
-    if (!path || disabled) {
-      setLog(undefined);
-      setPending(false);
-      return;
-    }
     const id = ++revisionRef.current;
     setPending(true);
     try {
-      const data = await projectHistory();
-      if (revisionRef.current === id) { setLog(data); setError(''); }
+      const data = await projectHistory(query);
+      if (revisionRef.current === id) { setHistory({ ...data, query }); setError(''); }
     } catch (e) {
-      if (revisionRef.current === id) { setLog(undefined); setError(String(e)); }
+      if (revisionRef.current === id) { setHistory(undefined); setError(String(e)); }
     } finally {
       if (revisionRef.current === id) setPending(false);
     }
-  }, [path, disabled]);
+  }, [query]);
 
   useEffect(() => {
     if (!path || disabled) {
-      setLog(undefined);
+      setHistory(undefined);
       setPending(false);
       return;
     }
@@ -77,9 +72,11 @@ export function useHistoryState(path?: string | null, mcpRevision?: number, disa
     return () => { revisionRef.current += 1; off?.(); window.removeEventListener('hxscope-save', update); };
   }, [path, mcpRevision, disabled, refresh]);
   return {
-    status, log, error, refresh,
-    undo: !pending && !!log?.entries.some(r => r.applied),
-    redo: !pending && !!log?.entries.some(r => !r.applied),
+    status, error, pending,
+    log: history?.query === query && (!history?.log?.project_dir || history.log.project_dir === path)
+      ? history?.log : undefined,
+    undo: !pending && !!history?.undo,
+    redo: !pending && !!history?.redo,
   };
 }
 

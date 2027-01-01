@@ -4,10 +4,62 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hxscope.api.app import create_app
 from hxscope.demo import create_demo_project
+
+
+def test_history_limit_status_and_paging(tmp_path, monkeypatch):
+    from hxscope.storage import history
+    from hxscope.storage.project_db import ProjectDB
+
+    root = tmp_path / "review.hdxproj"
+    create_demo_project(root)
+    url = "/api/project/history"
+    with TestClient(create_app(project_dir=root)) as client:
+        def status():
+            return client.get(url, params={"summary": True}).json()
+
+        def limit(n):
+            return client.put(url + "/limit", json={"max_history": n})
+
+        def mark(value):
+            with ProjectDB(root, "Review · peptide 1") as db:
+                assert db.set_peptide_reviewed(1, value)
+
+        assert status() == {"undo": False, "redo": False, "max_history": 100}
+        for invalid in (0, -1, 1.5, True, "500"):
+            assert limit(invalid).status_code == 422
+        for i in range(101):
+            mark(i % 2 == 0)
+        assert len(client.get(url).json()["entries"]) == 100
+        assert limit(1000).is_success
+        mark(False)
+        entries = client.get(url).json()["entries"]
+        assert len(entries) == 101
+        assert client.get(url + "?limit=100").json()["entries"] == entries[:100]
+        page = client.get(url + "?limit=100&offset=100").json()
+        assert page["entries"] == entries[100:]
+        assert page["counts"] == {"all": 101, "human": 101, "agent": 0}
+        assert client.get(url + "?limit=0").status_code == 422
+        assert client.get(url + "?offset=-1").status_code == 422
+        with monkeypatch.context() as m:
+            m.setattr(history, "_history_entries", lambda *_: pytest.fail("Decoded history"))
+            assert status() == {"undo": True, "redo": False, "max_history": 1000}
+        assert client.post(url + "/undo").is_success
+        assert limit(2).is_success
+        assert status() == {"undo": True, "redo": True, "max_history": 2}
+        assert client.post(url + "/redo").is_success
+        assert client.get(url).json()["entries"] == entries
+        mark(True)
+        assert len(client.get(url).json()["entries"]) == 2
+        assert client.post(url + "/undo").is_success
+        mark(True)
+        assert not status()["redo"]
+        with ProjectDB(root) as db:
+            assert history.history_limit(db.conn) == 2
 
 
 def test_full_analysis_api_workflow(tmp_path: Path):
