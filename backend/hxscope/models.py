@@ -122,3 +122,5 @@ class MeasurementResult:
     confidence: ConfidenceLevel
     is_manual: bool = False
     status_note: str = ""
+    mobility_window: Optional[list[float]] = None
+    mobility_slice: Optional[str] = None

@@ -531,6 +531,8 @@ def compute_peptide_pfnet_ae_summary(
     t0_by_group: dict[str, np.ndarray] = {}
     for group, m_ref in best_references(files, meas_by_fid).items():
         slc = slice_store.read_slice(m_ref.file_id, target.peptide_id)
+        if m_ref.mobility_window is not None:
+            slc = slice_store.selected_slice(m_ref, slc)
         if slc is not None and len(slc.isotope_mzs) > 0:
             ch_sum, _, _ = sum_slice_in_rt_window(
                 slc, m_ref.rt_start_min, m_ref.rt_end_min, target=target, is_reference=True
@@ -559,6 +561,8 @@ def compute_peptide_pfnet_ae_summary(
         ):
             continue
         slc = slice_store.read_slice(f.file_id, target.peptide_id)
+        if m.mobility_window is not None:
+            slc = slice_store.selected_slice(m, slc)
         if slc is None or len(slc.isotope_mzs) == 0:
             continue
         ch_sum, _, _ = sum_slice_in_rt_window(

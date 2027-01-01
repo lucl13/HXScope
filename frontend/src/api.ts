@@ -8,6 +8,7 @@ import type {
   FitMode,
   McpClientId,
   McpLive,
+  Mobilograms,
   McpStatusResponse,
   PeptideDetailResponse,
   PeptideListPreviewResponse,
@@ -229,6 +230,11 @@ export function fetchPeptideDetail(peptideId: number, signal?: AbortSignal): Pro
   return jsonFetch<PeptideDetailResponse>(`/api/peptides/${peptideId}`, signal ? { signal } : undefined);
 }
 
+export async function fetchMobilograms(peptideId: number, signal: AbortSignal) {
+  await writeQueue;
+  return jsonFetch<Mobilograms>(`/api/peptides/${peptideId}/mobilograms`, { signal });
+}
+
 export function fetchUptakeGrid(): Promise<UptakeGridResponse> {
   return jsonFetch<UptakeGridResponse>('/api/uptake-grid');
 }
@@ -237,6 +243,7 @@ export function evaluateWindowPreview(
   peptideId: number,
   fileId: number,
   body: {
+    mobility_window?: [number, number] | null;
     rt_start_min: number;
     rt_end_min: number;
     fit_mode: FitMode;
@@ -256,6 +263,7 @@ export function commitWindowOverride(
   peptideId: number,
   fileId: number,
   body: {
+    mobility_window?: [number, number] | null;
     rt_start_min: number;
     rt_end_min: number;
     fit_mode: FitMode;

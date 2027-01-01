@@ -242,6 +242,8 @@ def _prepare_jobs(session, store, requests: list[Row], *, bulk: bool) -> list[Sc
     for params in requests:
         fid = params.file_id
         slc = slices.get(fid)
+        if rows[fid].mobility_window is not None:
+            slc = store.selected_slice(rows[fid], slc)
         if slc is None or len(slc.scan_rts) < 2:
             raise ValueError("No usable scan range")
         f = by_id[fid]
@@ -313,6 +315,8 @@ def score_job(job: ScanJob, progress, store) -> dict:
         m, fit = evaluate_window_override(target, slc, lo, hi, w.fit_mode or cur.fit_mode, mask,
                                           ref, expected, cfg, fd, f.role == "reference",
                                           integral_cache=integral_cache, series=series)
+        m.mobility_window = cur.mobility_window
+        m.mobility_slice = cur.mobility_slice
         if f.role == "deuterated" and fd_mean and m.uptake_da is not None:
             m.uptake_pct = 100 * m.uptake_da / fd_mean
         diag = diagnostics(fit, m.masked_channels)

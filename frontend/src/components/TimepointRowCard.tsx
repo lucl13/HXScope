@@ -1,3 +1,4 @@
+import { Mobilogram, MobilityStatus } from './Mobilogram';
 import { CompactUnit, SpectrumDivider } from './SpectrumLayout';
 import React from 'react';
 import { Ellipsis, EyeOff, Lock, RotateCcw, TriangleAlert } from 'lucide-react';
@@ -26,6 +27,7 @@ interface TimepointRowCardProps {
     commit: boolean,
     extendDir?: 'left' | 'right' | null,
   ) => void;
+  onDragMobility: (window: [number, number] | null, commit: boolean) => void;
   onToggleMask: (channelIdx: number) => void;
   onChangeFitMode: (mode: FitMode) => void;
   onSetConfidence: (conf: ConfidenceLevel) => void;
@@ -96,6 +98,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   theme,
   onFocus,
   onDragRt,
+  onDragMobility,
   onToggleMask,
   onChangeFitMode,
   onSetConfidence,
@@ -104,6 +107,9 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
   const m = row.measurement;
   const unit = React.useContext(CompactUnit);
   const isRef = row.file.role === 'reference';
+  const label = row.file.role === 'deuterated'
+    ? row.label.replace(/(?:[0-9.]+k?s)(?=(?: #\d+)?$)/, String(row.file.timepoint_sec))
+    : row.label;
   const isFd = row.file.role === 'fully_deuterated';
   const uptakeText = isRef
     ? '0.00 D (Ref)'
@@ -130,6 +136,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
     : `${value.toFixed(2)} D`;
   const summary = [
     row.xic.rts.length ? `RT ${m.rt_start_min.toFixed(2)}–${m.rt_end_min.toFixed(2)} min` : null,
+    m.mobility_window ? '1/K₀ ' + m.mobility_window.map(x => x.toFixed(4)).join('–') : null,
     uptakeText,
     prediction?.delta_d != null ? `PFNet Δ${prediction.delta_d.toFixed(2)} D` : null,
   ].filter(Boolean).join(' · ');
@@ -160,6 +167,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
               : '—'}
           </span>
         </div>
+        <MobilityStatus row={row} />
         <div className="kv kv-fit">
           <span className="kv-k">Fit R²</span>
           <span className="kv-v">{r2}</span>
@@ -252,7 +260,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
         />
       </div>
 
-      {/* Column 2: MS1 Envelope & Fit */}
+      <Mobilogram row={row} theme={theme} onChange={onDragMobility} onFocus={onFocus} />
       <div className="tp-plot-col">
         <EnvelopeCanvas
           envelope={row.envelope}
@@ -266,12 +274,11 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
         />
       </div>
 
-      {/* Column 3: Per-Timepoint Status & Controls */}
       <div className="tp-status-col tp-review">
         <div className="st-top">
           <span className="tp-label-wrap" title={unit ? `${row.label} · ${summary}` : `${row.file.name} · ${m.status_note}`}>
             <span className={`tp-st-dot bg-${m.confidence}`} />
-            <span className="tp-label">{row.label}</span>
+            <span className="tp-label">{label}</span>
           </span>
           {unit && !isRef && m.fit_mode !== 'unimodal' && (
             <span className="fit-tag" title={`Fit mode · ${m.fit_mode}`}>
@@ -328,7 +335,7 @@ export const TimepointRowCard: React.FC<TimepointRowCardProps> = React.memo(({
           ))}
         </div>
         {unit && resetButton}
-        {unit && <RowOptions label={row.label}>{details}</RowOptions>}
+        {unit && <RowOptions label={label}>{details}</RowOptions>}
       </div>
       <SpectrumDivider />
     </div>

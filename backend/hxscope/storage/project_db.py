@@ -96,7 +96,10 @@ def _utc_now() -> str:
 
 
 def _measurement_to_json(m: MeasurementResult) -> str:
-    return json.dumps(dataclasses.asdict(m), separators=(",", ":"))
+    values = dataclasses.asdict(m)
+    if m.mobility_window is None:
+        del values["mobility_window"], values["mobility_slice"]
+    return json.dumps(values, separators=(",", ":"))
 
 
 def _measurement_from_json(raw: str) -> MeasurementResult:
@@ -743,6 +746,16 @@ class ProjectDB:
             "SELECT active_json FROM measurements ORDER BY peptide_id, file_id"
         ).fetchall()
         return [_measurement_from_json(r["active_json"]) for r in rows]
+
+    def automatic_rows_by_file(self, *, selected_only: bool = False) -> dict[int, dict[int, MeasurementResult]]:
+        """Read the reset baseline even where a manual override is active."""
+        sql = "SELECT file_id, peptide_id, auto_json FROM measurements"
+        if selected_only:
+            sql += " WHERE json_extract(auto_json, '$.mobility_window') IS NOT NULL"
+        rows: dict[int, dict[int, MeasurementResult]] = {}
+        for fid, pid, raw in self.conn.execute(sql):
+            rows.setdefault(fid, {})[pid] = _measurement_from_json(raw)
+        return rows
 
     def confidence_summary(self) -> dict[str, int]:
         rows = self.conn.execute(

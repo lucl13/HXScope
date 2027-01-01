@@ -4,6 +4,9 @@ import type { XicTrace } from '../types';
 
 interface XicCanvasProps {
   xic: XicTrace;
+  mobility?: {
+    label: string; active: boolean; focus: [number, number]; auto?: () => void; clear: () => void;
+  };
   rtRange: [number, number];
   savedWindow?: [number, number];
   rtStart: number;
@@ -32,6 +35,7 @@ function formatSci(v: number): string {
 
 export const XicCanvas: React.FC<XicCanvasProps> = ({
   xic,
+  mobility,
   rtRange,
   rtStart,
   rtEnd,
@@ -46,10 +50,14 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   onDragChange,
   onFocusRow,
 }) => {
+  const minWidth = mobility ? 0.002 : 0.04;
+  const minSpan = mobility ? 0.01 : 0.15;
+  const hasWindow = !mobility || mobility.active;
   const compact = React.useContext(CompactUnit) !== null;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [viewRange, setViewRange] = useState<[number, number]>(rtRange);
+  const defaultRange = mobility?.focus ?? rtRange;
+  const [viewRange, setViewRange] = useState<[number, number]>(defaultRange);
   const [yZoom, setYZoom] = useState<number>(1.0);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; rt: number; inten: number } | null>(null);
   const [hoverYAxis, setHoverYAxis] = useState<boolean>(false);
@@ -59,14 +67,21 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
 
   // Sync local zoom range whenever peptide/shared rtRange changes
   useEffect(() => {
-    setViewRange(rtRange);
+    setViewRange(defaultRange);
     setYZoom(1.0);
   }, [rtRange[0], rtRange[1]]);
+
+  // Keep wheel zoom local, but reveal a restored selection after reset or undo.
+  useEffect(() => {
+    if (mobility && !activeDrag && (rtEnd <= viewRange[0] || rtStart >= viewRange[1])) {
+      setViewRange(defaultRange);
+    }
+  }, [rtStart, rtEnd, activeDrag]);
 
   const hasXic = xic.rts.length > 0;
   const isXZoomed =
     hasXic &&
-    (Math.abs(viewRange[0] - rtRange[0]) > 0.01 || Math.abs(viewRange[1] - rtRange[1]) > 0.01);
+    (Math.abs(viewRange[0] - defaultRange[0]) > 1e-6 || Math.abs(viewRange[1] - defaultRange[1]) > 1e-6);
   const isYZoomed = hasXic && Math.abs(yZoom - 1.0) > 0.02;
   const isZoomed = isXZoomed || isYZoomed;
 
@@ -90,6 +105,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     latestStart: number;
     latestEnd: number;
     moved: boolean;
+    changed: boolean;
     hitEdge: 'left' | 'right' | null;
   } | null>(null);
 
@@ -120,6 +136,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     xs: number,
     xe: number,
   ): 'left' | 'right' | 'window' | null => {
+    if (!hasWindow) return null;
     const wPx = Math.max(0, xe - xs);
     const outerTol = 14;
     const innerTol = Math.min(7, wPx * 0.25);
@@ -130,7 +147,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     }
     if (hitLeft) return 'left';
     if (hitRight) return 'right';
-    if (x > xs && x < xe) return 'window';
+    if (hasWindow && x > xs && x < xe) return 'window';
     return null;
   };
 
@@ -151,10 +168,10 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const anchorRt = g.rtOf(x);
       const [fullLo, fullHi] = latestPropsRef.current.rtRange;
       const [curLo, curHi] = latestPropsRef.current.viewRange;
-      const fullSpan = Math.max(0.2, fullHi - fullLo);
-      const curSpan = Math.max(0.15, curHi - curLo);
+      const fullSpan = fullHi - fullLo;
+      const curSpan = curHi - curLo;
       const factor = evt.deltaY < 0 ? 0.78 : 1.28;
-      const nextSpan = Math.max(0.15, Math.min(fullSpan, curSpan * factor));
+      const nextSpan = Math.min(fullSpan, Math.max(minSpan, curSpan * factor));
       const ratio = (anchorRt - curLo) / curSpan;
       let nextLo = anchorRt - ratio * nextSpan;
       let nextHi = nextLo + nextSpan;
@@ -170,7 +187,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     };
     cv.addEventListener('wheel', onWheel, { passive: false });
     return () => cv.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [minSpan]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -220,7 +237,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       }
 
       const [rtMin, rtMax] = viewRange;
-      const span = Math.max(0.05, rtMax - rtMin);
+      const span = Math.max(1e-8, rtMax - rtMin);
       const xOf = (rt: number) => pad.l + ((rt - rtMin) / span) * pw;
       const rtOf = (x: number) => rtMin + Math.max(0, Math.min(1, (x - pad.l) / pw)) * span;
       const rawRtOf = (x: number) => rtMin + ((x - pad.l) / pw) * span;
@@ -271,7 +288,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       const xe = Math.max(pad.l, Math.min(pad.l + pw, xeRaw));
 
       // Soft gradient area fill inside active RT window
-      if (xic.rts.length > 1 && xe > xs) {
+      if (hasWindow && xic.rts.length > 1 && xe > xs) {
         const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ph);
         grad.addColorStop(0, fillTop);
         grad.addColorStop(1, fillBot);
@@ -293,7 +310,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
 
       const highlighted = activeDrag ?? hoverTarget;
 
-      if (xe > xs) {
+      if (hasWindow && xe > xs) {
         ctx.fillStyle = bandFill;
         ctx.fillRect(xs, pad.t, Math.max(1, xe - xs), ph);
         if (highlighted === 'window') {
@@ -393,7 +410,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
 
       // Precision top-tabbed RT Handles (keeps chromatogram peak belly unobstructed,
       // and highlights ONLY the exact handle under the cursor or being dragged)
-      [xsRaw, xeRaw].forEach((xh, idx) => {
+      if (hasWindow) [xsRaw, xeRaw].forEach((xh, idx) => {
         if (xh < pad.l - 2 || xh > pad.l + pw + 2) return;
         const side = idx === 0 ? 'left' : 'right';
         const isHi = highlighted === side;
@@ -463,7 +480,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       for (let i = 0; i <= nTicks; i++) {
         const rt = rtMin + (i / nTicks) * span;
         ctx.textAlign = i === 0 ? 'left' : i === nTicks ? 'right' : 'center';
-        ctx.fillText(rt.toFixed(2), xOf(rt), pad.t + ph + 16);
+        ctx.fillText(rt.toFixed(mobility && span < 0.12 ? 3 : 2), xOf(rt), pad.t + ph + 16);
       }
 
       ctx.textAlign = 'right';
@@ -477,7 +494,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(host);
     return () => ro.disconnect();
-  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme, compact]);
+  }, [xic, viewRange, yZoom, savedWindow, rtStart, rtEnd, refApexRt, inputRtMin, isReference, hoverInfo, hoverYAxis, hoverTarget, activeDrag, edgeHint, isYZoomed, theme, compact, hasWindow, mobility]);
 
   useEffect(() => {
     const onMove = (evt: MouseEvent) => {
@@ -509,15 +526,15 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       let nextHitEdge: 'left' | 'right' | null = null;
       const edgeTol = 0.02;
       if (d.handle === 'left') {
-        ns = Math.max(fullLo, Math.min(ne - 0.04, rt));
+        ns = Math.max(fullLo, Math.min(ne - minWidth, rt));
         if (canLeft && rawRt <= fullLo + edgeTol) nextHitEdge = 'left';
       } else if (d.handle === 'right') {
-        ne = Math.min(fullHi, Math.max(ns + 0.04, rt));
+        ne = Math.min(fullHi, Math.max(ns + minWidth, rt));
         if (canRight && rawRt >= fullHi - edgeTol) nextHitEdge = 'right';
       } else if (d.handle === 'brush') {
         const lo = Math.max(fullLo, Math.min(d.anchorRt, rt));
         const hi = Math.min(fullHi, Math.max(d.anchorRt, rt));
-        if (hi - lo < 0.04) return;
+        if (hi - lo < minWidth) return;
         ns = lo;
         ne = hi;
         if (canLeft && rawRt <= fullLo + edgeTol) nextHitEdge = 'left';
@@ -530,6 +547,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         if (canLeft && desiredStart <= fullLo + edgeTol) nextHitEdge = 'left';
         else if (canRight && desiredStart + width >= fullHi - edgeTol) nextHitEdge = 'right';
       }
+      d.changed = true;
       d.latestStart = ns;
       d.latestEnd = ne;
       if (d.hitEdge !== nextHitEdge) {
@@ -549,7 +567,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       dragRef.current = null;
       setActiveDrag(null);
       setEdgeHint(null);
-      if (d.moved) {
+      if (d.changed) {
         latestPropsRef.current.onDragChange(d.latestStart, d.latestEnd, true, d.hitEdge);
       }
     };
@@ -560,12 +578,13 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, []);
+  }, [minWidth]);
 
   const handleMouseDown = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const g = geomRef.current;
     const cv = canvasRef.current;
     if (!g || !cv) return;
+    if (evt.button !== 0) return;
     onFocusRow();
     const x = evt.clientX - cv.getBoundingClientRect().left;
     if (x < g.padL) {
@@ -577,7 +596,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
     if (x > g.padL + g.pw) return;
     const xs = g.xOf(rtStart);
     const xe = g.xOf(rtEnd);
-    const target = classifyXTarget(x, xs, xe);
+    const target = mobility && evt.shiftKey ? null : classifyXTarget(x, xs, xe);
     const handle: 'left' | 'right' | 'window' | 'brush' = target ?? 'brush';
 
     evt.preventDefault();
@@ -591,6 +610,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       latestStart: rtStart,
       latestEnd: rtEnd,
       moved: false,
+      changed: false,
       hitEdge: null,
     };
   };
@@ -618,7 +638,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       setHoverYAxis(false);
       const xs = g.xOf(rtStart);
       const xe = g.xOf(rtEnd);
-      const target = classifyXTarget(x, xs, xe);
+      const target = mobility && evt.shiftKey ? null : classifyXTarget(x, xs, xe);
       setHoverTarget((prev) => (prev === target ? prev : target));
       cv.style.cursor =
         target === 'left' || target === 'right'
@@ -645,9 +665,10 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
   };
 
   return (
-    <div ref={hostRef} className="canvas-host">
+    <div ref={hostRef} className={mobility ? "canvas-host mobility-host" : "canvas-host"}>
       <canvas
         ref={canvasRef}
+        aria-label={mobility?.label}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMoveHover}
         onMouseLeave={() => {
@@ -657,7 +678,7 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          setViewRange(rtRange);
+          setViewRange(defaultRange);
           setYZoom(1.0);
         }}
       />
@@ -674,22 +695,37 @@ export const XicCanvas: React.FC<XicCanvasProps> = ({
       {!hoverYAxis && !extendingDir && activeDrag && (
         <div className="canvas-tooltip">
           {edgeHint === 'left' ? '← Release to pan & cache +3m · ' : ''}
-          RT {rtStart.toFixed(2)}–{rtEnd.toFixed(2)}m ({(rtEnd - rtStart).toFixed(2)}m)
+          {mobility ? `1/K₀ ${rtStart.toFixed(4)}–${rtEnd.toFixed(4)}`
+            : `RT ${rtStart.toFixed(2)}–${rtEnd.toFixed(2)}m (${(rtEnd - rtStart).toFixed(2)}m)`}
           {edgeHint === 'right' ? ' · Release to pan & cache +3m →' : ''}
         </div>
       )}
       {!hoverYAxis && !extendingDir && !activeDrag && hoverInfo && (
         <div className="canvas-tooltip">
-          RT {hoverInfo.rt.toFixed(2)}m · {formatSci(hoverInfo.inten)}
+          {mobility ? `1/K₀ ${hoverInfo.rt.toFixed(4)}` : `RT ${hoverInfo.rt.toFixed(2)}m`} · {formatSci(hoverInfo.inten)}
         </div>
       )}
-      {isZoomed && (
+      {mobility && !mobility.active && mobility.auto && !activeDrag && (
+        <button type="button" className="zoom-reset-pill mobility-clear"
+          title="Integrate the detected mobility peak" aria-label="Apply automatic mobility window"
+          onClick={event => { event.stopPropagation(); mobility.auto?.(); }}>
+          Auto
+        </button>
+      )}
+      {mobility?.active && !activeDrag && (
+        <button type="button" className="zoom-reset-pill mobility-clear"
+          title="Restore the full mobility range" aria-label="Clear mobility window"
+          onClick={event => { event.stopPropagation(); mobility.clear(); }}>
+          Full range
+        </button>
+      )}
+      {isZoomed && !activeDrag && (
         <button
           type="button"
           className="zoom-reset-pill"
           onClick={(e) => {
             e.stopPropagation();
-            setViewRange(rtRange);
+            setViewRange(defaultRange);
             setYZoom(1.0);
           }}
         >

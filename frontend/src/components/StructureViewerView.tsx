@@ -2005,7 +2005,7 @@ export const StructureViewerView: React.FC<StructureViewerViewProps> = ({
                   {availableTimepoints.length > 0 && (
                     <>
                       <span className="sv-float-sep" />
-                      <span className="sv-float-lbl">Time</span>
+                      <span className="sv-float-lbl">Time (s)</span>
                       <div className="sv-time-stepper">
                         <button
                           type="button"
@@ -2029,7 +2029,7 @@ export const StructureViewerView: React.FC<StructureViewerViewProps> = ({
                           <option value="avg">Avg</option>
                           {availableTimepoints.map((t) => (
                             <option key={t} value={String(t)}>
-                              {formatTimepointShort(t)}
+                              {t}
                             </option>
                           ))}
                         </select>
@@ -2078,7 +2078,7 @@ export const StructureViewerView: React.FC<StructureViewerViewProps> = ({
                   {timeOptions.length > 0 && (
                     <>
                       <span className="sv-float-sep" />
-                      <span className="sv-float-lbl">Time</span>
+                      <span className="sv-float-lbl">Time (s)</span>
                       <div className="sv-time-stepper">
                         <button
                           type="button"
@@ -2102,7 +2102,7 @@ export const StructureViewerView: React.FC<StructureViewerViewProps> = ({
                           <option value="avg">Avg</option>
                           {availableTimepoints.map((t) => (
                             <option key={t} value={String(t)}>
-                              {formatTimepointShort(t)}
+                              {t}
                             </option>
                           ))}
                         </select>

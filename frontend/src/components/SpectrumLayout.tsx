@@ -14,8 +14,9 @@ function savedPercent() {
   return 50;
 }
 
-export function SpectrumLayout({ children, compactUnit }: {
+export function SpectrumLayout({ children, compactUnit, mobility }: {
   children: React.ReactNode;
+  mobility?: boolean;
   compactUnit: 'da' | 'pct' | null;
 }) {
   const [percent, setPercent] = useState(savedPercent);
@@ -26,7 +27,7 @@ export function SpectrumLayout({ children, compactUnit }: {
   return (
     <Split.Provider value={{ percent, setPercent }}>
       <CompactUnit.Provider value={compactUnit}>
-        <div className="doc-scroll" style={style}>{children}</div>
+        <div className={mobility ? 'doc-scroll tims-on' : 'doc-scroll'} style={style}>{children}</div>
       </CompactUnit.Provider>
     </Split.Provider>
   );
@@ -69,9 +70,10 @@ export function SpectrumDivider({ header = false }: { header?: boolean }) {
         if (event.button !== 0 || !event.isPrimary) return;
         event.preventDefault();
         const handle = event.currentTarget;
-        const [xic, envelope] = handle.parentElement!.children;
+        const [xic, next, third] = handle.parentElement!.children;
+        const envelope = handle.closest('.tims-on') ? third : next;
         const start = xic.getBoundingClientRect().left;
-        const width = envelope.getBoundingClientRect().right - start;
+        const width = next.getBoundingClientRect().left - start + envelope.getBoundingClientRect().width;
         const rect = handle.getBoundingClientRect();
         const xicWidth = rect.left + rect.width / 2 - start;
         drag.current = { startX: event.clientX, width, xicWidth, initial: percent };

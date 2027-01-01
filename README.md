@@ -35,6 +35,14 @@ Download the installer for macOS (Apple Silicon), Linux (AppImage), or Windows f
 
 `.mzML`, `.mzXML`, Thermo `.raw`, Bruker `.d`, Agilent `.d`, and `.hxms`.
 
+### TIMS ON
+
+For Bruker TIMS ON runs, HXScope first finds the RT window and then selects a mobility peak within it. Samples and FD controls follow the corresponding reference group. If the peak lacks support, the selected spectrum is empty, or a strong fit deteriorates substantially, the row keeps its full mobility range.
+
+Peptide lists can include optional columns such as `TIMS scan [APO]` and `TIMS scan [DNA]`. Use the exact reference group in brackets and the matched precursor scan number from that acquisition. Fractional scan numbers are supported. Leave unmatched cells blank. Exported `1/K0` values use a different scale from scan numbers.
+
+Cached **Recalculate** reuses the saved mobility selections without reading the raw files. **Re-extract** rebuilds them from the TIMS data. Keep the entire `.hdxproj` directory together, including the `mobility` directory used by reset and undo.
+
 ## License
 
 [MIT License](LICENSE)

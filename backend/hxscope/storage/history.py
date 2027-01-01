@@ -229,7 +229,7 @@ def journal(conn):
 
 
 def _audit_rows(conn, changes):
-    keys = ("rt_start_min", "rt_end_min", "masked_channels", "fit_mode", "confidence",
+    keys = ("rt_start_min", "rt_end_min", "mobility_window", "masked_channels", "fit_mode", "confidence",
             "r2", "cosine", "snr", "uptake_da", "uptake_pct", "is_manual")
     result = []
     for table, old, new in changes:

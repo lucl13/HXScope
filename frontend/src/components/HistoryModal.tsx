@@ -61,6 +61,10 @@ function summarizeRow(row: ReviewHistoryDetail): RowSummary | null {
   const a = row.after;
   const actions: string[] = [];
 
+  if (JSON.stringify(b.mobility_window) !== JSON.stringify(a.mobility_window)) {
+    const range = (v: unknown) => Array.isArray(v) ? v.map(n => Number(n).toFixed(4)).join('–') : 'Full';
+    actions.push(`1/K₀ ${range(b.mobility_window)} → ${range(a.mobility_window)}`);
+  }
   const rtChanged =
     (typeof b.rt_start_min === 'number' && typeof a.rt_start_min === 'number' && Math.abs(b.rt_start_min - a.rt_start_min) >= 0.0005) ||
     (typeof b.rt_end_min === 'number' && typeof a.rt_end_min === 'number' && Math.abs(b.rt_end_min - a.rt_end_min) >= 0.0005);

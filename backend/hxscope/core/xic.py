@@ -6,7 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
-from typing import Optional
+from typing import Iterable, Optional
 from weakref import ReferenceType, ref
 
 import numpy as np
@@ -127,6 +127,7 @@ def extract_slices_single_pass(
     ms_levels: tuple[int, ...] = (1, 2),
     *,
     cached_isotope_mzs: Optional[dict[int, np.ndarray]] = None,
+    scans: Optional[Iterable[ScanRecord]] = None,
 ) -> tuple[dict[int, PeptideSlice], list[MS2Trigger], dict]:
     """Stream an .mzXML/.mzML file once and extract slices for all peptide targets.
 
@@ -196,13 +197,14 @@ def extract_slices_single_pass(
         if len(targets) == 1 or (mz_hi_all - mz_lo_all) <= 150.0:
             global_mz_bounds = (max(0.0, mz_lo_all - 1.0), mz_hi_all + 1.0)
 
-    for scan in iter_scans(
+    source = scans if scans is not None else iter_scans(
         ms_path,
         ms_levels=ms_levels,
         load_arrays_for_ms2=False,
         rt_bounds=global_rt_bounds,
         mz_bounds=global_mz_bounds,
-    ):
+    )
+    for scan in source:
         if scan.rt_min < rt_start_file:
             rt_start_file = scan.rt_min
         if scan.rt_min > rt_end_file:

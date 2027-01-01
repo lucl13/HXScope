@@ -16,9 +16,11 @@ from hxscope.core.deuterated import (
     reference_centroid,
 )
 from hxscope.core.reference import analyze_reference_peptide, reference_rank, reference_sources
+from hxscope.core.tims import refine_project as refine_tims
 from hxscope.core.uptake import compute_raw_uptake, fd_control_centroid
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
 from hxscope.io.fasta import FastaEntry, project_protein
+from hxscope.io.mobility import source_revision
 from hxscope.io.peptide_list import (
     PeptideColumnMapping,
     PeptideImportReport,
@@ -118,6 +120,36 @@ def _process_deuterated_file_worker(
         results_batch.append(res)
 
     return fid, spec, drift, results_batch, slices
+
+
+def _index_tims_run(directory, fid, entry, targets, refs, cfg):
+    # Keep multi-GB archives in the worker. FD normalization follows mobility selection.
+    _, spec, drift, rows, slices = _process_deuterated_file_worker(
+        fid, entry, targets, refs, {}, cfg, entry.role == "fully_deuterated",
+    )
+    SliceStore(directory).write_file_slices(fid, slices)
+    return spec, drift, rows
+
+
+def _index_tims_runs(db, store, entries, targets, refs, cfg, workers, emit, preserve_manual=True):
+    directory = store.slices_dir.parent
+    jobs = [(directory, fid, entry, targets, refs(entry.reference_group), cfg) for fid, entry in entries]
+    total = len(jobs)
+    if not total:
+        return
+    count = min(max(1, workers), total)
+    pool = (ProcessPoolExecutor(count, mp_context=multiprocessing.get_context("spawn"))
+            if count > 1 else nullcontext())
+    with pool as executor:
+        if executor:
+            futures = [executor.submit(_index_tims_run, *job) for job in jobs]
+            results = (f.result() for f in as_completed(futures))
+        else:
+            results = (_index_tims_run(*job) for job in jobs)
+        for index, (spec, drift, rows) in enumerate(results, 1):
+            emit(spec.role, index, total, f"Indexed: {spec.name}")
+            db.save_file(spec, run_drift_min=drift)
+            db.save_auto_measurements(rows, overwrite_manual=not preserve_manual)
 
 
 def build_project(
@@ -254,6 +286,12 @@ def build_project(
         def _get_group_refs(group: str) -> dict[int, MeasurementResult]:
             return ref_by_group.get(sources[group], {})
 
+        tims = [fid for fid, entry in indexed_inputs if source_revision(entry.path)]
+        if tims and len(tims) == len(indexed_inputs):
+            _index_tims_runs(db, slice_store, fd_inputs + deut_inputs, targets, _get_group_refs,
+                             cfg, max_workers, emit)
+            fd_inputs, deut_inputs = [], []
+
         # 2. Process Fully Deuterated (FD) controls first so deuterated %D can normalize to FD
         for fid, entry in fd_inputs:
             processed += 1
@@ -362,6 +400,11 @@ def build_project(
                 slice_store.write_file_slices(fid_out, slices)
                 db.save_auto_measurements(results_batch)
 
+        if tims:
+            db.set_meta("tims_scans", import_report.tims_scans)
+            files = db.list_files()
+            refine_tims(db, slice_store, targets, files, cfg, max_workers, emit, preserve_manual=False)
+            _recompute_all_uptake_in_db(db, targets, files, cfg)
         summary = BuildSummary(
             project_dir=str(proj_path.resolve()),
             peptides_count=len(targets),
@@ -437,9 +480,13 @@ def _recompute_all_uptake_in_db(
     ref_by_group, fd_by_group = _collect_active_group_refs_and_fds(db, files)
     sources = reference_sources((f.reference_group for f in files), ref_by_group)
     files_by_id = {f.file_id: f for f in files}
+    selections = db.automatic_rows_by_file(selected_only=True) if db.manual_counts_by_file() else {}
 
     for target in targets:
         meas_list = db.get_peptide_measurements(target.peptide_id)
+        # Normalize the gated reset baseline behind a manual edit as well.
+        meas_list += [selections[m.file_id][m.peptide_id] for m in meas_list
+                      if m.is_manual and m.peptide_id in selections.get(m.file_id, {})]
         auto_updated: list[MeasurementResult] = []
         for m in meas_list:
             f = files_by_id.get(m.file_id)
@@ -577,13 +624,23 @@ def recalculate_project(
         processed = 0
         unanchored_references = 0
 
+        saved_windows = db.automatic_rows_by_file(selected_only=True)
+        legacy = {}
+        if reextract_raw and saved_windows and db.get_meta("tims_scans") is None:
+            legacy = {fid: rows for fid, rows in db.automatic_rows_by_file().items() if fid in saved_windows}
+        raw_tims = []
         if reextract_raw:
             for f in files:
                 check_ms_path_readable(f.path)
+                if source_revision(f.path):
+                    raw_tims.append(f.file_id)
+                elif f.file_id in saved_windows:
+                    raise ValueError(f"Cannot re-extract mobility windows from {f.name}. Check the TIMS source.")
         if not preserve_manual:
             db.reset_all_peptide_qc()
 
         # 1. Reference files
+        rt_refs: dict[str, dict[int, MeasurementResult]] = {}
         for f in ref_files:
             processed += 1
             emit("reference", processed, total_files, f"Recalculating reference: {f.name}")
@@ -617,13 +674,29 @@ def recalculate_project(
                     results_batch.append(res)
                 if results_batch:
                     db.save_auto_measurements(results_batch, overwrite_manual=not preserve_manual)
+            if f.file_id in saved_windows or f.file_id in raw_tims:
+                group = rt_refs.setdefault(f.reference_group, {})
+                for result in results_batch:
+                    prior = group.get(result.peptide_id)
+                    if prior is None or reference_rank(result) > reference_rank(prior):
+                        group[result.peptide_id] = result
 
-        # Build effective active reference lookup (respecting preserved manual overrides!)
+        # A saved mobility gate belongs to the automatic RT peak. Use the curated
+        # reference for uptake after fitting, without moving the gate to another peak.
         ref_by_group, _ = _collect_active_group_refs_and_fds(db, files)
+        ref_by_group.update(rt_refs)
         sources = reference_sources((f.reference_group for f in files), ref_by_group)
 
         def _get_group_refs(group: str) -> dict[int, MeasurementResult]:
             return ref_by_group.get(sources.get(group, group), {})
+
+        if raw_tims and len(raw_tims) == len(files):
+            entries = [(f.file_id, InputFileEntry(f.path, f.role, f.state, f.timepoint_sec,
+                                                  f.replicate, f.reference_group, f.name))
+                       for f in fd_files + deut_files]
+            _index_tims_runs(db, slice_store, entries, targets, _get_group_refs, cfg,
+                             max_workers, emit, preserve_manual)
+            fd_files, deut_files = [], []
 
         # 2. Fully Deuterated (FD) controls
         for f in fd_files:
@@ -752,6 +825,9 @@ def recalculate_project(
 
         # Ensure all manual + auto rows have up-to-date #D and %D
         updated_files = db.list_files()
+        if raw_tims or saved_windows:
+            refine_tims(db, slice_store, targets, updated_files, cfg, max_workers, emit,
+                        preserve_manual, cached=None if reextract_raw else saved_windows, legacy=legacy)
         _recompute_all_uptake_in_db(db, targets, updated_files, cfg)
         manual_total = sum(db.manual_counts_by_file().values())
         conf_counts = db.confidence_summary()

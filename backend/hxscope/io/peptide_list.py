@@ -70,6 +70,7 @@ class PeptideImportReport:
     duplicate_rows_collapsed: int
     resolved_rt_unit: Literal["min", "sec"]
     warnings: list[str] = field(default_factory=list)
+    tims_scans: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 _COLUMN_PATTERNS: dict[str, list[str]] = {
@@ -308,6 +309,9 @@ def load_peptide_list(
     warnings: list[str] = []
     skipped = 0
     raw_entries: list[dict] = []
+    # Matched precursor scan numbers are on the instrument axis, unlike exported 1/K0.
+    scan_columns = {col: col[len("TIMS scan ["):-1] for col in df.columns
+                    if isinstance(col, str) and col.startswith("TIMS scan [") and col.endswith("]")}
 
     prot_upper = protein_sequence.upper().strip() if protein_sequence else None
 
@@ -370,6 +374,8 @@ def load_peptide_list(
                     "end": end,
                     "rt_min": rt_min,
                     "protein": protein,
+                    "scans": {group: scan for col, group in scan_columns.items()
+                              if (scan := _parse_optional_float(row[col])) is not None and scan >= 0},
                 }
             )
 
@@ -431,6 +437,7 @@ def load_peptide_list(
 
     return PeptideImportReport(
         targets=targets,
+        tims_scans={str(pid): entry["scans"] for pid, entry in enumerate(deduped, 1) if entry["scans"]},
         total_input_rows=len(df),
         accepted_targets=len(targets),
         skipped_rows=skipped,

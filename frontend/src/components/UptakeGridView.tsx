@@ -39,21 +39,6 @@ function formatSeqShort(seq: string): string {
   return `${seq.slice(0, 6)}...${seq.slice(-6)}`;
 }
 
-function formatTimeTick(t: number): string {
-  if (t >= 1000000) return `${Math.round(t / 1000000)}Ms`;
-  if (t >= 1000) {
-    const k = t / 1000;
-    return Number.isInteger(k) ? `${k}ks` : `${k.toFixed(1)}ks`;
-  }
-  return Number.isInteger(t) ? `${t}s` : `${t.toFixed(0)}s`;
-}
-
-function formatTimeExact(t: number): string {
-  if (t >= 1000 && t % 1000 === 0) return `${t / 1000}ks`;
-  if (Number.isInteger(t)) return `${t}s`;
-  return `${t.toFixed(1)}s`;
-}
-
 function niceYMax(rawMax: number, unit: 'da' | 'pct'): number {
   if (unit === 'pct') {
     if (rawMax <= 100) return 100;
@@ -320,12 +305,12 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
                     className="ug-axis-line"
                   />
                   <text
-                    x={x}
+                    x={Math.min(x, pad.l + pw - String(tv).length * 2.5)}
                     y={pad.t + ph + 14}
                     textAnchor="middle"
                     className="ug-tick-txt"
                   >
-                    {formatTimeTick(tv)}
+                    {String(tv)}
                   </text>
                 </g>
               );
@@ -415,7 +400,7 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
           {hoveredPt && (
             <div className="ug-pt-tip">
               {hoveredPt.state ? `${hoveredPt.state} · ` : ''}
-              {formatTimeExact(hoveredPt.timepoint_sec)} ·{' '}
+              {hoveredPt.timepoint_sec} ·{' '}
               {unit === 'da'
                 ? `${hoveredPt.uptake_da?.toFixed(2) ?? '—'} D`
                 : `${hoveredPt.uptake_pct?.toFixed(0) ?? '—'}%`}
@@ -545,7 +530,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
       ctx.font = '700 15px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'left';
       ctx.fillText(
-        `${projectName} — Uptake Grid (${orderedTiles.length} peptides · ${unit === 'da' ? '#D' : '%D'} · ${scale === 'log' ? 'Log10' : 'Linear'})`,
+        `${projectName} — Uptake Grid (${orderedTiles.length} peptides · Time (s) · ${unit === 'da' ? '#D' : '%D'} · ${scale === 'log' ? 'Log10' : 'Linear'})`,
         outerPad,
         outerPad + 16,
       );
@@ -672,7 +657,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
           if (x < ox + pad.l - 2 || x > ox + pad.l + pw + 2) return;
           ctx.fillStyle = muted;
           ctx.textAlign = 'center';
-          ctx.fillText(formatTimeTick(tv), x, oy + pad.t + ph + 14);
+          ctx.fillText(String(tv), Math.min(x, ox + pad.l + pw - ctx.measureText(String(tv)).width / 2), oy + pad.t + ph + 14);
         });
 
         if (fdVal !== null) {
@@ -776,6 +761,7 @@ export const UptakeGridView: React.FC<UptakeGridViewProps> = ({
               ))}
             </div>
           )}
+          <span className="ug-lg-item ug-lg-muted">Time (s)</span>
           <span className="ug-lg-item ug-lg-muted">
             <span className="ug-lg-dash" />
             <span>FD</span>

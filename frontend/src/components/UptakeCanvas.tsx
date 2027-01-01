@@ -31,12 +31,6 @@ interface HitPoint {
   color: string;
 }
 
-function formatTimeShort(t: number): string {
-  if (t >= 1000 && t % 1000 === 0) return `${t / 1000}ks`;
-  if (Number.isInteger(t)) return `${t}s`;
-  return `${t.toFixed(1)}s`;
-}
-
 export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   points,
   projectStates,
@@ -316,8 +310,9 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           : [0, 0.25, 0.5, 0.75, 1.0].map((f) => Math.round(linMin + f * (linMax - linMin)));
       const tickList = xTicks.length ? xTicks : Array.from(new Set(times));
       tickList.forEach((t) => {
-        const lbl = formatTimeShort(t);
-        ctx.fillText(lbl, xOf(t), pad.t + ph + 18);
+        const lbl = String(t);
+        const half = ctx.measureText(lbl).width / 2;
+        ctx.fillText(lbl, Math.min(w - half - 2, xOf(t)), pad.t + ph + 18);
       });
 
       // Y ticks
@@ -370,7 +365,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
           p.r2 !== undefined && p.r2 !== null && Number.isFinite(p.r2)
             ? ` · R² ${p.r2.toFixed(3)}`
             : '';
-        const line1 = `${p.state} · ${formatTimeShort(p.timepoint_sec)} · ${p.confidence.toUpperCase()}`;
+        const line1 = `${p.state} · ${p.timepoint_sec} · ${p.confidence.toUpperCase()}`;
         const line2 = `${daTxt}${pctTxt}${r2Txt}`;
 
         ctx.save();

@@ -1,3 +1,4 @@
+import { MobilityProvider } from './components/Mobilogram';
 import { SpectrumDivider, SpectrumLayout } from './components/SpectrumLayout';
 import { matchKey, shortcut, usePreferences } from './shortcuts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -122,7 +123,7 @@ const peptideQcOptions = [
   { level: 'excluded', label: 'Rejected', key: '0' },
 ] as const;
 
-function PlotHelp({ plot, children }: { plot: 'Uptake' | 'XIC' | 'Envelope'; children: React.ReactNode }) {
+function PlotHelp({ plot, children }: { plot: 'Uptake' | 'XIC' | 'Mobilogram' | 'Envelope'; children: React.ReactNode }) {
   const id = React.useId();
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -739,13 +740,19 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [sidebarWidth],
   );
 
+  const hasMobility = Boolean(project?.files?.some(file => file.has_mobility));
+  const [draggingRt, setDraggingRt] = useState(false);
+  useEffect(() => setDraggingRt(false), [activePeptideId, project?.project_dir]);
   const availableStates = useMemo(
-    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.state))),
+    () => Array.from(new Set((detail?.rows || []).filter(r => r.file.role !== 'fully_deuterated').map(r => r.file.state))),
     [detail],
   );
+  const sharedControls = useMemo(() => new Set((detail?.rows || [])
+    .filter(r => r.file.role === 'fully_deuterated' && !availableStates.includes(r.file.state))
+    .map(r => r.file.file_id)), [detail, availableStates]);
   const availableReps = useMemo(
-    () => Array.from(new Set((detail?.rows || []).map((r) => r.file.replicate))).sort((a, b) => a - b),
-    [detail],
+    () => Array.from(new Set((detail?.rows || []).filter(r => !sharedControls.has(r.file.file_id)).map(r => r.file.replicate))).sort((a, b) => a - b),
+    [detail, sharedControls],
   );
   const effectiveStateFilter =
     stateFilter !== 'all' && availableStates.includes(stateFilter) ? stateFilter : 'all';
@@ -756,14 +763,15 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     () =>
       (detail?.rows || []).filter(
         (r) =>
-          (effectiveStateFilter === 'all' || r.file.state === effectiveStateFilter) &&
-          (effectiveRepFilter === 'all' || r.file.replicate === effectiveRepFilter),
+          sharedControls.has(r.file.file_id) ||
+          ((effectiveStateFilter === 'all' || r.file.state === effectiveStateFilter) &&
+           (effectiveRepFilter === 'all' || r.file.replicate === effectiveRepFilter)),
       ).map((r) => {
         if (r.file.role !== 'deuterated') return r;
         const measurement = withMeanFd(r.measurement, detail?.fd_uptake_da);
         return measurement === r.measurement ? r : { ...r, measurement };
       }),
-    [detail, effectiveStateFilter, effectiveRepFilter],
+    [detail, sharedControls, effectiveStateFilter, effectiveRepFilter],
   );
 
   React.useLayoutEffect(() => {
@@ -778,8 +786,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     pendingFocus.current = null;
     if (fid === undefined) return;
     const file = project?.files?.find(f => f.file_id === fid);
-    if (file?.state !== stateFilter) setStateFilter('all');
-    if (file?.replicate !== repFilter) setRepFilter('all');
+    if (!sharedControls.has(fid)) {
+      if (file?.state !== stateFilter) setStateFilter('all');
+      if (file?.replicate !== repFilter) setRepFilter('all');
+    }
     if (detail?.peptide.peptide_id === pid) {
       setActiveFileId(fid);
       scrollToFileRow(fid);
@@ -1018,13 +1028,14 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
     [applyDetailOrPatch, showToast],
   );
 
-  const handleDragRt = useCallback(
+  const handleDragWindow = useCallback(
     (
       fileId: number,
       rtStart: number,
       rtEnd: number,
       commit: boolean,
       extendDir?: 'left' | 'right' | null,
+      mobilityWindow?: [number, number] | null,
     ) => {
       const curDetail = detailRef.current;
       if (!curDetail) return;
@@ -1032,8 +1043,13 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       if (!row) return;
       const pid = curDetail.peptide.peptide_id;
 
+      const editingMobility = mobilityWindow !== undefined;
+      const key = `${pid}:${fileId}`;
+      const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
+      rowEditSeqRef.current.set(key, seq);
+      setDraggingRt(!editingMobility && !commit);
       setDetail((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.peptide.peptide_id !== pid) return prev;
         return {
           ...prev,
           rows: prev.rows.map((r) =>
@@ -1043,6 +1059,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   ...r,
                   measurement: {
                     ...r.measurement,
+                    ...(editingMobility ? { mobility_window: mobilityWindow } : {}),
                     rt_start_min: rtStart,
                     rt_end_min: rtEnd,
                   },
@@ -1052,6 +1069,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
       });
 
       const payload = {
+        mobility_window: mobilityWindow,
         rt_start_min: rtStart,
         rt_end_min: rtEnd,
         fit_mode: row.measurement.fit_mode,
@@ -1063,9 +1081,6 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
           window.clearTimeout(previewTimerRef.current);
           previewTimerRef.current = null;
         }
-        const key = `${pid}:${fileId}`;
-        const seq = (rowEditSeqRef.current.get(key) ?? 0) + 1;
-        rowEditSeqRef.current.set(key, seq);
         commitWindowOverride(pid, fileId, payload)
           .then((res) => {
             applyDetailOrPatch(res, { key, seq });
@@ -1073,21 +1088,27 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
               handleExtendRt(fileId, extendDir);
             }
           })
-          .catch((err) => setError(String(err)));
+          .catch(async err => {
+            if (selection.current !== pid || seq !== rowEditSeqRef.current.get(key)) return;
+            await loadPeptide(pid);
+            setError(String(err));
+          });
         return;
       }
 
       if (previewTimerRef.current !== null) {
         window.clearTimeout(previewTimerRef.current);
       }
-      previewTimerRef.current = window.setTimeout(async () => {
-        if (previewInFlightRef.current) return;
+      const preview = async () => {
+        if (selection.current !== pid || seq !== rowEditSeqRef.current.get(key)) return;
+        if (previewInFlightRef.current) {
+          previewTimerRef.current = window.setTimeout(preview, 40);
+          return;
+        }
         previewInFlightRef.current = true;
         try {
-          const key = pid + ':' + fileId;
-          const version = rowEditSeqRef.current.get(key);
           const prevRes = await evaluateWindowPreview(pid, fileId, payload);
-          if (version !== rowEditSeqRef.current.get(key)) return;
+          if (seq !== rowEditSeqRef.current.get(key)) return;
           setDetail((prev) => {
             if (!prev || prev.peptide.peptide_id !== pid) return prev;
             return {
@@ -1103,7 +1124,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   : {
                       ...r,
                       measurement: prevRes.measurement,
-                      envelope: {
+                      envelope: editingMobility ? prevRes.envelope : {
                         ...prevRes.envelope,
                         raw_mz: r.envelope.raw_mz,
                         raw_intensity: r.envelope.raw_intensity,
@@ -1117,9 +1138,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
         } finally {
           previewInFlightRef.current = false;
         }
-      }, 35);
+      };
+      previewTimerRef.current = window.setTimeout(preview, editingMobility ? 65 : 35);
     },
-    [applyDetailOrPatch, handleExtendRt],
+    [applyDetailOrPatch, handleExtendRt, loadPeptide],
   );
 
   const handleToggleMask = useCallback(
@@ -2046,7 +2068,8 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                 />
               </div>
             ) : (
-            <SpectrumLayout compactUnit={compact ? uptakeUnit : null}>
+            <MobilityProvider project={hasMobility ? project.project_dir : null} detail={detail} dragging={draggingRt}>
+            <SpectrumLayout mobility={hasMobility} compactUnit={compact ? uptakeUnit : null}>
               {error && <div className="error-banner">{error}</div>}
 
               {detail && (
@@ -2055,7 +2078,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                   <section className="card">
                     <div className="card-hdr">
                       <div className="card-title-grp">
-                        <span className="card-title">{compact ? 'Uptake' : 'Raw Deuterium Uptake'}</span>
+                        <span className="card-title">{compact ? 'Uptake' : 'Raw Deuterium Uptake'} <span className="time-unit">· {compact ? 's' : 'Time (s)'}</span></span>
                         <PlotHelp plot="Uptake">
                           Click a point to select its timepoint. No kinetic curve is fitted.
                         </PlotHelp>
@@ -2142,9 +2165,24 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                       </div>
                     </div>
 
+                    {hasMobility && <div className="col-hdr-box mobility-hdr">
+                      <div className="card-title-grp">
+                        <span className="card-title">{!compact && '2. '}Mobilogram · 1/K₀</span>
+                        <PlotHelp plot="Mobilogram">
+                          Drag to select, move or resize the 1/K₀ window. Shift-drag to replace it.
+                          Release to refit. Double-click resets this row’s zoom. Approximate reader scale.
+                        </PlotHelp>
+                      </div>
+                      <div className="legend-row">
+                        <span><span className="lg-swatch" style={{ background: 'var(--fg)' }} />Sample</span>
+                        <span><span className="lg-swatch" style={{ borderTop: '2px dashed var(--fg-muted)' }} />0s Ref</span>
+                        <span><span className="lg-swatch" style={{ background: 'var(--accent)' }} />Window</span>
+                      </div>
+                    </div>}
+
                     <div className="col-hdr-box">
                       <div className="card-title-grp">
-                        <span className="card-title">{compact ? 'Envelope' : <>2. <span className="plot-name">MS1 Envelope &amp; Fit</span><span className="plot-short-name">Envelope</span> · m/z</>}</span>
+                        <span className="card-title">{compact ? 'Envelope' : <>{hasMobility ? 3 : 2}. <span className="plot-name">MS1 Envelope &amp; Fit</span><span className="plot-short-name">Envelope</span> · m/z</>}</span>
                         <PlotHelp plot="Envelope">
                           Click a peak to mask or unmask it.
                         </PlotHelp>
@@ -2179,7 +2217,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                     </div>
 
                     <div className="col-hdr-box">
-                      <span className="card-title">{compact ? 'QC' : '3. Timepoint Status'}</span>
+                      <span className="card-title">{compact ? 'QC' : `${hasMobility ? 4 : 3}. Timepoint Status`} <span className="time-unit">(s)</span></span>
                     </div>
                     <SpectrumDivider header />
                   </div>
@@ -2230,7 +2268,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         theme={theme}
                         onFocus={() => setActiveFileId(row.file.file_id)}
                         onDragRt={(s, e, commit, extendDir) =>
-                          handleDragRt(row.file.file_id, s, e, commit, extendDir)
+                          handleDragWindow(row.file.file_id, s, e, commit, extendDir)
+                        }
+                        onDragMobility={(window, commit) =>
+                          handleDragWindow(row.file.file_id, row.measurement.rt_start_min, row.measurement.rt_end_min, commit, null, window)
                         }
                         onToggleMask={(ch) => handleToggleMask(row.file.file_id, ch)}
                         onChangeFitMode={(mode) => handleChangeFitMode(row.file.file_id, mode)}
@@ -2243,6 +2284,7 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                 </>
               )}
             </SpectrumLayout>
+            </MobilityProvider>
             )}
           </main>
         </div>

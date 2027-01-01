@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import os
 import struct
 import tempfile
@@ -16,6 +18,7 @@ from typing import BinaryIO, Callable, Optional, TypeVar
 import numpy as np
 
 from hxscope.core.xic import PeptideSlice, WindowIntegralCache
+from hxscope.models import MeasurementResult
 
 _MAGIC_START = b"OHDESLC1"
 _MAGIC_END = b"OHDEEND1"
@@ -208,6 +211,31 @@ class SliceStore:
         self.integral_cache = WindowIntegralCache()
         self._cache_lock = Lock()
         self._batch_lock = Lock()
+
+    def save_mobility_slice(self, slc: PeptideSlice) -> str:
+        """Immutable selections keep undo independent of the current raw files."""
+        blob = _pack_slice(slc)
+        digest = hashlib.sha256(blob).hexdigest()
+        directory = self.slices_dir.parent / "mobility"
+        directory.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            tmp.write(blob)
+        Path(tmp.name).replace(directory / digest)
+        return digest
+
+    def selected_slice(self, m: MeasurementResult, base: PeptideSlice | None) -> PeptideSlice | None:
+        if m.mobility_window is None:
+            return base
+        digest = m.mobility_slice or ""
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise SliceArchiveError("Missing mobility selection.")
+        blob = (self.slices_dir.parent / "mobility" / digest).read_bytes()
+        if hashlib.sha256(blob).hexdigest() != digest:
+            raise SliceArchiveError("Damaged mobility selection.")
+        selected = _unpack_slice(blob)
+        if (selected.file_id, selected.peptide_id) != (m.file_id, m.peptide_id):
+            raise SliceArchiveError("Mobility selection belongs to another measurement.")
+        return selected
 
     def _file_path(self, file_id: int) -> Path:
         return self.slices_dir / f"file_{file_id:04d}.slices"

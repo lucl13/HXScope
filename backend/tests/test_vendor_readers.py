@@ -170,7 +170,8 @@ def test_bruker_tdf_adapter_merges_duplicate_mz(tmp_path: Path, monkeypatch):
         def frames(self):
             return [FakeFrame(1, 120.0, 0), FakeFrame(2, 121.0, 8)]
 
-        def decode_spectrum(self, fid: int):
+        def decode_spectrum(self, frame: FakeFrame):
+            assert isinstance(frame, FakeFrame)
             return types.SimpleNamespace(
                 mz=np.array([600.1, 500.0, 600.1]),
                 intensity=np.array([25.0, 40.0, 75.0]),
@@ -192,6 +193,10 @@ def test_bruker_tdf_adapter_merges_duplicate_mz(tmp_path: Path, monkeypatch):
     assert scans[1].ms_level == 2
     assert scans[1].precursor_mz == pytest.approx(555.28)
     assert scans[1].precursor_charge == 2
+
+    ms2 = list(iter_scans(tdf_dir, ms_levels=(2,), load_arrays_for_ms2=True))
+    assert len(ms2) == 1 and ms2[0].scan_num == 2
+    np.testing.assert_allclose(ms2[0].intensity, [40.0, 100.0])
 
 
 def test_agilent_d_adapter(tmp_path: Path, monkeypatch):
@@ -500,8 +505,8 @@ def test_bruker_tdf_bisects_rt_and_filters_mz_bounds(tmp_path: Path, monkeypatch
         def frames(self):
             return [FakeFrame(i + 1, (i + 1) * 60.0, 0) for i in range(15)]
 
-        def decode_spectrum(self, fid: int):
-            decoded_frames.append(fid)
+        def decode_spectrum(self, frame: FakeFrame):
+            decoded_frames.append(frame.id)
             return types.SimpleNamespace(
                 mz=np.array([200.0, 580.1, 580.1, 1200.0]),
                 intensity=np.array([10.0, 40.0, 60.0, 99.0]),

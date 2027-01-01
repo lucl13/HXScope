@@ -2282,7 +2282,7 @@ body,
   overflow: hidden;
 }
 
-/* 3-Column Header Bar */
+/* Spectrum columns */
 .three-col-hdr,
 .tp-card {
   display: grid;
@@ -2299,6 +2299,23 @@ body,
 .three-col-hdr .col-hdr-box:nth-child(2) { margin-left: 4px; }
 .three-col-hdr .col-hdr-box:nth-child(3) { margin-left: 8px; }
 
+.tims-on :is(.three-col-hdr, .tp-card) {
+  min-width: 705px;
+  grid-template-columns: minmax(155px, var(--xic-width)) minmax(160px, 44fr) minmax(160px, var(--envelope-width)) 228px;
+}
+.tims-on .col-hdr-box:nth-child(4) { margin-left: 8px; }
+.mobility-host {
+  display: grid;
+  place-items: center;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.mobility-host canvas { cursor: crosshair; }
+.mobility-host .mobility-clear { top: auto; bottom: 1px; right: 0; }
+.mobility-host .zoom-reset-pill { opacity: 0; pointer-events: none; }
+.mobility-host:is(:hover, :focus-within) .zoom-reset-pill { opacity: 1; pointer-events: auto; }
+.mobility-host .canvas-tooltip { left: 4px; top: 26px; }
+.time-unit { text-transform: none; }
 .spectrum-divider {
   position: absolute;
   grid-column: 1 / 2;

@@ -118,6 +118,8 @@ def _extract_envelope_and_slice(
         if slice_store is not None
         else None
     )
+    if meas.mobility_window is not None and slice_store is not None:
+        slc = slice_store.selected_slice(meas, slc)
     if slc is None or len(slc.isotope_mzs) == 0:
         if len(p0) > 0:
             s = float(np.sum(p0))

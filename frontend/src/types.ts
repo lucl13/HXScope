@@ -118,6 +118,7 @@ export interface MSFileSpec {
   is_centroided: boolean;
   manual_count?: number;
   path_exists?: boolean;
+  has_mobility?: boolean;
 }
 
 export interface PlotColorsConfig {
@@ -153,6 +154,7 @@ export interface ProjectSummary {
 }
 
 export interface MeasurementResult {
+  mobility_window?: [number, number] | null;
   peptide_id: number;
   file_id: number;
   rt_start_min: number;
@@ -202,7 +204,16 @@ export interface EnvelopeData {
   pfnet?: PfnetEnvelopeOverlay | null;
 }
 
+export interface Mobilograms {
+  axes: number[][];
+  traces: Record<number, {
+    axis: number; intensity: number[]; start: number; end: number;
+    suggested?: [number, number] | null;
+  }>;
+}
+
 export interface TimepointRowData {
+  reference_file_id?: number | null;
   file: MSFileSpec;
   label: string;
   rt_range?: [number, number];

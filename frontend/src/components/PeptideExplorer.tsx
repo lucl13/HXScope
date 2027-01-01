@@ -77,17 +77,15 @@ export const PeptideExplorer: React.FC<PeptideExplorerProps> = ({
 
   const fileStateById = useMemo(() => {
     const m = new Map<number, string>();
-    files.forEach((f) => m.set(f.file_id, f.state));
+    files.forEach((f) => {
+      if (f.role !== 'fully_deuterated') m.set(f.file_id, f.state);
+    });
     return m;
   }, [files]);
 
-  const availableStates = useMemo(() => {
-    const s = new Set<string>();
-    files.forEach((f) => {
-      if (f.state) s.add(f.state);
-    });
-    return Array.from(s);
-  }, [files]);
+  const availableStates = useMemo(
+    () => Array.from(new Set(fileStateById.values())).filter(Boolean), [fileStateById],
+  );
 
   const availableCharges = useMemo(() => {
     const zs = new Set<number>();

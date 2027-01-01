@@ -1,3 +1,4 @@
+import { Mobilogram } from './Mobilogram';
 import { SpectrumDivider } from './SpectrumLayout';
 import React, { useEffect, useState } from 'react';
 import { fetchMcpPreview } from '../api';
@@ -63,6 +64,7 @@ export function McpRtPreview({ eventId, row, runLabel, mzRange, refCentroidMz, s
           savedWindow={saved ? undefined : [original.rt_start_min, original.rt_end_min]}
           refApexRt={row.ref_apex_rt ?? null} onFocusRow={ignore} onDragChange={ignore} />
       </div>
+      <Mobilogram row={row} theme={theme} />
       <div className="tp-plot-col">
         <EnvelopeCanvas envelope={selected.envelope} theme={theme} mzRange={mzRange}
           refCentroidMz={refCentroidMz} showPfnet={showPfnet} plotColors={plotColors}

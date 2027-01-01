@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import io
+import logging
 import sqlite3
 import tempfile
 import uuid
 import weakref
+from collections import Counter
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import unquote
@@ -37,6 +39,7 @@ from hxscope.core.uptake import (
     normalize_peptide_uptake as _normalize_display,
 )
 from hxscope.io.hxms_export import HxmsExportOptions, build_hxms_text
+from hxscope.io import mobility
 from hxscope.io.vendor_readers import check_ms_path_readable
 from hxscope.pipeline import (
     InputFileEntry,
@@ -71,6 +74,7 @@ class OpenProjectRequest(BaseModel):
 
 
 class EvaluateWindowRequest(BaseModel):
+    mobility_window: Optional[tuple[float, float]] = None
     rt_start_min: float
     rt_end_min: float
     fit_mode: FitMode = "unimodal"
@@ -243,12 +247,7 @@ def _format_tp_label(
         base = "FD"
     else:
         t = f.timepoint_sec
-        if t >= 1000 and t % 1000 == 0:
-            base = f"{int(t // 1000)}ks"
-        elif t == int(t):
-            base = f"{int(t)}s"
-        else:
-            base = f"{t:g}s"
+        base = f"{int(t) if t == int(t) else t}s"
     if dup_index is not None:
         base = f"{base} #{dup_index}"
     if multi_state:
@@ -258,21 +257,27 @@ def _format_tp_label(
 
 def _build_file_labels(files: list[MSFileSpec]) -> dict[int, str]:
     """Generate unique, readable row labels across multi-state and duplicate FD files."""
-    states = {f.state for f in files}
-    multi_state = len(states) > 1
-    counts: dict[tuple[str, str, float], int] = {}
-    for f in files:
-        key = (f.state, f.role, f.timepoint_sec)
-        counts[key] = counts.get(key, 0) + 1
+    states = {f.state for f in files if f.role != "fully_deuterated"}
+    shared = {f.file_id for f in files if f.role == "fully_deuterated" and f.state not in states}
+    multi_state = len(states) > 1 or bool(shared and any(
+        f.role == "fully_deuterated" and f.file_id not in shared for f in files
+    ))
+    keys = {
+        f.file_id: ("" if f.file_id in shared else f.state, f.role, f.timepoint_sec)
+        for f in files
+    }
+    counts = Counter(keys.values())
     seen: dict[tuple[str, str, float], int] = {}
     labels: dict[int, str] = {}
     for f in files:
-        key = (f.state, f.role, f.timepoint_sec)
+        key = keys[f.file_id]
         dup_idx: Optional[int] = None
         if counts[key] > 1:
             seen[key] = seen.get(key, 0) + 1
             dup_idx = seen[key]
-        labels[f.file_id] = _format_tp_label(f, multi_state=multi_state, dup_index=dup_idx)
+        labels[f.file_id] = _format_tp_label(
+            f, multi_state=multi_state and f.file_id not in shared, dup_index=dup_idx
+        )
     return labels
 
 
@@ -458,6 +463,15 @@ def _envelope_payload(
     }
 
 
+def _apply_mobility(run, target, slc, cfg, window):
+    if not (0 < window[0] < window[1] and np.isfinite(window[1])):
+        raise HTTPException(422, "Invalid inverse mobility window.")
+    try:
+        return mobility.gated_slice(run.path, target, slc, cfg.ppm_tolerance, window)
+    except (ValueError, OSError, RuntimeError, ImportError) as exc:
+        raise HTTPException(422, f"Cannot apply mobility window. {exc}") from exc
+
+
 def _build_peptide_detail(
     db: ProjectDB, slice_store: SliceStore, peptide_id: int
 ) -> dict:
@@ -475,6 +489,10 @@ def _build_peptide_detail(
     refs = _linked_references(db, files, meas_by_fid)
     present_files = [f for f in files if f.file_id in meas_by_fid]
     slices = slice_store.read_peptide_across_files(peptide_id, [f.file_id for f in present_files])
+
+    for m in measurements:
+        if m.mobility_window is not None:
+            slices[m.file_id] = slice_store.selected_slice(m, slices.get(m.file_id))
 
     # Pre-compute reference XIC traces and normalized t0 envelopes by file_id
     peptide_qc, peptide_qc_manual = derive_peptide_qc(target, measurements, files_by_id)
@@ -658,6 +676,7 @@ def _build_peptide_detail(
                 "can_extend_rt": can_extend_rt,
                 "ref_centroid_mz": float(row_ref_centroid),
                 "ref_apex_rt": row_ref_apex,
+                "reference_file_id": ref_file.file_id if ref_file else None,
                 "input_rt_min": row_input_rt if row_input_rt is not None else target.input_rt_min,
                 "measurement": dataclasses.asdict(m),
                 "xic": {
@@ -976,6 +995,7 @@ def build_analysis_router() -> APIRouter:
                         "label": file_labels.get(f.file_id, _format_tp_label(f)),
                         "manual_count": manual_counts.get(f.file_id, 0),
                         "path_exists": Path(f.path).exists(),
+                        "has_mobility": mobility.source_revision(f.path) is not None,
                     }
                     for f in files
                 ],
@@ -1457,6 +1477,47 @@ def build_analysis_router() -> APIRouter:
         with session.open_db() as db:
             return _build_peptide_detail(db, slice_store, peptide_id)
 
+    @router.get("/peptides/{peptide_id}/mobilograms")
+    def get_mobilograms(peptide_id: int, request: Request) -> dict:
+        with _session(request).open_db() as db:
+            target = db.get_peptide(peptide_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail="Peptide not found")
+            project = db.project_dir
+            ppm = db.load_config().ppm_tolerance
+            runs = {f.file_id: f for f in db.list_files()}
+            rows = db.get_peptide_measurements(peptide_id)
+            refs = _linked_references(db, list(runs.values()), {m.file_id: m for m in rows})
+
+        axes: list[list[float]] = []
+        traces = {}
+        for row in sorted(rows, key=lambda m: runs[m.file_id].role != "reference"):
+            run = runs[row.file_id]
+            window = mobility.Window.for_row(target, run, row, ppm)
+            try:
+                profile = mobility.read_profile(project, run.path, window)
+            except (ImportError, RuntimeError, ValueError, OSError, AttributeError) as exc:
+                logging.getLogger(__name__).warning("Cannot read mobility for %s: %s", run.name, exc)
+                continue
+            if profile is None:
+                continue
+            axis = profile["axis"]
+            if axis not in axes:
+                axes.append(axis)
+            ref = refs.get(run.reference_group) if run.role != "reference" else None
+            ref_window = None
+            if ref:
+                ref_window = ref.mobility_window or traces.get(ref.file_id, {}).get("suggested")
+            anchor = sum(ref_window) / 2 if ref_window else None
+            traces[run.file_id] = {
+                "axis": axes.index(axis),
+                "intensity": profile["intensity"],
+                "suggested": mobility.pick_mobility_window(profile, anchor),
+                "start": window.start,
+                "end": window.end,
+            }
+        return {"axes": axes, "traces": traces}
+
     @router.post("/peptides/{peptide_id}/files/{file_id}/extend-rt")
     def extend_file_rt_cache(
         peptide_id: int,
@@ -1609,6 +1670,10 @@ def build_analysis_router() -> APIRouter:
                     elif payload.direction == "right" and new_hi < c_hi - 0.05:
                         ext_payload["reached_boundary"] = False
 
+            current = db.get_measurement(peptide_id, file_id)
+            if current and current.mobility_window is not None:
+                final_slice = _apply_mobility(file_spec, target, final_slice, cfg, current.mobility_window)
+
             # Fast single-row patch avoids reloading all other files' slices, envelopes, and PFNet
             if payload.fast_patch and file_spec.role != "reference":
                 xic_rts, xic_int = _xic_for_slice(target, final_slice, is_reference=False)
@@ -1652,7 +1717,9 @@ def build_analysis_router() -> APIRouter:
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        with session.open_db(f"Edit window or fit · peptide {peptide_id}" if payload.commit else "") as db:
+        change_mobility = "mobility_window" in payload.model_fields_set
+        action = "Edit mobility" if change_mobility else "Edit window or fit"
+        with session.open_db(f"{action} · peptide {peptide_id}" if payload.commit else "") as db:
             target = db.get_peptide(peptide_id)
             if target is None:
                 raise HTTPException(status_code=404, detail=f"Peptide {peptide_id} not found")
@@ -1679,6 +1746,22 @@ def build_analysis_router() -> APIRouter:
             )
             expected_rt = cur_m.expected_rt_min if cur_m is not None else None
 
+            window = cur_m.mobility_window if cur_m else None
+            digest = cur_m.mobility_slice if cur_m else None
+            if change_mobility:
+                window = list(payload.mobility_window) if payload.mobility_window is not None else None
+                digest = None
+            elif window is not None:
+                selected = slice_store.selected_slice(cur_m, slc)
+                if np.array_equal(selected.scan_rts, slc.scan_rts):
+                    slc = selected
+                else:
+                    digest = None
+            if window is not None and not digest:
+                slc = _apply_mobility(file_spec, target, slc, cfg, window)
+                if payload.commit:
+                    digest = slice_store.save_mobility_slice(slc)
+
             new_m, fit = evaluate_window_override(
                 target=target,
                 slc=slc,
@@ -1694,6 +1777,8 @@ def build_analysis_router() -> APIRouter:
                 is_manual=True,
                 integral_cache=slice_store.integral_cache,
             )
+            new_m.mobility_window = window
+            new_m.mobility_slice = digest
             if payload.confidence_override is not None:
                 new_m.confidence = payload.confidence_override
                 new_m.status_note = f"Manual override ({payload.confidence_override})"
@@ -1713,8 +1798,8 @@ def build_analysis_router() -> APIRouter:
                         db, target, file_spec, files, cfg
                     )
                     cascaded = True
-                if is_ref:
-                    # The selected reference and its XIC can change in more than one group.
+                if is_ref or change_mobility:
+                    # Refresh the filtered XIC and any linked reference overlays.
                     return _build_peptide_detail(db, slice_store, peptide_id)
                 if payload.fast_patch:
                     all_pep_meas = (
@@ -1742,7 +1827,7 @@ def build_analysis_router() -> APIRouter:
                     protein_seq = str(db.get_meta("protein_sequence") or "")
                     t0_env = (
                         _normalized_t0_from_slice(
-                            target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m,
+                            target, slice_store.selected_slice(ref_m, slice_store.read_slice(ref_file.file_id, peptide_id)), ref_m,
                             slice_store.integral_cache,
                         )
                         if (
@@ -1799,7 +1884,7 @@ def build_analysis_router() -> APIRouter:
             protein_seq = str(db.get_meta("protein_sequence") or "")
             t0_env = (
                 _normalized_t0_from_slice(
-                    target, slice_store.read_slice(ref_file.file_id, peptide_id), ref_m,
+                    target, slice_store.selected_slice(ref_m, slice_store.read_slice(ref_file.file_id, peptide_id)), ref_m,
                     slice_store.integral_cache,
                 )
                 if (ref_file is not None and not is_ref and isinstance(pfnet_result, dict) and pfnet_result.get("log_kex"))
@@ -1811,7 +1896,7 @@ def build_analysis_router() -> APIRouter:
                 new_m,
                 is_reference=is_ref,
                 integral_cache=slice_store.integral_cache,
-                include_raw_spectrum=False,
+                include_raw_spectrum=change_mobility,
                 pfnet_result=pfnet_result if isinstance(pfnet_result, dict) else None,
                 protein_sequence=protein_seq,
                 file_spec=file_spec,
@@ -1986,6 +2071,14 @@ def build_analysis_router() -> APIRouter:
                         if f.role in {"reference", "fully_deuterated"}
                         else _find_linked_fd_centroid(f, files, meas_by_fid)
                     )
+                    selection = cur_m.mobility_slice
+                    if cur_m.mobility_window is not None:
+                        saved = slice_store.selected_slice(cur_m, slc)
+                        if np.array_equal(saved.scan_rts, slc.scan_rts):
+                            slc = saved
+                        else:
+                            slc = _apply_mobility(f, target, slc, cfg, cur_m.mobility_window)
+                            selection = slice_store.save_mobility_slice(slc)
                     new_m, _ = evaluate_window_override(
                         target=target,
                         slc=slc,
@@ -2001,6 +2094,8 @@ def build_analysis_router() -> APIRouter:
                         is_manual=True,
                         integral_cache=slice_store.integral_cache,
                     )
+                    new_m.mobility_window = cur_m.mobility_window
+                    new_m.mobility_slice = selection
                     if cur_m.confidence == "excluded":
                         new_m.confidence = "excluded"
                         new_m.status_note = cur_m.status_note

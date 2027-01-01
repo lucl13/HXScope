@@ -391,7 +391,7 @@ def iter_bruker_tdf_scans(
 
         frame_id = int(frame.id)
         if ms_level == 1:
-            decoded = reader.decode_spectrum(frame_id)
+            decoded = reader.decode_spectrum(frame)
             mz_arr, int_arr = _merge_duplicate_mz(
                 decoded.mz, decoded.intensity, mz_bounds=mz_bounds
             )
@@ -453,7 +453,7 @@ def iter_bruker_tdf_scans(
                 )
         else:
             if load_arrays_for_ms2:
-                decoded = reader.decode_spectrum(frame_id)
+                decoded = reader.decode_spectrum(frame)
                 mz_arr, int_arr = _merge_duplicate_mz(
                     decoded.mz, decoded.intensity, mz_bounds=mz_bounds
                 )
