@@ -517,6 +517,10 @@ def _apply_mobility(
     if not (0 < window[0] < window[1] and np.isfinite(window[1])):
         raise HTTPException(422, "Invalid inverse mobility window.")
     try:
+        if slc.tims_sparse is not None:
+            return mobility.gate_from_tims_sparse(
+                slc, window, cfg.ppm_tolerance, rt_window=rt_window
+            )
         if rt_window is not None and getattr(mobility.gated_slice, "__module__", "") == mobility.__name__:
             return mobility.gated_slice(
                 run.path, target, slc, cfg.ppm_tolerance, window, rt_window=rt_window
@@ -543,7 +547,7 @@ def _build_peptide_detail(
     refs = _linked_references(db, files, meas_by_fid)
     present_files = [f for f in files if f.file_id in meas_by_fid]
     slices = slice_store.read_peptide_selected_slices(
-        peptide_id, [meas_by_fid[f.file_id] for f in present_files]
+        peptide_id, [meas_by_fid[f.file_id] for f in present_files], ppm=cfg.ppm_tolerance
     )
 
     # Pre-compute reference XIC traces and normalized t0 envelopes by file_id
@@ -1047,7 +1051,10 @@ def build_analysis_router() -> APIRouter:
                         "label": file_labels.get(f.file_id, _format_tp_label(f)),
                         "manual_count": manual_counts.get(f.file_id, 0),
                         "path_exists": Path(f.path).exists(),
-                        "has_mobility": mobility.source_revision(f.path) is not None,
+                        "has_mobility": (
+                            (session.slice_store is not None and session.slice_store.file_has_tims(f.file_id))
+                            or mobility.source_revision(f.path) is not None
+                        ),
                     }
                     for f in files
                 ],
@@ -1574,7 +1581,9 @@ def build_analysis_router() -> APIRouter:
         request: Request,
         file_id: Optional[int] = Query(None),
     ) -> dict:
-        with _session(request).open_db() as db:
+        session = _session(request)
+        slice_store = session.slice_store
+        with session.open_db() as db:
             target = db.get_peptide(peptide_id)
             if target is None:
                 raise HTTPException(status_code=404, detail="Peptide not found")
@@ -1592,6 +1601,15 @@ def build_analysis_router() -> APIRouter:
                 rows_to_process = selected_rows
                 partial = True
 
+        def _read_row_profile(run: MSFileSpec, row: MeasurementResult, window: mobility.Window):
+            if slice_store is not None and slice_store.file_has_tims(run.file_id):
+                slc = slice_store.read_slice(run.file_id, peptide_id)
+                if slc is not None and slc.tims_sparse is not None:
+                    return mobility.profile_from_tims_sparse(
+                        slc, window.start, window.end, ppm, np.asarray(window.channels, dtype=np.float64)
+                    )
+            return mobility.read_profile(project, run.path, window)
+
         axes: list[list[float]] = []
         traces = {}
         ref_suggested_cache: dict[int, Optional[list[float]]] = {}
@@ -1599,7 +1617,7 @@ def build_analysis_router() -> APIRouter:
             run = runs[row.file_id]
             window = mobility.Window.for_row(target, run, row, ppm)
             try:
-                profile = mobility.read_profile(project, run.path, window)
+                profile = _read_row_profile(run, row, window)
             except (ImportError, RuntimeError, ValueError, OSError, AttributeError) as exc:
                 logging.getLogger(__name__).warning("Cannot read mobility for %s: %s", run.name, exc)
                 continue
@@ -1617,7 +1635,7 @@ def build_analysis_router() -> APIRouter:
                         ref_run = runs[ref.file_id]
                         ref_w = mobility.Window.for_row(target, ref_run, ref, ppm)
                         try:
-                            ref_prof = mobility.read_profile(project, ref_run.path, ref_w)
+                            ref_prof = _read_row_profile(ref_run, ref, ref_w)
                         except (ImportError, RuntimeError, ValueError, OSError, AttributeError):
                             ref_prof = None
                         ref_suggested_cache[ref.file_id] = (
@@ -1864,21 +1882,28 @@ def build_analysis_router() -> APIRouter:
 
             window = cur_m.mobility_window if cur_m else None
             digest = cur_m.mobility_slice if cur_m else None
+            has_v3_tims = slc.tims_sparse is not None
+            need_gate = False
             if change_mobility:
                 window = list(payload.mobility_window) if payload.mobility_window is not None else None
                 digest = None
+                need_gate = window is not None
             elif window is not None:
-                selected = slice_store.selected_slice(cur_m, slc)
-                if np.array_equal(selected.scan_rts, slc.scan_rts):
+                selected = slice_store.selected_slice(cur_m, slc, ppm=cfg.ppm_tolerance)
+                if has_v3_tims:
+                    slc = selected
+                    digest = None
+                elif np.array_equal(selected.scan_rts, slc.scan_rts):
                     slc = selected
                 else:
                     digest = None
-            if window is not None and not digest:
+                    need_gate = True
+            if need_gate:
                 preview_rt = (
                     (payload.rt_start_min, payload.rt_end_min) if not payload.commit else None
                 )
                 slc = _apply_mobility(file_spec, target, slc, cfg, window, rt_window=preview_rt)
-                if payload.commit:
+                if payload.commit and not has_v3_tims:
                     digest = slice_store.save_mobility_slice(slc)
 
             new_m, fit = evaluate_window_override(
@@ -1946,7 +1971,13 @@ def build_analysis_router() -> APIRouter:
                     protein_seq = str(db.get_meta("protein_sequence") or "")
                     t0_env = (
                         _normalized_t0_from_slice(
-                            target, slice_store.selected_slice(ref_m, slice_store.read_slice(ref_file.file_id, peptide_id)), ref_m,
+                            target,
+                            slice_store.selected_slice(
+                                ref_m,
+                                slice_store.read_slice(ref_file.file_id, peptide_id),
+                                ppm=cfg.ppm_tolerance,
+                            ),
+                            ref_m,
                             slice_store.integral_cache,
                         )
                         if (
@@ -2003,7 +2034,13 @@ def build_analysis_router() -> APIRouter:
             protein_seq = str(db.get_meta("protein_sequence") or "")
             t0_env = (
                 _normalized_t0_from_slice(
-                    target, slice_store.selected_slice(ref_m, slice_store.read_slice(ref_file.file_id, peptide_id)), ref_m,
+                    target,
+                    slice_store.selected_slice(
+                        ref_m,
+                        slice_store.read_slice(ref_file.file_id, peptide_id),
+                        ppm=cfg.ppm_tolerance,
+                    ),
+                    ref_m,
                     slice_store.integral_cache,
                 )
                 if (ref_file is not None and not is_ref and isinstance(pfnet_result, dict) and pfnet_result.get("log_kex"))
@@ -2192,8 +2229,11 @@ def build_analysis_router() -> APIRouter:
                     )
                     selection = cur_m.mobility_slice
                     if cur_m.mobility_window is not None:
-                        saved = slice_store.selected_slice(cur_m, slc)
-                        if np.array_equal(saved.scan_rts, slc.scan_rts):
+                        saved = slice_store.selected_slice(cur_m, slc, ppm=cfg.ppm_tolerance)
+                        if slc.tims_sparse is not None:
+                            slc = saved
+                            selection = None
+                        elif np.array_equal(saved.scan_rts, slc.scan_rts):
                             slc = saved
                         else:
                             slc = _apply_mobility(f, target, slc, cfg, cur_m.mobility_window)

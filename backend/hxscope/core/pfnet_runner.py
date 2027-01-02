@@ -509,6 +509,7 @@ def compute_peptide_pfnet_ae_summary(
     reference_sources: Optional[dict[str, str]] = None,
     *,
     row_ae: Optional[dict[int, float]] = None,
+    ppm: float = 10.0,
 ) -> Optional[dict]:
     """Compute mean/max PFNet L1 envelope error across finite deuterated rows of one peptide."""
     from hxscope.core.xic import sum_slice_in_rt_window
@@ -532,7 +533,7 @@ def compute_peptide_pfnet_ae_summary(
     for group, m_ref in best_references(files, meas_by_fid).items():
         slc = slice_store.read_slice(m_ref.file_id, target.peptide_id)
         if m_ref.mobility_window is not None:
-            slc = slice_store.selected_slice(m_ref, slc)
+            slc = slice_store.selected_slice(m_ref, slc, ppm=ppm)
         if slc is not None and len(slc.isotope_mzs) > 0:
             ch_sum, _, _ = sum_slice_in_rt_window(
                 slc, m_ref.rt_start_min, m_ref.rt_end_min, target=target, is_reference=True
@@ -562,7 +563,7 @@ def compute_peptide_pfnet_ae_summary(
             continue
         slc = slice_store.read_slice(f.file_id, target.peptide_id)
         if m.mobility_window is not None:
-            slc = slice_store.selected_slice(m, slc)
+            slc = slice_store.selected_slice(m, slc, ppm=ppm)
         if slc is None or len(slc.isotope_mzs) == 0:
             continue
         ch_sum, _, _ = sum_slice_in_rt_window(
@@ -603,6 +604,7 @@ def compute_project_pfnet_peptide_ae(
     files = db.list_files()
     peptides = db.list_peptides()
     all_meas = db.get_all_measurements()
+    cfg = db.load_config()
     protein_seq = str(db.get_meta("protein_sequence") or "")
     meas_by_pid: dict[int, list[MeasurementResult]] = {}
     for m in all_meas:
@@ -621,7 +623,7 @@ def compute_project_pfnet_peptide_ae(
             if p_qc == "excluded":
                 continue
         summary = compute_peptide_pfnet_ae_summary(
-            p, files, p_meas, slice_store, pfnet_result, protein_seq, sources
+            p, files, p_meas, slice_store, pfnet_result, protein_seq, sources, ppm=cfg.ppm_tolerance
         )
         if summary is not None:
             out[str(p.peptide_id)] = summary

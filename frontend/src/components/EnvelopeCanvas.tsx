@@ -36,6 +36,10 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const resetSig = `${mzRange[0]}|${mzRange[1]}`;
+  const resetSigRef = useRef(resetSig);
+  resetSigRef.current = resetSig;
+  const mzRangeRef = useRef(mzRange);
+  mzRangeRef.current = mzRange;
   const [zoomState, setZoomState] = useState<{
     sig: string;
     range: [number, number];
@@ -44,17 +48,21 @@ export const EnvelopeCanvas: React.FC<EnvelopeCanvasProps> = ({
   const viewRange: [number, number] = zoomState.sig === resetSig ? zoomState.range : mzRange;
   const yZoom = zoomState.sig === resetSig ? zoomState.yZoom : 1.0;
   const setViewRange = (next: [number, number]) =>
-    setZoomState((prev) => ({
-      sig: resetSig,
-      range: next,
-      yZoom: prev.sig === resetSig ? prev.yZoom : 1.0,
-    }));
+    setZoomState((prev) => {
+      const sig = resetSigRef.current;
+      return {
+        sig,
+        range: next,
+        yZoom: prev.sig === sig ? prev.yZoom : 1.0,
+      };
+    });
   const setYZoom = (next: number | ((prev: number) => number)) =>
     setZoomState((prev) => {
-      const curY = prev.sig === resetSig ? prev.yZoom : 1.0;
-      const curR = prev.sig === resetSig ? prev.range : mzRange;
+      const sig = resetSigRef.current;
+      const curY = prev.sig === sig ? prev.yZoom : 1.0;
+      const curR = prev.sig === sig ? prev.range : mzRangeRef.current;
       return {
-        sig: resetSig,
+        sig,
         range: curR,
         yZoom: typeof next === 'function' ? next(curY) : next,
       };

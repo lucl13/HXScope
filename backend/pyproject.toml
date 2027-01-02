@@ -44,6 +44,7 @@ dependencies = [
     "opentfraw>=4.0",
     "opentimstdf>=4.0",
     "openaraw>=2.0",
+    "zstandard>=0.22",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "pydantic>=2.7",

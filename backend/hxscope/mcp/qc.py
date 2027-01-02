@@ -157,9 +157,10 @@ class ScanJob:
     charges: dict[int, float | None]
 
     def for_worker(self) -> "ScanJob":
-        # Raw plotting spectra never enter scoring.
+        # Raw plotting spectra and sparse TIMS buffers never enter scoring.
         slc = replace(self.slc, raw_offsets=self.slc.raw_offsets[:0],
-                      raw_mz=self.slc.raw_mz[:0], raw_intensity=self.slc.raw_intensity[:0])
+                      raw_mz=self.slc.raw_mz[:0], raw_intensity=self.slc.raw_intensity[:0],
+                      tims_sparse=None)
         return replace(self, slc=slc)
 
 
@@ -243,7 +244,7 @@ def _prepare_jobs(session, store, requests: list[Row], *, bulk: bool) -> list[Sc
         fid = params.file_id
         slc = slices.get(fid)
         if rows[fid].mobility_window is not None:
-            slc = store.selected_slice(rows[fid], slc)
+            slc = store.selected_slice(rows[fid], slc, ppm=cfg.ppm_tolerance)
         if slc is None or len(slc.scan_rts) < 2:
             raise ValueError("No usable scan range")
         f = by_id[fid]

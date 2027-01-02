@@ -22,6 +22,7 @@ interface UptakeCanvasProps {
   scale: 'log' | 'linear';
   theme: 'light' | 'dark';
   onSelectFile?: (fileId: number) => void;
+  onJumpToFile?: (fileId: number) => void;
 }
 
 interface HitPoint {
@@ -47,6 +48,7 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
   scale,
   theme,
   onSelectFile,
+  onJumpToFile,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -470,6 +472,13 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     if (hit) onSelectFile(hit.fileId);
   };
 
+  const handleDoubleClick = (evt: React.MouseEvent<HTMLCanvasElement>) => {
+    const handler = onJumpToFile ?? onSelectFile;
+    if (!handler) return;
+    const hit = findNearestHit(evt);
+    if (hit) handler(hit.fileId);
+  };
+
   const handleMouseMove = (evt: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = findNearestHit(evt);
     const nextId = hit ? hit.fileId : null;
@@ -480,10 +489,12 @@ export const UptakeCanvas: React.FC<UptakeCanvasProps> = ({
     <div ref={hostRef} className="canvas-host">
       <canvas
         ref={canvasRef}
+        title={hoveredFileId !== null && onJumpToFile ? 'Double-click to jump to spectrum' : undefined}
         style={{
-          cursor: hoveredFileId !== null && onSelectFile ? 'pointer' : 'default',
+          cursor: hoveredFileId !== null && (onSelectFile || onJumpToFile) ? 'pointer' : 'default',
         }}
         onClick={handleClick}
+        onDoubleClick={handleDoubleClick}
         onMouseMove={handleMouseMove}
         onMouseLeave={() => setHoveredFileId(null)}
       />

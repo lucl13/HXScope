@@ -20,7 +20,11 @@ from hxscope.core.tims import refine_project as refine_tims
 from hxscope.core.uptake import compute_raw_uptake, fd_control_centroid
 from hxscope.core.xic import extract_slices_single_pass, trim_slice_to_rt_window
 from hxscope.io.fasta import FastaEntry, project_protein
-from hxscope.io.mobility import source_revision
+from hxscope.io.mobility import (
+    attach_tims_sparse_to_slices,
+    extract_tims_slices_single_pass,
+    source_revision,
+)
 from hxscope.io.peptide_list import (
     PeptideColumnMapping,
     PeptideImportReport,
@@ -61,6 +65,39 @@ class BuildSummary:
     import_report: PeptideImportReport
 
 
+def _is_real_tims_bundle(path: str | Path) -> bool:
+    p = Path(path)
+    return p.suffix.lower() == ".d" and (p / "analysis.tdf").is_file() and source_revision(str(p)) is not None
+
+
+def _extract_non_ref_slices(
+    path: str,
+    file_id: int,
+    targets: list[PeptideTarget],
+    cfg: AnalysisConfig,
+    rt_windows: dict[int, tuple[float, float]] | None,
+) -> tuple[dict, dict]:
+    if _is_real_tims_bundle(path):
+        return extract_tims_slices_single_pass(
+            path,
+            file_id=file_id,
+            targets=targets,
+            ppm_tolerance=cfg.ppm_tolerance,
+            rt_windows=rt_windows if rt_windows else None,
+            is_reference=False,
+        )
+    slices, _, stats = extract_slices_single_pass(
+        path,
+        file_id=file_id,
+        targets=targets,
+        ppm_tolerance=cfg.ppm_tolerance,
+        rt_windows=rt_windows if rt_windows else None,
+        is_reference=False,
+        capture_raw_window=True,
+    )
+    return slices, stats
+
+
 def _process_deuterated_file_worker(
     fid: int,
     entry: InputFileEntry,
@@ -80,15 +117,7 @@ def _process_deuterated_file_worker(
             w = cfg.slice_rt_half_width_min
             rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
 
-    slices, _, stats = extract_slices_single_pass(
-        entry.path,
-        file_id=fid,
-        targets=targets,
-        ppm_tolerance=cfg.ppm_tolerance,
-        rt_windows=rt_windows if rt_windows else None,
-        is_reference=False,
-        capture_raw_window=True,
-    )
+    slices, stats = _extract_non_ref_slices(entry.path, fid, targets, cfg, rt_windows)
     drift = estimate_run_rt_drift(targets, slices, group_refs, cfg)
 
     spec = MSFileSpec(
@@ -278,6 +307,8 @@ def build_project(
                 else:
                     trimmed_slices[t.peptide_id] = slc
 
+            if _is_real_tims_bundle(entry.path):
+                attach_tims_sparse_to_slices(entry.path, targets, trimmed_slices, cfg.ppm_tolerance)
             slice_store.write_file_slices(fid, trimmed_slices)
             db.save_auto_measurements(results_batch)
 
@@ -307,15 +338,7 @@ def build_project(
                     w = cfg.slice_rt_half_width_min
                     rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
 
-            slices, _, stats = extract_slices_single_pass(
-                entry.path,
-                file_id=fid,
-                targets=targets,
-                ppm_tolerance=cfg.ppm_tolerance,
-                rt_windows=rt_windows if rt_windows else None,
-                is_reference=False,
-                capture_raw_window=True,
-            )
+            slices, stats = _extract_non_ref_slices(entry.path, fid, targets, cfg, rt_windows)
             drift = estimate_run_rt_drift(targets, slices, group_refs, cfg)
 
             spec = MSFileSpec(
@@ -577,6 +600,8 @@ def _index_reference_entry(
             )
         else:
             trimmed_slices[t.peptide_id] = slc
+    if _is_real_tims_bundle(entry.path):
+        attach_tims_sparse_to_slices(entry.path, targets, trimmed_slices, cfg.ppm_tolerance)
     return spec, results_batch, trimmed_slices
 
 
@@ -1226,15 +1251,7 @@ def append_peptides_to_project(
                 if center is not None and center > 0:
                     w = cfg.slice_rt_half_width_min
                     rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
-            slices, _, _ = extract_slices_single_pass(
-                f.path,
-                file_id=f.file_id,
-                targets=new_targets,
-                ppm_tolerance=cfg.ppm_tolerance,
-                rt_windows=rt_windows if rt_windows else None,
-                is_reference=False,
-                capture_raw_window=True,
-            )
+            slices, _ = _extract_non_ref_slices(f.path, f.file_id, new_targets, cfg, rt_windows)
             stored_drift = file_drifts.get(f.file_id, 0.0)
             drift = stored_drift if abs(stored_drift) > 1e-9 else estimate_run_rt_drift(
                 new_targets, slices, group_refs, cfg
@@ -1263,15 +1280,7 @@ def append_peptides_to_project(
                 if center is not None and center > 0:
                     w = cfg.slice_rt_half_width_min
                     rt_windows[t.peptide_id] = (max(0.0, center - w), center + w)
-            slices, _, _ = extract_slices_single_pass(
-                f.path,
-                file_id=f.file_id,
-                targets=new_targets,
-                ppm_tolerance=cfg.ppm_tolerance,
-                rt_windows=rt_windows if rt_windows else None,
-                is_reference=False,
-                capture_raw_window=True,
-            )
+            slices, _ = _extract_non_ref_slices(f.path, f.file_id, new_targets, cfg, rt_windows)
             stored_drift = file_drifts.get(f.file_id, 0.0)
             drift = stored_drift if abs(stored_drift) > 1e-9 else estimate_run_rt_drift(
                 new_targets, slices, group_refs, cfg

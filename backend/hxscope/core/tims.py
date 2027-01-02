@@ -25,20 +25,61 @@ def _cached_file(project, run, targets, rows, cfg, refs, saved):
     store = SliceStore(project)
     results = []
     for pid, old in saved.items():
-        slc = store.selected_slice(old, None)
+        slc = store.selected_slice(old, None, ppm=cfg.ppm_tolerance)
         result, _ = _refit(targets[pid], rows[pid], slc, cfg, refs.get(pid), run.role == "reference")
         result.mobility_window = old.mobility_window
-        result.mobility_slice = old.mobility_slice
+        result.mobility_slice = None if (slc is not None and slc.tims_sparse is not None) else old.mobility_slice
         results.append(result)
     return run.file_id, results, {}
 
 
 def _refine_file(project, archive, run, targets, rows, cfg, refs, anchors, scans, prior=None):
+    store = SliceStore(project)
+    archive_store = SliceStore(archive)
+    is_ref = run.role == "reference"
+
+    # Fast offline SliceStore v3 path: compute mobilograms and gate directly from embedded tims_sparse.
+    if archive_store.file_has_tims(run.file_id):
+        if is_ref and scans and mobility.source_revision(run.path):
+            import opentimstdf
+
+            cal = opentimstdf.Reader(run.path).calibration()
+            for pid in rows:
+                scan = scans.get(str(pid), {}).get(run.reference_group)
+                if scan is not None:
+                    anchors[pid] = float(cal.im_intercept + scan * cal.im_slope)
+        all_slices = archive_store.read_all_file_slices(run.file_id)
+        results = []
+        for pid, row in rows.items():
+            base = all_slices.get(pid)
+            if base is None or base.tims_sparse is None:
+                continue
+            old = prior.get(pid) if prior else None
+            if old and (old.rt_start_min, old.rt_end_min) == (row.rt_start_min, row.rt_end_min):
+                window = old.mobility_window
+            else:
+                profile = mobility.profile_from_tims_sparse(
+                    base, row.rt_start_min, row.rt_end_min, cfg.ppm_tolerance
+                )
+                window = mobility.pick_mobility_window(profile, anchors.get(pid)) if profile else None
+            if not window:
+                continue
+            if is_ref:
+                anchors[pid] = sum(window) / 2
+            slc = mobility.gate_from_tims_sparse(base, window, cfg.ppm_tolerance)
+            result, fit = _refit(targets[pid], row, slc, cfg, refs.get(pid), is_ref)
+            if not np.isfinite(result.r2) or not np.isfinite(fit.total_intensity) or fit.total_intensity <= 0:
+                continue
+            if row.r2 > 0.9 and result.r2 < row.r2 - 0.15:
+                continue
+            result.mobility_window = window
+            result.mobility_slice = None
+            results.append(result)
+        return run.file_id, results, anchors
+
     revision = mobility.source_revision(run.path)
     if not revision:
         raise ValueError("TIMS data are no longer available.")
-    store = SliceStore(project)
-    is_ref = run.role == "reference"
     if is_ref and scans:
         import opentimstdf
 
@@ -65,7 +106,7 @@ def _refine_file(project, archive, run, targets, rows, cfg, refs, anchors, scans
                 anchors[pid] = sum(window) / 2
 
     results = []
-    for slc in mobility.gated_slices(run, targets, SliceStore(archive), selected, cfg.ppm_tolerance):
+    for slc in mobility.gated_slices(run, targets, archive_store, selected, cfg.ppm_tolerance):
         pid = slc.peptide_id
         row = rows[pid]
         result, fit = _refit(targets[pid], row, slc, cfg, refs.get(pid), is_ref)
@@ -85,7 +126,7 @@ def refine_project(db, store, targets, files, cfg, workers, emit, preserve_manua
                    *, cached=None, legacy=None):
     """Refit references first so every sample uses its own group on the same mobility axis."""
     if cached is None:
-        runs = [f for f in files if mobility.source_revision(f.path)]
+        runs = [f for f in files if store.file_has_tims(f.file_id) or mobility.source_revision(f.path)]
         worker = _refine_file
     else:
         runs = [f for f in files if f.file_id in cached]

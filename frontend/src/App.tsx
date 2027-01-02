@@ -2287,6 +2287,10 @@ export default function App({ websiteDemo = false, initialProject }: { websiteDe
                         scale={timeScale}
                         theme={theme}
                         onSelectFile={setActiveFileId}
+                        onJumpToFile={(fid) => {
+                          setActiveFileId(fid);
+                          scrollToFileRow(fid);
+                        }}
                       />
                     </div>
                   </section>

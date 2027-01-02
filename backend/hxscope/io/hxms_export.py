@@ -110,6 +110,7 @@ def _extract_envelope_and_slice(
     is_reference: bool,
     slice_store: Optional[SliceStore],
     envelope_source: Literal["observed", "fitted"],
+    ppm: float = 10.0,
 ) -> tuple[list[float], np.ndarray, Optional[PeptideSlice], Optional[dict]]:
     """Extract active-window normalized envelope, raw channel intensities, slice, and diagnostics."""
     p0 = np.asarray(target.natural_envelope, dtype=np.float64)
@@ -119,7 +120,7 @@ def _extract_envelope_and_slice(
         else None
     )
     if meas.mobility_window is not None and slice_store is not None:
-        slc = slice_store.selected_slice(meas, slc)
+        slc = slice_store.selected_slice(meas, slc, ppm=ppm)
     if slc is None or len(slc.isotope_mzs) == 0:
         if len(p0) > 0:
             s = float(np.sum(p0))
@@ -376,7 +377,12 @@ def build_hxms_text(
         start_pos, end_pos = coords
         is_ref = f.role == "reference"
         env, raw_arr, slc, diag = _extract_envelope_and_slice(
-            p, m, is_reference=is_ref, slice_store=slice_store, envelope_source=opts.envelope_source
+            p,
+            m,
+            is_reference=is_ref,
+            slice_store=slice_store,
+            envelope_source=opts.envelope_source,
+            ppm=cfg.ppm_tolerance,
         )
         if not env:
             continue

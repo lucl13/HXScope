@@ -22,6 +22,17 @@ from hxscope.models import PeptideTarget
 
 
 @dataclass
+class TimsSparseData:
+    """Channel-cropped (+/-40 ppm) 4D TIMS peaks enabling offline mobility gating."""
+
+    im_axis: np.ndarray  # float32[M] sorted inverse mobility (1/K0) axis
+    scan_idx: np.ndarray  # uint16/uint32[N] index into PeptideSlice.scan_rts
+    im_idx: np.ndarray  # uint16/uint32[N] index into im_axis
+    mz: np.ndarray  # float32[N] peak m/z
+    intensity: np.ndarray  # float32[N] positive peak intensity
+
+
+@dataclass
 class PeptideSlice:
     """Compact pre-extracted 2D (RT x m/z) slice for one (peptide, file)."""
 
@@ -39,6 +50,8 @@ class PeptideSlice:
     # Optional 2D local profile grids [T, K, P] for sum-first multi-Gaussian peak deconvolution
     profile_grids: Optional[np.ndarray] = None  # float32[T, K, P]
     is_centroided: bool = True
+    # Optional 4D TIMS sparse peaks for SliceStore v3 offline mobility gating
+    tims_sparse: Optional[TimsSparseData] = None
     # Only assigned to immutable slices owned by a SliceStore. Copies start unbound.
     _archive_revision: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -82,6 +95,58 @@ def target_channel_mzs(
             use_deuterium_spacing=True,
         ),
         dtype=np.float64,
+    )
+
+
+RAW_CHANNEL_CROP_PPM = 40.0
+# Extra margin for profile-mode spectra so [-40, +40] ppm resampling keeps exterior interpolation neighbors.
+PROFILE_RAW_CROP_PPM = 45.0
+
+
+def _channel_crop_bands(
+    channels: np.ndarray, aliases: np.ndarray, half_ppm: float = RAW_CHANNEL_CROP_PPM
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return sorted, non-overlapping [lo, hi] m/z bands around isotope and alias channels."""
+    all_c = np.sort(np.concatenate([channels, aliases])) if len(aliases) else np.sort(channels)
+    if len(all_c) == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty
+    tol = all_c * (half_ppm * 1e-6)
+    lo = all_c - tol
+    hi = all_c + tol
+    # Merge overlapping intervals so searchsorted slicing never duplicates peaks.
+    m_lo = [float(lo[0])]
+    m_hi = [float(hi[0])]
+    for a, b in zip(lo[1:].tolist(), hi[1:].tolist()):
+        if a <= m_hi[-1]:
+            if b > m_hi[-1]:
+                m_hi[-1] = b
+        else:
+            m_lo.append(a)
+            m_hi.append(b)
+    return np.asarray(m_lo, dtype=np.float64), np.asarray(m_hi, dtype=np.float64)
+
+
+def _crop_peaks_to_bands(
+    mz: np.ndarray,
+    inten: np.ndarray,
+    band_lo: np.ndarray,
+    band_hi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep only peaks falling inside sorted disjoint [band_lo, band_hi] m/z intervals."""
+    if len(mz) == 0 or len(band_lo) == 0:
+        return np.empty(0, dtype=mz.dtype), np.empty(0, dtype=inten.dtype)
+    left = np.searchsorted(mz, band_lo, side="left")
+    right = np.searchsorted(mz, band_hi, side="right")
+    nonempty = np.flatnonzero(right > left)
+    if not len(nonempty):
+        return np.empty(0, dtype=mz.dtype), np.empty(0, dtype=inten.dtype)
+    if len(nonempty) == 1:
+        k = int(nonempty[0])
+        return mz[left[k] : right[k]], inten[left[k] : right[k]]
+    return (
+        np.concatenate([mz[left[k] : right[k]] for k in nonempty]),
+        np.concatenate([inten[left[k] : right[k]] for k in nonempty]),
     )
 
 
@@ -141,6 +206,7 @@ def extract_slices_single_pass(
     """
     channel_map: dict[int, np.ndarray] = {}
     alias_map: dict[int, np.ndarray] = {}
+    crop_bands: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     mz_bounds: dict[int, tuple[float, float]] = {}
 
     # Accumulators per peptide_id
@@ -165,6 +231,7 @@ def extract_slices_single_pass(
         step = (ch_mzs[1] - ch_mzs[0]) if len(ch_mzs) > 1 else (1.0 / t.charge)
         n_alias = min(len(ch_mzs) - 1, 8)
         alias_map[pid] = ch_mzs[:n_alias] + 0.5 * step
+        crop_bands[pid] = _channel_crop_bands(ch_mzs, alias_map[pid], max(RAW_CHANNEL_CROP_PPM, ppm_tolerance * 1.5))
         mz_bounds[pid] = (float(ch_mzs[0] - 1.5 / t.charge), float(ch_mzs[-1] + 2.0 / t.charge))
 
         rts_acc[pid] = []
@@ -273,19 +340,17 @@ def extract_slices_single_pass(
                 al_acc[pid].append(alias_vals)
 
             if capture_raw_window and (bounded or ms1_count <= 4000):
-                mz_lo, mz_hi = mz_bounds[pid]
-                i0 = int(np.searchsorted(mz, mz_lo, side="left"))
-                i1 = int(np.searchsorted(mz, mz_hi, side="right"))
-                if i1 > i0:
-                    sub_mz = mz[i0:i1]
-                    sub_int = inten[i0:i1]
+                b_lo, b_hi = crop_bands[pid]
+                sub_mz, sub_int = _crop_peaks_to_bands(mz, inten, b_lo, b_hi)
+                if len(sub_mz) > 0:
                     # For dense profile spectra, store local peak maxima to keep .slices compact & crisp
                     if not scan.is_centroided and len(sub_int) >= 5:
                         local_max = (sub_int[1:-1] >= sub_int[:-2]) & (sub_int[1:-1] > sub_int[2:])
                         floor = float(sub_int.max()) * 0.015
                         keep = np.where(local_max & (sub_int[1:-1] >= floor))[0] + 1
-                        sub_mz = sub_mz[keep]
-                        sub_int = sub_int[keep]
+                        if len(keep) > 0:
+                            sub_mz = sub_mz[keep]
+                            sub_int = sub_int[keep]
                     cnt = len(sub_mz)
                     raw_counts_acc[pid].append(cnt)
                     if cnt > 0:
@@ -383,6 +448,17 @@ def trim_slice_to_rt_window(
             if slc.profile_grids is not None
             else None
         )
+        empty_tims = (
+            TimsSparseData(
+                im_axis=slc.tims_sparse.im_axis.copy(),
+                scan_idx=np.empty(0, dtype=slc.tims_sparse.scan_idx.dtype),
+                im_idx=np.empty(0, dtype=slc.tims_sparse.im_idx.dtype),
+                mz=np.empty(0, dtype=np.float32),
+                intensity=np.empty(0, dtype=np.float32),
+            )
+            if slc.tims_sparse is not None
+            else None
+        )
         return PeptideSlice(
             peptide_id=slc.peptide_id,
             file_id=slc.file_id,
@@ -396,6 +472,7 @@ def trim_slice_to_rt_window(
             raw_intensity=np.empty(0, dtype=np.float32),
             profile_grids=empty_prof,
             is_centroided=slc.is_centroided,
+            tims_sparse=empty_tims,
         )
     i0 = int(idx[0])
     i1 = int(idx[-1]) + 1
@@ -407,6 +484,18 @@ def trim_slice_to_rt_window(
         if (slc.profile_grids is not None and len(slc.profile_grids) >= i1)
         else None
     )
+    trimmed_tims: Optional[TimsSparseData] = None
+    if slc.tims_sparse is not None:
+        ts = slc.tims_sparse
+        mask = (ts.scan_idx >= i0) & (ts.scan_idx < i1)
+        sc_dtype = np.uint16 if (i1 - i0) < 65535 else np.uint32
+        trimmed_tims = TimsSparseData(
+            im_axis=ts.im_axis.copy(),
+            scan_idx=(ts.scan_idx[mask] - i0).astype(sc_dtype, copy=True),
+            im_idx=ts.im_idx[mask].copy(),
+            mz=ts.mz[mask].copy(),
+            intensity=ts.intensity[mask].copy(),
+        )
     return PeptideSlice(
         peptide_id=slc.peptide_id,
         file_id=slc.file_id,
@@ -420,6 +509,7 @@ def trim_slice_to_rt_window(
         raw_intensity=slc.raw_intensity[r0:r1].copy(),
         profile_grids=trimmed_prof,
         is_centroided=slc.is_centroided,
+        tims_sparse=trimmed_tims,
     )
 
 
@@ -524,6 +614,39 @@ def merge_peptide_slices(
             [base.profile_grids, extra.profile_grids[kept_idx]], axis=0
         )[order].astype(np.float32, copy=False)
 
+    merged_tims: Optional[TimsSparseData] = None
+    if base.tims_sparse is not None and extra.tims_sparse is not None:
+        bts, ets = base.tims_sparse, extra.tims_sparse
+        if np.array_equal(bts.im_axis, ets.im_axis):
+            inv_order = np.empty(len(order), dtype=np.int32)
+            inv_order[order] = np.arange(len(order), dtype=np.int32)
+            b_sc = inv_order[bts.scan_idx.astype(np.int32)]
+            extra_map = np.full(len(extra_rts), -1, dtype=np.int32)
+            extra_map[kept_idx] = inv_order[n_base:]
+            e_mapped = extra_map[ets.scan_idx.astype(np.int32)]
+            e_keep = e_mapped >= 0
+            all_sc = np.concatenate([b_sc, e_mapped[e_keep]])
+            all_im = np.concatenate([bts.im_idx.astype(np.int32), ets.im_idx[e_keep].astype(np.int32)])
+            all_mz = np.concatenate([bts.mz, ets.mz[e_keep]])
+            all_y = np.concatenate([bts.intensity, ets.intensity[e_keep]])
+            if len(all_sc) > 1:
+                t_ord = np.lexsort((all_mz, all_sc))
+                all_sc, all_im, all_mz, all_y = (
+                    all_sc[t_ord],
+                    all_im[t_ord],
+                    all_mz[t_ord],
+                    all_y[t_ord],
+                )
+            sc_dtype = np.uint16 if len(order) < 65535 else np.uint32
+            im_dtype = np.uint16 if len(bts.im_axis) < 65535 else np.uint32
+            merged_tims = TimsSparseData(
+                im_axis=bts.im_axis.copy(),
+                scan_idx=all_sc.astype(sc_dtype, copy=False),
+                im_idx=all_im.astype(im_dtype, copy=False),
+                mz=all_mz.astype(np.float32, copy=False),
+                intensity=all_y.astype(np.float32, copy=False),
+            )
+
     return PeptideSlice(
         peptide_id=base.peptide_id,
         file_id=base.file_id,
@@ -537,6 +660,7 @@ def merge_peptide_slices(
         raw_intensity=raw_int,
         profile_grids=prof_grids,
         is_centroided=base.is_centroided and extra.is_centroided,
+        tims_sparse=merged_tims,
     )
 
 
@@ -581,18 +705,53 @@ def extend_peptide_slice_rt(
         extract_lo = cur_hi
         extract_hi = cur_hi + step
 
-    extracted, _, _ = extract_slices_single_pass(
-        ms_path,
-        file_id=existing_slice.file_id,
-        targets=[target],
-        ppm_tolerance=ppm_tolerance,
-        rt_windows={target.peptide_id: (extract_lo, extract_hi)},
-        is_reference=is_reference,
-        capture_raw_window=True,
-        ms_levels=(1,),
-        cached_isotope_mzs={target.peptide_id: existing_slice.isotope_mzs} if n_before else None,
-    )
-    extra = extracted.get(target.peptide_id)
+    if existing_slice.tims_sparse is not None:
+        from hxscope.io.mobility import (
+            attach_tims_sparse_to_slices,
+            extract_tims_slices_single_pass,
+            source_revision,
+        )
+
+        if source_revision(str(ms_path)):
+            if existing_slice.is_centroided:
+                extracted, _ = extract_tims_slices_single_pass(
+                    str(ms_path),
+                    file_id=existing_slice.file_id,
+                    targets=[target],
+                    ppm_tolerance=ppm_tolerance,
+                    rt_windows={target.peptide_id: (extract_lo, extract_hi)},
+                    is_reference=is_reference,
+                    cached_isotope_mzs={target.peptide_id: existing_slice.isotope_mzs} if n_before else None,
+                )
+            else:
+                extracted, _, _ = extract_slices_single_pass(
+                    ms_path,
+                    file_id=existing_slice.file_id,
+                    targets=[target],
+                    ppm_tolerance=ppm_tolerance,
+                    rt_windows={target.peptide_id: (extract_lo, extract_hi)},
+                    is_reference=is_reference,
+                    capture_raw_window=True,
+                    ms_levels=(1,),
+                    cached_isotope_mzs={target.peptide_id: existing_slice.isotope_mzs} if n_before else None,
+                )
+                attach_tims_sparse_to_slices(str(ms_path), [target], extracted, ppm_tolerance)
+            extra = extracted.get(target.peptide_id)
+        else:
+            extra = None
+    else:
+        extracted, _, _ = extract_slices_single_pass(
+            ms_path,
+            file_id=existing_slice.file_id,
+            targets=[target],
+            ppm_tolerance=ppm_tolerance,
+            rt_windows={target.peptide_id: (extract_lo, extract_hi)},
+            is_reference=is_reference,
+            capture_raw_window=True,
+            ms_levels=(1,),
+            cached_isotope_mzs={target.peptide_id: existing_slice.isotope_mzs} if n_before else None,
+        )
+        extra = extracted.get(target.peptide_id)
     merged = (
         merge_peptide_slices(existing_slice, extra)
         if extra is not None
@@ -742,7 +901,7 @@ def sum_raw_spectrum_in_rt_window(
     bin_da: float = 0.002,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Aggregate raw MS1 peaks inside [rt_start, rt_end] into a displayable (mz, intensity) trace."""
-    if len(slc.scan_rts) == 0 or len(slc.raw_mz) == 0:
+    if len(slc.scan_rts) == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
     lo = min(rt_start, rt_end)
@@ -751,13 +910,25 @@ def sum_raw_spectrum_in_rt_window(
     if len(idx) == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
-    r0 = int(slc.raw_offsets[int(idx[0])])
-    r1 = int(slc.raw_offsets[int(idx[-1]) + 1])
-    if r1 <= r0:
+    if len(slc.raw_mz) > 0:
+        r0 = int(slc.raw_offsets[int(idx[0])])
+        r1 = int(slc.raw_offsets[int(idx[-1]) + 1])
+        if r1 <= r0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        mzs = slc.raw_mz[r0:r1].astype(np.float64)
+        ints = slc.raw_intensity[r0:r1].astype(np.float64)
+    elif slc.tims_sparse is not None and len(slc.tims_sparse.mz) > 0:
+        ts = slc.tims_sparse
+        s0, s1 = int(idx[0]), int(idx[-1])
+        p0 = int(np.searchsorted(ts.scan_idx, s0, side="left"))
+        p1 = int(np.searchsorted(ts.scan_idx, s1, side="right"))
+        if p1 <= p0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        mzs = ts.mz[p0:p1].astype(np.float64)
+        ints = ts.intensity[p0:p1].astype(np.float64)
+    else:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
-    mzs = slc.raw_mz[r0:r1].astype(np.float64)
-    ints = slc.raw_intensity[r0:r1].astype(np.float64)
     if len(mzs) == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 

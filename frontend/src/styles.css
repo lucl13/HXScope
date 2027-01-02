@@ -2304,8 +2304,10 @@ body,
 
 .tims-on :is(.three-col-hdr, .tp-card) {
   min-width: 705px;
-  grid-template-columns: minmax(155px, var(--xic-width)) minmax(160px, 44fr) minmax(160px, var(--envelope-width)) 228px;
+  grid-template-columns: minmax(155px, var(--xic-width, 35fr)) minmax(155px, var(--mobility-width, 30fr)) minmax(155px, var(--envelope-width, 35fr)) 228px;
 }
+.tims-on .three-col-hdr .col-hdr-box:nth-child(2) { margin-left: 4px; margin-right: 4px; }
+.tims-on .three-col-hdr .col-hdr-box:nth-child(3) { margin-left: 4px; }
 .tims-on .col-hdr-box:nth-child(4) { margin-left: 8px; }
 .mobility-host {
   display: grid;
@@ -2331,6 +2333,9 @@ body,
   cursor: col-resize;
   touch-action: none;
   user-select: none;
+}
+.spectrum-divider.spectrum-divider-second {
+  grid-column: 2 / 3;
 }
 .spectrum-divider::after {
   content: '';

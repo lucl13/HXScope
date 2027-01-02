@@ -1,4 +1,4 @@
-"""O(1)-indexed zlib-compressed binary storage for pre-extracted PeptideSlice objects."""
+"""O(1)-indexed compressed binary storage (v3 default; v1/v2 read-compatible) for PeptideSlice objects."""
 
 from __future__ import annotations
 
@@ -13,13 +13,18 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local as _thread_local
 from typing import BinaryIO, Callable, Optional, TypeVar
 
 import numpy as np
 
-from hxscope.core.xic import PeptideSlice, WindowIntegralCache
+from hxscope.core.xic import PeptideSlice, TimsSparseData, WindowIntegralCache
 from hxscope.models import MeasurementResult
+
+try:
+    import zstandard as _zstd
+except ImportError:  # pragma: no cover - fallback when optional zstandard is absent
+    _zstd = None
 
 _MAGIC_START = b"OHDESLC1"
 _MAGIC_END = b"OHDEEND1"
@@ -28,6 +33,16 @@ _SLICE_HDR = struct.Struct("<7i")
 # v2 blob prefix (never collides with zlib header byte 0x78) + header with profile_grids metadata
 _SLICE_V2_PREFIX = b"S2"
 _SLICE_HDR_V2 = struct.Struct("<9i")
+# v3 blob prefix + two-tier hot/cold/TIMS layout with Zstd (or zlib) + per-subblock CRC32
+_SLICE_V3_PREFIX = b"S3"
+_SLICE_V3_META = struct.Struct("<BBH9I6I")
+_S3_CODEC_ZLIB = 0
+_S3_CODEC_ZSTD = 1
+_S3_FLAG_CENTROIDED = 1 << 0
+_S3_FLAG_HAS_PROFILE = 1 << 1
+_S3_FLAG_HAS_RAW = 1 << 2
+_S3_FLAG_HAS_TIMS = 1 << 3
+_S3_FLAG_TIMS_U32 = 1 << 4
 _FOOTER_STRUCT = struct.Struct("<QQ")
 DEFAULT_SLICE_CACHE_MB = 2048
 MIN_SLICE_CACHE_MB = 64
@@ -63,7 +78,160 @@ def _map_files(fn: Callable[[int], _T], file_ids: list[int]) -> list[_T]:
         return list(pool.map(fn, file_ids))
 
 
-def _pack_slice(slc: PeptideSlice) -> bytes:
+_zstd_tls = _thread_local()
+
+
+def _get_zstd_compressor():
+    ctx = getattr(_zstd_tls, "compressor", None)
+    if ctx is None:
+        ctx = _zstd.ZstdCompressor(level=3)
+        _zstd_tls.compressor = ctx
+    return ctx
+
+
+def _get_zstd_decompressor():
+    ctx = getattr(_zstd_tls, "decompressor", None)
+    if ctx is None:
+        ctx = _zstd.ZstdDecompressor()
+        _zstd_tls.decompressor = ctx
+    return ctx
+
+
+def _compress_block(data: bytes, *, prefer_zstd: bool = True) -> tuple[int, bytes]:
+    if not data:
+        return (_S3_CODEC_ZSTD if (prefer_zstd and _zstd is not None) else _S3_CODEC_ZLIB), b""
+    if prefer_zstd and _zstd is not None:
+        return _S3_CODEC_ZSTD, _get_zstd_compressor().compress(data)
+    return _S3_CODEC_ZLIB, zlib.compress(data, level=3)
+
+
+def _decompress_block(codec: int, data: bytes) -> bytes:
+    if not data:
+        return b""
+    if codec == _S3_CODEC_ZSTD:
+        if _zstd is None:
+            raise ValueError("SliceStore v3 Zstd block requires the 'zstandard' package.")
+        try:
+            return _get_zstd_decompressor().decompress(data)
+        except Exception as exc:
+            raise ValueError(f"Invalid Zstd compressed data. {exc}") from exc
+    if codec == _S3_CODEC_ZLIB:
+        decoder = zlib.decompressobj()
+        out = decoder.decompress(data)
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("Invalid compressed data.")
+        return out
+    raise ValueError(f"Unsupported SliceStore v3 codec: {codec}")
+
+
+def _pack_slice(slc: PeptideSlice, *, codec: int | None = None) -> bytes:
+    """Pack a PeptideSlice into SliceStore v3 (two-tier hot/cold/TIMS + Zstd + CRC32)."""
+    n_scans = len(slc.scan_rts)
+    k_ch = len(slc.isotope_mzs)
+    k_al = slc.aliasing_intensities.shape[1] if slc.aliasing_intensities.ndim == 2 else 0
+    n_raw = len(slc.raw_mz)
+    has_prof = (
+        slc.profile_grids is not None
+        and slc.profile_grids.ndim == 3
+        and slc.profile_grids.shape[0] == n_scans
+        and slc.profile_grids.shape[1] == k_ch
+        and slc.profile_grids.shape[2] > 0
+    )
+    n_prof_bins = int(slc.profile_grids.shape[2]) if has_prof and slc.profile_grids is not None else 0
+    ts = slc.tims_sparse
+    has_tims = ts is not None and len(ts.im_axis) > 0
+    n_tims = int(len(ts.mz)) if has_tims and ts is not None else 0
+    use_u32 = bool(
+        has_tims
+        and ts is not None
+        and (
+            n_scans >= 65535
+            or len(ts.im_axis) >= 65535
+            or ts.scan_idx.dtype == np.uint32
+            or ts.im_idx.dtype == np.uint32
+        )
+    )
+
+    flags = 0
+    if slc.is_centroided:
+        flags |= _S3_FLAG_CENTROIDED
+    if has_prof:
+        flags |= _S3_FLAG_HAS_PROFILE
+    if n_raw > 0:
+        flags |= _S3_FLAG_HAS_RAW
+    if has_tims:
+        flags |= _S3_FLAG_HAS_TIMS
+    if use_u32:
+        flags |= _S3_FLAG_TIMS_U32
+
+    hot_parts = [
+        np.ascontiguousarray(slc.isotope_mzs, dtype="<f8").tobytes(),
+        np.ascontiguousarray(slc.scan_rts, dtype="<f4").tobytes(),
+        np.ascontiguousarray(slc.channel_intensities, dtype="<f4").tobytes(),
+        np.ascontiguousarray(slc.aliasing_intensities, dtype="<f4").tobytes(),
+    ]
+    if has_prof and slc.profile_grids is not None:
+        hot_parts.append(np.ascontiguousarray(slc.profile_grids, dtype="<f4").tobytes())
+    hot_raw = b"".join(hot_parts)
+
+    cold_raw = b""
+    if n_raw > 0:
+        cold_raw = b"".join(
+            [
+                np.ascontiguousarray(slc.raw_offsets, dtype="<i4").tobytes(),
+                np.ascontiguousarray(slc.raw_mz, dtype="<f4").tobytes(),
+                np.ascontiguousarray(slc.raw_intensity, dtype="<f4").tobytes(),
+            ]
+        )
+
+    tims_raw = b""
+    if has_tims and ts is not None:
+        idx_dtype = "<u4" if use_u32 else "<u2"
+        tims_raw = b"".join(
+            [
+                struct.pack("<I", len(ts.im_axis)),
+                np.ascontiguousarray(ts.im_axis, dtype="<f4").tobytes(),
+                np.ascontiguousarray(ts.scan_idx, dtype=idx_dtype).tobytes(),
+                np.ascontiguousarray(ts.im_idx, dtype=idx_dtype).tobytes(),
+                np.ascontiguousarray(ts.mz, dtype="<f4").tobytes(),
+                np.ascontiguousarray(ts.intensity, dtype="<f4").tobytes(),
+            ]
+        )
+
+    prefer_zstd = (_zstd is not None) if codec is None else (codec == _S3_CODEC_ZSTD)
+    used_codec, hot_comp = _compress_block(hot_raw, prefer_zstd=prefer_zstd)
+    _, cold_comp = _compress_block(cold_raw, prefer_zstd=(used_codec == _S3_CODEC_ZSTD))
+    _, tims_comp = _compress_block(tims_raw, prefer_zstd=(used_codec == _S3_CODEC_ZSTD))
+
+    hot_crc = zlib.crc32(hot_comp) & 0xFFFFFFFF
+    cold_crc = zlib.crc32(cold_comp) & 0xFFFFFFFF
+    tims_crc = zlib.crc32(tims_comp) & 0xFFFFFFFF
+
+    meta = _SLICE_V3_META.pack(
+        used_codec,
+        flags,
+        0,
+        slc.peptide_id,
+        slc.file_id,
+        slc.charge,
+        n_scans,
+        k_ch,
+        k_al,
+        n_prof_bins,
+        n_raw,
+        n_tims,
+        len(hot_comp),
+        hot_crc,
+        len(cold_comp),
+        cold_crc,
+        len(tims_comp),
+        tims_crc,
+    )
+    return _SLICE_V3_PREFIX + meta + hot_comp + cold_comp + tims_comp
+
+
+def _pack_slice_v2(slc: PeptideSlice) -> bytes:
+    """Legacy v1/v2 encoder retained for compatibility tests."""
     n_scans = len(slc.scan_rts)
     k_ch = len(slc.isotope_mzs)
     k_al = slc.aliasing_intensities.shape[1] if slc.aliasing_intensities.ndim == 2 else 0
@@ -122,15 +290,136 @@ def _pack_slice(slc: PeptideSlice) -> bytes:
         np.ascontiguousarray(slc.raw_mz, dtype="<f4").tobytes(),
         np.ascontiguousarray(slc.raw_intensity, dtype="<f4").tobytes(),
     ]
-    raw = b"".join(parts)
-    return zlib.compress(raw, level=3)
+    return zlib.compress(b"".join(parts), level=3)
 
 
 class SliceArchiveError(ValueError):
     pass
 
 
-def _unpack_slice(blob: bytes) -> PeptideSlice:
+def _unpack_slice_v3(blob: bytes, *, include_cold: bool = True) -> PeptideSlice:
+    hdr_end = 2 + _SLICE_V3_META.size
+    if len(blob) < hdr_end:
+        raise ValueError("Truncated SliceStore v3 header.")
+    (
+        codec,
+        flags,
+        _reserved,
+        pid,
+        fid,
+        charge,
+        n_scans,
+        k_ch,
+        k_al,
+        n_prof_bins,
+        n_raw,
+        n_tims,
+        hot_len,
+        hot_crc,
+        cold_len,
+        cold_crc,
+        tims_len,
+        tims_crc,
+    ) = _SLICE_V3_META.unpack_from(blob, 2)
+    if hdr_end + hot_len + cold_len + tims_len != len(blob):
+        raise ValueError("Invalid SliceStore v3 sub-block lengths.")
+
+    hot_end = hdr_end + hot_len
+    cold_end = hot_end + cold_len
+    hot_comp = blob[hdr_end:hot_end]
+    cold_comp = blob[hot_end:cold_end]
+    tims_comp = blob[cold_end:]
+
+    if (zlib.crc32(hot_comp) & 0xFFFFFFFF) != hot_crc:
+        raise ValueError("Corrupted SliceStore v3 hot block (CRC32 mismatch).")
+    if include_cold:
+        if (zlib.crc32(cold_comp) & 0xFFFFFFFF) != cold_crc:
+            raise ValueError("Corrupted SliceStore v3 cold block (CRC32 mismatch).")
+        if (zlib.crc32(tims_comp) & 0xFFFFFFFF) != tims_crc:
+            raise ValueError("Corrupted SliceStore v3 TIMS block (CRC32 mismatch).")
+
+    hot_raw = _decompress_block(codec, hot_comp)
+    pos = 0
+
+    def take(buf: bytes, dtype: str, count: int) -> np.ndarray:
+        nonlocal pos
+        dt = np.dtype(dtype)
+        nbytes = count * dt.itemsize
+        if pos + nbytes > len(buf):
+            raise ValueError("Truncated SliceStore v3 array data.")
+        arr = np.frombuffer(buf, dtype=dt, count=count, offset=pos).copy()
+        pos += nbytes
+        return arr
+
+    iso_mzs = take(hot_raw, "<f8", k_ch)
+    scan_rts = take(hot_raw, "<f4", n_scans)
+    ch_mat = take(hot_raw, "<f4", n_scans * k_ch).reshape((n_scans, k_ch))
+    al_mat = take(hot_raw, "<f4", n_scans * k_al).reshape((n_scans, k_al))
+    prof_grids: Optional[np.ndarray] = None
+    if (flags & _S3_FLAG_HAS_PROFILE) and n_prof_bins > 0:
+        prof_grids = take(hot_raw, "<f4", n_scans * k_ch * n_prof_bins).reshape(
+            (n_scans, k_ch, n_prof_bins)
+        )
+    if pos != len(hot_raw):
+        raise ValueError("Unexpected trailing bytes in SliceStore v3 hot block.")
+
+    raw_offsets = np.zeros(n_scans + 1, dtype=np.int32)
+    raw_mz = np.empty(0, dtype=np.float32)
+    raw_int = np.empty(0, dtype=np.float32)
+    if include_cold and (flags & _S3_FLAG_HAS_RAW) and n_raw > 0:
+        cold_raw = _decompress_block(codec, cold_comp)
+        pos = 0
+        raw_offsets = take(cold_raw, "<i4", n_scans + 1)
+        raw_mz = take(cold_raw, "<f4", n_raw)
+        raw_int = take(cold_raw, "<f4", n_raw)
+        if pos != len(cold_raw) or raw_offsets[0] != 0 or raw_offsets[-1] != n_raw:
+            raise ValueError("Invalid spectrum offsets or data length.")
+        if (raw_offsets[1:] < raw_offsets[:-1]).any():
+            raise ValueError("Unordered spectrum offsets.")
+
+    tims_sparse: Optional[TimsSparseData] = None
+    if include_cold and (flags & _S3_FLAG_HAS_TIMS) and tims_len > 0:
+        tims_raw = _decompress_block(codec, tims_comp)
+        if len(tims_raw) < 4:
+            raise ValueError("Truncated SliceStore v3 TIMS block.")
+        (n_im_axis,) = struct.unpack_from("<I", tims_raw, 0)
+        pos = 4
+        idx_dtype = "<u4" if (flags & _S3_FLAG_TIMS_U32) else "<u2"
+        im_axis = take(tims_raw, "<f4", n_im_axis)
+        scan_idx = take(tims_raw, idx_dtype, n_tims)
+        im_idx = take(tims_raw, idx_dtype, n_tims)
+        t_mz = take(tims_raw, "<f4", n_tims)
+        t_int = take(tims_raw, "<f4", n_tims)
+        if pos != len(tims_raw):
+            raise ValueError("Unexpected trailing bytes in SliceStore v3 TIMS block.")
+        tims_sparse = TimsSparseData(
+            im_axis=im_axis,
+            scan_idx=scan_idx,
+            im_idx=im_idx,
+            mz=t_mz,
+            intensity=t_int,
+        )
+
+    return PeptideSlice(
+        peptide_id=pid,
+        file_id=fid,
+        charge=charge,
+        isotope_mzs=iso_mzs,
+        scan_rts=scan_rts,
+        channel_intensities=ch_mat,
+        aliasing_intensities=al_mat,
+        raw_offsets=raw_offsets,
+        raw_mz=raw_mz,
+        raw_intensity=raw_int,
+        profile_grids=prof_grids,
+        is_centroided=bool(flags & _S3_FLAG_CENTROIDED),
+        tims_sparse=tims_sparse,
+    )
+
+
+def _unpack_slice(blob: bytes, *, include_cold: bool = True) -> PeptideSlice:
+    if blob[:2] == _SLICE_V3_PREFIX:
+        return _unpack_slice_v3(blob, include_cold=include_cold)
     is_v2 = blob[:2] == _SLICE_V2_PREFIX
     decoder = zlib.decompressobj()
     raw = decoder.decompress(blob[2:] if is_v2 else blob)
@@ -209,6 +498,7 @@ class SliceStore:
         self.slices_dir = Path(project_dir) / "slices"
         self._index_cache: dict[int, _Index] = {}
         self._revisions: dict[int, _Revision] = {}
+        self._has_tims: dict[int, bool] = {}
         self._max_active_bytes: int | None = max_active_bytes
         self._active: OrderedDict[tuple[int, int], tuple[PeptideSlice, _Revision, int]] = OrderedDict()
         self._mobility_cache: OrderedDict[str, tuple[PeptideSlice, int]] = OrderedDict()
@@ -223,12 +513,19 @@ class SliceStore:
         return _ACTIVE_BYTES if self._max_active_bytes is None else self._max_active_bytes
 
     @staticmethod
-    def _slice_nbytes(slc: PeptideSlice) -> int:
-        return sum(a.nbytes for a in vars(slc).values() if isinstance(a, np.ndarray))
-
-    @staticmethod
-    def _freeze_slice(slc: PeptideSlice) -> int:
+    def _iter_slice_arrays(slc: PeptideSlice) -> list[np.ndarray]:
         arrays = [a for a in vars(slc).values() if isinstance(a, np.ndarray)]
+        if slc.tims_sparse is not None:
+            arrays.extend(a for a in vars(slc.tims_sparse).values() if isinstance(a, np.ndarray))
+        return arrays
+
+    @classmethod
+    def _slice_nbytes(cls, slc: PeptideSlice) -> int:
+        return sum(a.nbytes for a in cls._iter_slice_arrays(slc))
+
+    @classmethod
+    def _freeze_slice(cls, slc: PeptideSlice) -> int:
+        arrays = cls._iter_slice_arrays(slc)
         size = sum(a.nbytes for a in arrays)
         for array in arrays:
             array.setflags(write=False)
@@ -265,6 +562,30 @@ class SliceStore:
                 "cached_slices": len(self._active) + len(self._mobility_cache),
             }
 
+    def file_has_tims(self, file_id: int) -> bool:
+        """O(1) check whether file_id's slice archive embeds SliceStore v3 TIMS 4D sparse blocks."""
+        with self._cache_lock:
+            cached = self._has_tims.get(file_id)
+        if cached is not None:
+            return cached
+        path = self._file_path(file_id)
+        has_tims = False
+        try:
+            with path.open("rb") as fh:
+                index = self._read_index(fh)
+                if index:
+                    first_offset, first_size = next(iter(index.values()))
+                    if first_size >= 6:
+                        fh.seek(first_offset)
+                        hdr = fh.read(6)
+                        if hdr[:2] == _SLICE_V3_PREFIX:
+                            has_tims = bool(hdr[3] & _S3_FLAG_HAS_TIMS)
+        except (OSError, ValueError, struct.error):
+            has_tims = False
+        with self._cache_lock:
+            self._has_tims[file_id] = has_tims
+        return has_tims
+
     def save_mobility_slice(self, slc: PeptideSlice) -> str:
         """Immutable selections keep undo independent of the current raw files."""
         blob = _pack_slice(slc)
@@ -273,12 +594,36 @@ class SliceStore:
         directory.mkdir(exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
             tmp.write(blob)
-        Path(temp_name := tmp.name).replace(directory / digest)
+        Path(tmp.name).replace(directory / digest)
         return digest
 
-    def selected_slice(self, m: MeasurementResult, base: PeptideSlice | None) -> PeptideSlice | None:
+    def selected_slice(
+        self,
+        m: MeasurementResult,
+        base: PeptideSlice | None,
+        *,
+        ppm: float = 10.0,
+    ) -> PeptideSlice | None:
         if m.mobility_window is None:
             return base
+        # Fast SliceStore v3 offline path: gate directly from embedded tims_sparse (~1.4 ms).
+        if base is None and self.file_has_tims(m.file_id):
+            base = self.read_slice(m.file_id, m.peptide_id)
+        if base is not None and base.tims_sparse is not None:
+            from hxscope.io import mobility as _mobility
+
+            lo, hi = float(m.mobility_window[0]), float(m.mobility_window[1])
+            cache_key = f"v3:{m.file_id}:{m.peptide_id}:{lo:.6f}:{hi:.6f}:{ppm:.4f}:{base._archive_revision}"
+            with self._cache_lock:
+                cached = self._mobility_cache.get(cache_key)
+                if cached is not None:
+                    self._mobility_cache.move_to_end(cache_key)
+                    return cached[0]
+            gated = _mobility.gate_from_tims_sparse(base, [lo, hi], ppm)
+            with self._cache_lock:
+                self._retain_mobility(cache_key, gated)
+            return gated
+
         digest = m.mobility_slice or ""
         if not re.fullmatch("[0-9a-f]{64}", digest):
             raise SliceArchiveError("Missing mobility selection.")
@@ -415,6 +760,7 @@ class SliceStore:
                 self._clear_active()
                 self._index_cache.clear()
                 self._revisions.clear()
+                self._has_tims.clear()
                 for fid in list(self._file_generations):
                     self._file_generations[fid] += 1
             else:
@@ -422,6 +768,7 @@ class SliceStore:
                 self.integral_cache.clear()
                 self._index_cache.pop(file_id, None)
                 self._revisions.pop(file_id, None)
+                self._has_tims.pop(file_id, None)
                 self._file_generations[file_id] = self._file_generations.get(file_id, 0) + 1
 
     def delete_file_slices(self, file_id: int) -> None:
@@ -476,6 +823,48 @@ class SliceStore:
             raise ValueError(f"Unexpected file or peptide ID for peptide {pid}.")
         return item
 
+    @staticmethod
+    def _validate_v3_block(blob: bytes, fid: int, pid: int) -> bool:
+        """Fast CRC32 + header integrity verification for SliceStore v3 without decompression."""
+        hdr_end = 2 + _SLICE_V3_META.size
+        if len(blob) < hdr_end:
+            raise ValueError("Truncated SliceStore v3 header.")
+        (
+            codec,
+            flags,
+            _reserved,
+            b_pid,
+            b_fid,
+            _charge,
+            _n_scans,
+            _k_ch,
+            _k_al,
+            _n_prof_bins,
+            _n_raw,
+            _n_tims,
+            hot_len,
+            hot_crc,
+            cold_len,
+            cold_crc,
+            tims_len,
+            tims_crc,
+        ) = _SLICE_V3_META.unpack_from(blob, 2)
+        if codec not in (_S3_CODEC_ZLIB, _S3_CODEC_ZSTD):
+            raise ValueError(f"Unsupported SliceStore v3 codec: {codec}")
+        if (b_fid, b_pid) != (fid, pid):
+            raise ValueError(f"Unexpected file or peptide ID for peptide {pid}.")
+        if hdr_end + hot_len + cold_len + tims_len != len(blob):
+            raise ValueError(f"Invalid SliceStore v3 block bounds for peptide {pid}.")
+        hot_end = hdr_end + hot_len
+        cold_end = hot_end + cold_len
+        if (zlib.crc32(blob[hdr_end:hot_end]) & 0xFFFFFFFF) != hot_crc:
+            raise ValueError(f"Corrupted v3 hot block for peptide {pid}.")
+        if (zlib.crc32(blob[hot_end:cold_end]) & 0xFFFFFFFF) != cold_crc:
+            raise ValueError(f"Corrupted v3 cold block for peptide {pid}.")
+        if (zlib.crc32(blob[cold_end:]) & 0xFFFFFFFF) != tims_crc:
+            raise ValueError(f"Corrupted v3 TIMS block for peptide {pid}.")
+        return bool(flags & _S3_FLAG_HAS_TIMS)
+
     def validate(self, file_id: int, required: set[int]) -> None:
         self.validate_files({file_id: required})
 
@@ -485,15 +874,18 @@ class SliceStore:
             results = _map_files(lambda fid: self._validate(fid, expected[fid]), list(expected))
             with self._cache_lock:
                 self._clear_active()
-                for fid, (revision, index) in zip(expected, results):
+                for fid, (revision, index, has_tims) in zip(expected, results):
                     self._revisions[fid] = revision
                     self._index_cache[fid] = index
+                    self._has_tims[fid] = has_tims
 
-    def _validate(self, file_id: int, required: set[int]) -> tuple[_Revision, _Index]:
+    def _validate(self, file_id: int, required: set[int]) -> tuple[_Revision, _Index, bool]:
         path = self._file_path(file_id)
         if not path.is_file():
             raise SliceArchiveError(f"Missing HX-MS slice archive: {path}")
         try:
+            default_decode = getattr(self._decode, "__func__", None) is SliceStore._decode
+            has_tims = False
             with path.open("rb") as fh:
                 revision = _open_revision(path, fh)
                 index = self._read_index(fh)
@@ -502,10 +894,24 @@ class SliceStore:
                     raise ValueError(f"Missing data for peptide {min(missing)}.")
                 fh.seek(len(_MAGIC_START))
                 for pid, (_, size) in index.items():
-                    self._decode(fh, size, file_id, pid)
+                    if default_decode:
+                        blob = fh.read(size)
+                        if len(blob) != size:
+                            raise ValueError(f"Truncated slice for peptide {pid}.")
+                        if blob[:2] == _SLICE_V3_PREFIX:
+                            if self._validate_v3_block(blob, file_id, pid):
+                                has_tims = True
+                        else:
+                            item = _unpack_slice(blob)
+                            if (item.file_id, item.peptide_id) != (file_id, pid):
+                                raise ValueError(f"Unexpected file or peptide ID for peptide {pid}.")
+                    else:
+                        item = self._decode(fh, size, file_id, pid)
+                        if item.tims_sparse is not None:
+                            has_tims = True
             if _revision(path.stat()) != revision:
                 raise ValueError("Archive changed during validation.")
-            return revision, index
+            return revision, index, has_tims
         except (OSError, ValueError, OverflowError, struct.error, zlib.error) as exc:
             raise SliceArchiveError(f"Cannot read HX-MS slice archive {path}. {exc}") from exc
 
@@ -564,16 +970,20 @@ class SliceStore:
             return {fid: slc for fid, slc in zip(file_ids, slices) if slc is not None}
 
     def read_peptide_selected_slices(
-        self, peptide_id: int, measurements: list[MeasurementResult]
+        self,
+        peptide_id: int,
+        measurements: list[MeasurementResult],
+        *,
+        ppm: float = 10.0,
     ) -> dict[int, PeptideSlice]:
-        """Load active slices in parallel, bypassing base archives when a mobility slice is active."""
+        """Load active slices in parallel, using offline v3 TIMS gating or legacy mobility files."""
         by_fid = {m.file_id: m for m in measurements}
         file_ids = list(by_fid)
 
         def _load_one(fid: int) -> Optional[PeptideSlice]:
             m = by_fid[fid]
             if m.mobility_window is not None:
-                return self.selected_slice(m, None)
+                return self.selected_slice(m, None, ppm=ppm)
             return self.read_slice(fid, peptide_id)
 
         with self._batch_lock:

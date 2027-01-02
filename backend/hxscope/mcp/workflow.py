@@ -175,7 +175,7 @@ def _revisions(store, files):
         return None
 
 
-def _outlier_ae(store, peptides, by_peptide, files, pf, protein, sources, settings):
+def _outlier_ae(store, peptides, by_peptide, files, pf, protein, sources, settings, ppm: float = 10.0):
     revisions = _revisions(store, files)
     with _ae_lock:
         previous = _ae_cache.get(store, {})
@@ -200,7 +200,7 @@ def _outlier_ae(store, peptides, by_peptide, files, pf, protein, sources, settin
     def compute(pep):
         ae = {}
         compute_peptide_pfnet_ae_summary(
-            pep, files, by_peptide[pep.peptide_id], store, pf, protein, sources, row_ae=ae
+            pep, files, by_peptide[pep.peptide_id], store, pf, protein, sources, row_ae=ae, ppm=ppm
         )
         return pep.peptide_id, ae
 
@@ -234,6 +234,7 @@ def find_outliers(session, opts: Outliers) -> dict:
         sources = file_reference_sources(files, fallback=db.get_meta("source_type") != "hxms")
         protein = db.get_meta("protein_sequence") or ""
         pf = db.get_meta("pfnet_result") or {}
+        cfg = db.load_config()
         settings = db.get_meta("config"), db.get_meta("analysis_config")
         peptides = db.list_peptides()
         by_peptide = defaultdict(list)
@@ -245,7 +246,9 @@ def find_outliers(session, opts: Outliers) -> dict:
     ]
     errors, updated = {}, {}
     if pf.get("log_kex"):
-        errors, updated = _outlier_ae(store, active, by_peptide, files, pf, protein, sources, settings)
+        errors, updated = _outlier_ae(
+            store, active, by_peptide, files, pf, protein, sources, settings, ppm=cfg.ppm_tolerance
+        )
     if session.slice_store is not store:
         raise ValueError("Project changed during QC. Scan again.")
     with _ae_lock:

@@ -377,7 +377,8 @@ export const MiniUptakeTile: React.FC<MiniPlotProps> = React.memo(
                     className="ug-pt-hit"
                     onMouseEnter={() => setHoveredPt(pt)}
                     onMouseLeave={() => setHoveredPt(null)}
-                    onClick={(e) => {
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
                       e.stopPropagation();
                       onSelectPeptide(peptide.peptide_id, pt.file_id);
                     }}

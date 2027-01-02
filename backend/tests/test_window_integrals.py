@@ -108,8 +108,12 @@ def test_qc_reuses_scans_without_skipping_candidate_logic(tmp_path, monkeypatch)
     progress.start(1, session.slice_store)
     for iteration in (1, 2):
         assert qc.evaluate(session, batch, progress) == expected
-        assert integrate.call_count == 2 * iteration
+        assert integrate.call_count == 2
         assert progress.data["evaluated"] == (1 + len(batch.windows)) * iteration
+    session.slice_store.invalidate_file(fid)
+    assert qc.evaluate(session, batch, progress) == expected
+    assert integrate.call_count == 4
+    assert progress.data["evaluated"] == (1 + len(batch.windows)) * 3
 
 
 def test_row_tools_share_only_active_integrals_and_refresh_after_edits(tmp_path, monkeypatch):
